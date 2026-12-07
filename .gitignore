@@ -8,6 +8,15 @@
 *secret*.json
 secrets/
 
+# ローカルDB・生データ・学習済みモデル成果物
+*.duckdb
+*.duckdb.wal
+data/raw/
+data/processed/
+models/*.txt
+models/*.pkl
+models/*.ubj
+
 # OS・エディタ固有ファイル
 .DS_Store
 Thumbs.db
@@ -28,16 +37,17 @@ logs/
 tmp/
 temp/
 
-# Python 関連（将来利用時の標準除外設定）
+# Python 関連
 __pycache__/
 *.py[cod]
+*.egg-info/
+.eggs/
 .venv/
 venv/
+dist/
+build/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
-
-# Node.js 関連（将来利用時の標準除外設定）
-node_modules/
-dist/
-build/
+.coverage
+htmlcov/

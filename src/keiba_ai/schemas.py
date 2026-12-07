@@ -1,0 +1,93 @@
+"""ハイブリッド競馬 AI のドメインスキーマ定義。
+
+出走表データ、定量 ML スコア、Decisions API 投資判定、および Interactions API 構造化出力を定義する。
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+from pydantic import BaseModel, Field
+
+
+class RunningStyle(StrEnum):
+    """競走馬の基本脚質区分。"""
+
+    ESCAPE = "escape"  # 逃げ
+    LEAD = "lead"  # 先行
+    STALK = "stalk"  # 差し
+    CLOSER = "closer"  # 追込
+
+
+class HorseEntry(BaseModel):
+    """レース出走馬の入力データレコード。"""
+
+    race_id: str = Field(description="一意のレースID（例: 202612270611）")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="開催コース・距離（例: 中山芝2500m）")
+    track_condition: str = Field(description="馬場状態（良 / 稍重 / 重 / 不良）")
+    horse_number: int = Field(ge=1, le=18, description="馬番")
+    horse_name: str = Field(description="馬名")
+    jockey_name: str = Field(description="騎手名")
+    weight_carried: float = Field(gt=40.0, le=65.0, description="負担重量（斤量 kg）")
+    odds: float = Field(gt=1.0, description="単勝オッズ")
+    last_3f_avg: float = Field(gt=30.0, lt=45.0, description="直近走の平均上がり3Fタイム（秒）")
+    speed_index: float = Field(gt=0.0, description="過去走スピード指数")
+    running_style: RunningStyle = Field(description="脚質区分")
+    qualitative_note: str = Field(default="", description="調教・陣営コメント・コース適性メモ")
+
+
+class ScoredHorse(BaseModel):
+    """定量予測モデル（LightGBM 等）によるスコアリング結果。"""
+
+    horse_number: int = Field(description="馬番")
+    horse_name: str = Field(description="馬名")
+    odds: float = Field(description="単勝オッズ")
+    raw_score: float = Field(description="モデル出力ロジットまたは生スコア")
+    win_prob: float = Field(ge=0.0, le=1.0, description="正規化済み推定勝率")
+    expected_value: float = Field(ge=0.0, description="単勝期待値（推定勝率 × 単勝オッズ）")
+
+
+class InvestmentDecision(BaseModel):
+    """Gemini Decisions API (gemini-decision-1) および期待値ゲートによる投資可否判定。"""
+
+    should_invest: bool = Field(description="当該レースに投資すべきか（False の場合は見送り）")
+    invest_probability: float = Field(ge=0.0, le=1.0, description="参戦推奨の較正済み確率")
+    confidence: float = Field(ge=0.0, le=1.0, description="判定の確信度スコア")
+    pace_scenario: str = Field(description="想定ペース区分（high_pace / middle_pace / slow_pace）")
+    skip_reason: str | None = Field(default=None, description="見送り時の理由")
+
+
+class RecommendedTicket(BaseModel):
+    """推奨馬券ポートフォリオの個別買い目。"""
+
+    bet_type: str = Field(description="券種（単勝 / 複勝 / 馬連 / ワイド / 馬単 / 三連複）")
+    horse_numbers: list[int] = Field(description="対象馬番リスト")
+    allocation_pct: int = Field(ge=1, le=100, description="推奨資金配分比率（%）")
+    rationale: str = Field(description="期待値および展開推論に基づく選定根拠")
+
+
+class RaceStrategyReport(BaseModel):
+    """Gemini Interactions API (Structured Output) が生成する定性統合・買い目戦略レポート。"""
+
+    race_id: str = Field(description="対象レースID")
+    pace_analysis: str = Field(description="展開・馬場バイアス・隊列の定性推論")
+    top_pick_horse_number: int = Field(description="軸馬（本命）の馬番")
+    value_pick_horse_numbers: list[int] = Field(
+        description="オッズ妙味のある相手・穴馬の馬番リスト"
+    )
+    risk_factors: list[str] = Field(description="想定外の展開や不安要素などのリスク要因")
+    tickets: list[RecommendedTicket] = Field(description="資金配分付きの推奨買い目リスト")
+
+
+class HybridPipelineResult(BaseModel):
+    """ハイブリッド推論パイプラインの最終出力。"""
+
+    race_id: str = Field(description="レースID")
+    race_name: str = Field(description="レース名")
+    scored_horses: list[ScoredHorse] = Field(description="期待値降順の定量スコアリング結果")
+    decision: InvestmentDecision = Field(description="投資判定ゲート結果")
+    strategy: RaceStrategyReport | None = Field(
+        default=None,
+        description="買い目戦略レポート（見送り判定またはドライラン時は None）",
+    )
