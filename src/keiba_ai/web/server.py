@@ -132,7 +132,7 @@ async function init() {
     `<option value="${r.race_id}">` +
     `${r.race_id} ${r.race_name} (${r.course}/${r.head_count}頭)</option>`
   ).join('');
-  if (data.races.length > 0) runPredict(true);
+  if (data.races.length > 0) await runPredict(true);
 
   const btRes = await fetch('/api/backtest?strategy=kelly');
   const bt = await btRes.json();

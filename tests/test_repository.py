@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -66,5 +67,25 @@ def test_ingest_csv_missing_columns_raises(tmp_path: Path) -> None:
     try:
         with pytest.raises(ValueError, match="必須カラムが不足しています"):
             repo.ingest_csv(invalid_csv)
+    finally:
+        repo.close()
+
+
+def test_concurrent_repository_access() -> None:
+    """複数スレッドから同時にクエリを実行しても ResourceInUseException が起きないことを検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(SAMPLE_CSV)
+
+        def _worker(idx: int) -> int:
+            if idx % 2 == 0:
+                return len(repo.get_race_entries("202612270611"))
+            return len(repo.list_races())
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_worker, range(24)))
+
+        assert results.count(6) == 12
+        assert results.count(1) == 12
     finally:
         repo.close()

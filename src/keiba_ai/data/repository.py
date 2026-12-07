@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import threading
 from collections import defaultdict
 from pathlib import Path
 
@@ -86,6 +87,7 @@ class RaceDataRepository:
         self._db_path = str(db_path)
         if self._db_path != ":memory:":
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._conn = duckdb.connect(self._db_path)
         self._init_schema()
 
@@ -153,9 +155,6 @@ class RaceDataRepository:
             return 0
 
         race_ids = sorted({entry.race_id for entry in entries})
-        for rid in race_ids:
-            self._conn.execute("DELETE FROM race_entries WHERE race_id = ?", [rid])
-
         params = [
             (
                 e.race_id,
@@ -175,93 +174,118 @@ class RaceDataRepository:
             )
             for e in entries
         ]
-        self._conn.executemany(
-            """
-            INSERT INTO race_entries
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            params,
-        )
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                for rid in race_ids:
+                    cur.execute("DELETE FROM race_entries WHERE race_id = ?", [rid])
+                cur.executemany(
+                    """
+                    INSERT INTO race_entries
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+            finally:
+                cur.close()
         return len(entries)
 
     def get_race_entries(self, race_id: str) -> list[HorseEntry]:
-        """指定レースIDの出走馬一覧を馬番昇順で取得する。"""
-        rel = self._conn.execute(
-            """
-            SELECT
-                race_id,
-                race_name,
-                course,
-                track_condition,
-                horse_number,
-                horse_name,
-                jockey_name,
-                weight_carried,
-                odds,
-                last_3f_avg,
-                speed_index,
-                running_style,
-                qualitative_note,
-                finish_position
-            FROM race_entries
-            WHERE race_id = ?
-            ORDER BY horse_number ASC
-            """,
-            [race_id],
-        )
-        columns = [desc[0] for desc in rel.description]
-        rows = rel.fetchall()
+        """指定レースIDの出走馬一覧を馬番昇順で取得する（スレッドセーフ）。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rel = cur.execute(
+                    """
+                    SELECT
+                        race_id,
+                        race_name,
+                        course,
+                        track_condition,
+                        horse_number,
+                        horse_name,
+                        jockey_name,
+                        weight_carried,
+                        odds,
+                        last_3f_avg,
+                        speed_index,
+                        running_style,
+                        qualitative_note,
+                        finish_position
+                    FROM race_entries
+                    WHERE race_id = ?
+                    ORDER BY horse_number ASC
+                    """,
+                    [race_id],
+                )
+                columns = [desc[0] for desc in rel.description]
+                rows = rel.fetchall()
+            finally:
+                cur.close()
         return [HorseEntry.model_validate(dict(zip(columns, row, strict=True))) for row in rows]
 
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
-        """確定着順 (finish_position) を持つ過去レース群を race_id 昇順で取得する。"""
-        rel = self._conn.execute(
-            """
-            SELECT
-                race_id,
-                race_name,
-                course,
-                track_condition,
-                horse_number,
-                horse_name,
-                jockey_name,
-                weight_carried,
-                odds,
-                last_3f_avg,
-                speed_index,
-                running_style,
-                qualitative_note,
-                finish_position
-            FROM race_entries
-            WHERE finish_position IS NOT NULL
-            ORDER BY race_id ASC, horse_number ASC
-            """
-        )
-        columns = [desc[0] for desc in rel.description]
+        """確定着順を持つ過去レース群を race_id 昇順で取得する（スレッドセーフ）。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rel = cur.execute(
+                    """
+                    SELECT
+                        race_id,
+                        race_name,
+                        course,
+                        track_condition,
+                        horse_number,
+                        horse_name,
+                        jockey_name,
+                        weight_carried,
+                        odds,
+                        last_3f_avg,
+                        speed_index,
+                        running_style,
+                        qualitative_note,
+                        finish_position
+                    FROM race_entries
+                    WHERE finish_position IS NOT NULL
+                    ORDER BY race_id ASC, horse_number ASC
+                    """
+                )
+                columns = [desc[0] for desc in rel.description]
+                raw_rows = rel.fetchall()
+            finally:
+                cur.close()
         grouped: dict[str, list[HorseEntry]] = defaultdict(list)
-        for row in rel.fetchall():
+        for row in raw_rows:
             entry = HorseEntry.model_validate(dict(zip(columns, row, strict=True)))
             grouped[entry.race_id].append(entry)
         return dict(grouped)
 
     def list_races(self) -> list[dict[str, object]]:
-        """DB に格納されている全レースの概要一覧を返す。"""
-        rel = self._conn.execute(
-            """
-            SELECT
-                race_id,
-                ANY_VALUE(race_name) AS race_name,
-                ANY_VALUE(course) AS course,
-                ANY_VALUE(track_condition) AS track_condition,
-                COUNT(*) AS head_count
-            FROM race_entries
-            GROUP BY race_id
-            ORDER BY race_id DESC
-            """
-        )
-        cols = [desc[0] for desc in rel.description]
-        return [dict(zip(cols, row, strict=True)) for row in rel.fetchall()]
+        """DB に格納されている全レースの概要一覧を返す（スレッドセーフ）。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rel = cur.execute(
+                    """
+                    SELECT
+                        race_id,
+                        ANY_VALUE(race_name) AS race_name,
+                        ANY_VALUE(course) AS course,
+                        ANY_VALUE(track_condition) AS track_condition,
+                        COUNT(*) AS head_count
+                    FROM race_entries
+                    GROUP BY race_id
+                    ORDER BY race_id DESC
+                    """
+                )
+                cols = [desc[0] for desc in rel.description]
+                raw_rows = rel.fetchall()
+            finally:
+                cur.close()
+        return [dict(zip(cols, row, strict=True)) for row in raw_rows]
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
