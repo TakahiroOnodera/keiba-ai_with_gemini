@@ -1,0 +1,43 @@
+# 機密情報・環境変数（厳重管理）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+secrets/
+
+# OS・エディタ固有ファイル
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# ログ・一時ファイル
+*.log
+logs/
+tmp/
+temp/
+
+# Python 関連（将来利用時の標準除外設定）
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Node.js 関連（将来利用時の標準除外設定）
+node_modules/
+dist/
+build/
