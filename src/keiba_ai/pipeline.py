@@ -7,6 +7,7 @@ from pathlib import Path
 from keiba_ai.config import Settings
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
+from keiba_ai.ml.exotic import generate_top_exotic_candidates
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.schemas import HybridPipelineResult, InvestmentDecision
 
@@ -40,6 +41,10 @@ class HybridKeibaPipeline:
             raise ValueError(f"指定された race_id の出走データが存在しません: {race_id}")
 
         scored_horses = self._predictor.score_race(entries)
+        exotic_candidates = generate_top_exotic_candidates(
+            scored_horses=scored_horses,
+            min_expected_value=self._settings.min_expected_value,
+        )
         race_name = entries[0].race_name
 
         if dry_run:
@@ -56,6 +61,7 @@ class HybridKeibaPipeline:
                 race_id=race_id,
                 race_name=race_name,
                 scored_horses=scored_horses,
+                top_exotic_candidates=exotic_candidates,
                 decision=decision,
                 strategy=None,
             )
@@ -66,15 +72,22 @@ class HybridKeibaPipeline:
                 race_id=race_id,
                 race_name=race_name,
                 scored_horses=scored_horses,
+                top_exotic_candidates=exotic_candidates,
                 decision=decision,
                 strategy=None,
             )
 
-        strategy = self._analyzer.synthesize_race_strategy(entries, scored_horses, decision)
+        strategy = self._analyzer.synthesize_race_strategy(
+            entries,
+            scored_horses,
+            decision,
+            exotic_candidates=exotic_candidates,
+        )
         return HybridPipelineResult(
             race_id=race_id,
             race_name=race_name,
             scored_horses=scored_horses,
+            top_exotic_candidates=exotic_candidates,
             decision=decision,
             strategy=strategy,
             used_model=self._analyzer.last_used_model,

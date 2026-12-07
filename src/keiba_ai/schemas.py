@@ -54,6 +54,34 @@ class ScoredHorse(BaseModel):
     expected_value: float = Field(ge=0.0, description="単勝期待値（推定勝率 × 単勝オッズ）")
 
 
+class ExoticTicketCandidate(BaseModel):
+    """Harville の条件付き確率モデルに基づく連勝式馬券（馬連・ワイド・三連複等）の理論評価。"""
+
+    bet_type: str = Field(description="券種（馬連 / 馬単 / ワイド / 三連複 / 三連単）")
+    horse_numbers: list[int] = Field(description="対象馬番の組み合わせ")
+    hit_prob: float = Field(ge=0.0, le=1.0, description="Harville 公式による理論的中確率")
+    fair_odds: float = Field(gt=0.0, description="理論損益分岐オッズ（1 / hit_prob）")
+    min_profitable_odds: float = Field(
+        gt=0.0,
+        description="目標期待値閾値を満たすために必要な最低オッズ",
+    )
+    market_odds: float | None = Field(default=None, description="実オッズ（提供された場合）")
+    expected_value: float | None = Field(
+        default=None,
+        description="実オッズ提供時の連勝式期待値",
+    )
+
+
+class DutchingPlan(BaseModel):
+    """複数買い目への均等払戻（合成オッズ・ダッチング）資金配分計画。"""
+
+    total_budget: int = Field(ge=0, description="配分対象予算合計（円）")
+    allocated_total: int = Field(ge=0, description="100円単位丸め後の実配分合計（円）")
+    synthetic_odds: float = Field(gt=0.0, description="合成オッズ")
+    allocations: dict[str, int] = Field(description="買い目識別子 -> 購入金額（100円単位）")
+    expected_payout: int = Field(ge=0, description="いずれか1点的中時の概算払戻金額（円）")
+
+
 class TrainingMetrics(BaseModel):
     """LightGBM モデル学習およびレース単位ホールドアウト検証の評価指標。"""
 
@@ -125,6 +153,10 @@ class HybridPipelineResult(BaseModel):
     race_id: str = Field(description="レースID")
     race_name: str = Field(description="レース名")
     scored_horses: list[ScoredHorse] = Field(description="期待値降順の定量スコアリング結果")
+    top_exotic_candidates: list[ExoticTicketCandidate] = Field(
+        default_factory=list,
+        description="Harville 公式に基づく連勝式馬券の上位理論確率・必要オッズ一覧",
+    )
     decision: InvestmentDecision = Field(description="投資判定ゲート結果")
     strategy: RaceStrategyReport | None = Field(
         default=None,

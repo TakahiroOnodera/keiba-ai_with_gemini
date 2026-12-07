@@ -1,23 +1,24 @@
 # keiba-ai_with_gemini
 
-LightGBM 定量予測モデル・ROIバックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム。
+LightGBM 定量予測・Harville 連勝式理論確率・ROIバックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム。
 
 ## アーキテクチャ概要
 
-本プロジェクトは「市場オッズから独立したファンダメンタル勝率・期待値（EV）算出」と「定性的な展開・馬場推論および投資可否ゲート」を分離・統合するハイブリッド構成を採用しています。
+本プロジェクトは「市場オッズから独立したファンダメンタル勝率・期待値（EV）算出」「Harville 公式による連勝式理論確率・合成オッズ配分」と「Gemini による定性展開推論および投資可否ゲート」を統合するハイブリッド構成を採用しています。
 
-1. **データ基盤層 (`src/keiba_ai/data/`)**
-   - **日本語・英語 CSV 自動正規化**: 標準英語カラムに加え、国内競馬データで一般的な日本語ヘッダー（`レースID`, `馬番`, `単勝オッズ`, `上がり3F`, `スピード指数`, `脚質` (`逃げ`/`先行`/`差し`/`追込`), `着順` 等）を自動マッピングし **Pydantic v2** で厳密検証
-   - **DuckDB** によるローカルカラムナ分析データベースへの冪等（Idempotent）格納・高速クエリ
-2. **定量予測・学習層 (`src/keiba_ai/ml/`)**
-   - **レース内相対特徴量エンジニアリング**: オッズによる市場追従（過学習）を防ぐためオッズを説明変数から除外し、レース内相対Zスコア（スピード指数・上がり3F）、平均斤量差、逃げ・先行馬比率（ペース負荷指標）の8次元特徴量を生成
-   - **時系列分割 LightGBM 学習 (`trainer.py`)**: 同一レース内のデータリークを防ぐレース単位の時系列ホールドアウト分割により LightGBM 二値分類モデルを学習・評価（LogLoss / Brier Score / Top-1 的中率）
+1. **データ基盤・HTML取得層 (`src/keiba_ai/data/`)**
+   - **日本語・英語 CSV 自動正規化 (`repository.py`)**: 標準英語カラムに加え、日本語ヘッダー（`レースID`, `馬番`, `単勝オッズ`, `上がり3F`, `スピード指数`, `脚質` (`逃げ`/`先行`/`差し`/`追込`), `着順` 等）を自動マッピングし **Pydantic v2** で厳密検証して **DuckDB** に冪等格納
+   - **出馬表 HTML パーサー & レート制限フェッチャー (`scraper.py`)**: 国内競馬サイト特有の `EUC-JP` / `CP932` / `UTF-8` 文字コード自動判定に対応し、保存済み HTML または URL（最小間隔保証付き）から出走表を抽出
+2. **定量予測・連勝式理論確率層 (`src/keiba_ai/ml/`)**
+   - **レース内相対特徴量 & 時系列分割 LightGBM (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外し、レース内相対Zスコア（指数・上がり3F）、平均斤量差、逃げ・先行馬比率（ペース負荷）の8次元特徴量で市場独立の勝率を推定
+   - **Harville 連勝式エンジン & ダッチング配分 (`exotic.py`)**: 単勝勝率ベクトルから馬単・馬連・ワイド・三連複・三連単の理論的中確率と目標EV達成オッズを導出し、合成オッズおよび100円単位の均等払戻配分を計算
 3. **バックテスト・資金管理層 (`src/keiba_ai/backtest/`)**
-   - JRA の **100円単位購入・払戻計算ルール** に準拠した単勝バリュー投資シミュレーター
-   - 定額投資（`flat`）および上限キャップ付き **フラクショナル・ケリー基準（`kelly`）** による回収率（ROI）・純損益・最大ドローダウンを算出
+   - JRA **100円単位購入・払戻ルール** 準拠の単勝バリュー投資シミュレーター（定額 `flat` ／上限キャップ付きフラクショナル・ケリー基準 `kelly`）
 4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
-   - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定し、期待値の薄いレースを自動見送り（「ケン」判定による資金・トークン保護）
-   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: プライマリモデル `gemini-4-carbon`（有料枠有効時に自動使用）から、無料枠制限（429）や一時的高負荷（503）発生時には `gemini-4-hydrogen` → `gemini-3.5-flash-lite` 群へ自動フェイルオーバーし、Pydantic JSON Schema に厳密準拠した展開分析と資金配分（合計100%）付き推奨買い目を出力
+   - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定し、期待値の薄いレースを自動見送り（「ケン」判定）
+   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: 単勝EVおよび Harville 連勝式理論確率を入力コンテキストに統合し、`gemini-4-carbon`（有料枠有効時）から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替して資金配分合計100%の推奨買い目を生成
+5. **ローカル Web クオンツダッシュボード (`src/keiba_ai/web/`)**
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバーにより、単勝EV・Harville連勝式確率表・Gemini買い目推論・ケリー基準バックテスト結果をブラウザ上でインタラクティブに操作・可視化
 
 ## ディレクトリ構成
 
@@ -27,71 +28,67 @@ keiba-ai_with_gemini/
 ├── .github/workflows/ci.yml              # GitHub Actions CI (uv + ruff + pytest)
 ├── data/sample/
 │   ├── sample_entries.csv                # 予想用サンプル出馬表 CSV
-│   └── sample_historical_results.csv     # 学習・バックテスト用サンプル過去確定結果 CSV
+│   ├── sample_historical_results.csv     # 学習・バックテスト用サンプル過去確定結果 CSV
+│   └── sample_shutuba.html               # HTML インポート検証用サンプル出馬表
 ├── pyproject.toml                        # パッケージ依存関係・Ruff・Pytest 設定
 ├── src/keiba_ai/
-│   ├── __main__.py                       # 統合 CLI (predict / train / backtest)
+│   ├── __main__.py                       # 統合 CLI (predict / train / backtest / import-html / dutching / serve)
 │   ├── config.py                         # 環境変数ローダー（SecretStr による API キー保護）
 │   ├── schemas.py                        # Pydantic ドメインモデル定義
 │   ├── pipeline.py                       # ハイブリッド推論オーケストレーター
-│   ├── data/repository.py                # DuckDB + 日本語/英語 CSV 正規化リポジトリ
+│   ├── data/
+│   │   ├── repository.py                 # DuckDB + 日本語/英語 CSV 正規化リポジトリ
+│   │   └── scraper.py                    # EUC-JP/UTF-8 対応 HTML パーサー & レート制限フェッチャー
 │   ├── ml/
 │   │   ├── predictor.py                  # 相対特徴量生成・LightGBM 推論器
-│   │   └── trainer.py                    # レース単位時系列分割トレーナー
+│   │   ├── trainer.py                    # レース単位時系列分割トレーナー
+│   │   └── exotic.py                     # Harville 連勝式確率・合成オッズ・ダッチング計算
 │   ├── backtest/simulator.py             # 定額・ケリー基準 ROI バックテスター
-│   └── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー
+│   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー
+│   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
 └── tests/                                # ユニット・統合テストスイート
 ```
 
 ## セットアップ手順
 
-### 1. 環境変数の設定
-
-`.env.example` を `.env` にコピーし、Google AI Studio で取得した `GEMINI_API_KEY` を設定します（`.env` は Git 管理対象外です）。
-
 ```powershell
 Copy-Item .env.example .env
-# .env 内の GEMINI_API_KEY を設定
-```
+# .env 内の GEMINI_API_KEY を設定（Git追跡対象外）
 
-### 2. 仮想環境の構築と依存パッケージのインストール
-
-`uv` を使用する場合:
-
-```powershell
-uv sync --all-extras --dev
-```
-
-標準の `venv` + `pip` を使用する場合:
-
-```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
 ## CLI 実行方法
 
-### 1. LightGBM モデルの学習 (`train`)
+### 1. Web クオンツダッシュボードの起動 (`serve`)
 
 ```powershell
-.\.venv\Scripts\python.exe -m keiba_ai train --csv data/sample/sample_historical_results.csv --model-out models/lgbm_win.txt
+.\.venv\Scripts\python.exe -m keiba_ai serve --port 8000
+# ブラウザで http://127.0.0.1:8000 を開く
 ```
 
-### 2. 回収率・ドローダウンのバックテスト (`backtest`)
+### 2. 出馬表 HTML のインポート (`import-html`) とレース推論 (`predict`)
 
 ```powershell
-# フラクショナル・ケリー基準でのシミュレーション
-.\.venv\Scripts\python.exe -m keiba_ai backtest --csv data/sample/sample_historical_results.csv --model-file models/lgbm_win.txt --strategy kelly
+# ローカル保存 HTML（または --url）を DuckDB に取込
+.\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
+
+# 取り込んだレースに対してハイブリッド推論を実行（--dry-run で API 呼び出しなしの高速定量・連勝式分析）
+.\.venv\Scripts\python.exe -m keiba_ai predict --race-id 202612280611 --skip-ingest
 ```
 
-### 3. レース予想・買い目生成 (`predict`)
+### 3. 合成オッズ・ダッチング資金配分計算 (`dutching`)
 
 ```powershell
-# ドライラン（API キー不要・ローカル定量 EV スコアリングのみ）
-.\.venv\Scripts\python.exe -m keiba_ai predict --csv data/sample/sample_entries.csv --race-id 202612270611 --dry-run
+.\.venv\Scripts\python.exe -m keiba_ai dutching --budget 10000 --odds "単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8"
+```
 
-# フル推論（Gemini Decision 1 参戦ゲート + Gemini 4 Hydrogen / Carbon 構造化買い目生成）
-.\.venv\Scripts\python.exe -m keiba_ai predict --csv data/sample/sample_entries.csv --race-id 202612270611 --gemini-model gemini-4-carbon
+### 4. LightGBM モデル学習 (`train`) とバックテスト (`backtest`)
+
+```powershell
+.\.venv\Scripts\python.exe -m keiba_ai train --csv data/sample/sample_historical_results.csv
+.\.venv\Scripts\python.exe -m keiba_ai backtest --strategy kelly
 ```
 
 ## 品質検証（Lint / Test）

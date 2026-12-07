@@ -13,6 +13,7 @@ from google import genai
 
 from keiba_ai.config import Settings
 from keiba_ai.schemas import (
+    ExoticTicketCandidate,
     HorseEntry,
     InvestmentDecision,
     RaceStrategyReport,
@@ -42,8 +43,9 @@ class DecisionsResourceProtocol(Protocol):
 def format_race_context(
     entries: list[HorseEntry],
     scored_horses: list[ScoredHorse],
+    exotic_candidates: list[ExoticTicketCandidate] | None = None,
 ) -> str:
-    """Gemini への入力用にレース条件・定量スコア・定性メモを構造化テキストへ整形する。"""
+    """Gemini への入力用にレース条件・定量スコア・連勝式理論確率・定性メモを整形する。"""
     score_by_num = {s.horse_number: s for s in scored_horses}
     first = entries[0]
     lines = [
@@ -61,6 +63,16 @@ def format_race_context(
             f"期待値EV:{sc.expected_value:.2f} | "
             f"メモ:{entry.qualitative_note}"
         )
+
+    if exotic_candidates:
+        lines.append("--- Harville 連勝式理論的中確率・損益分岐オッズ上位 ---")
+        for cand in exotic_candidates:
+            nums_str = "-".join(str(n) for n in cand.horse_numbers)
+            lines.append(
+                f"{cand.bet_type} {nums_str}: 理論的中率 {cand.hit_prob:.1%} "
+                f"(適正 {cand.fair_odds:.1f}倍 / "
+                f"目標EV達成 {cand.min_profitable_odds:.1f}倍以上)"
+            )
     return "\n".join(lines)
 
 
@@ -213,9 +225,10 @@ class GeminiRaceAnalyzer:
         entries: list[HorseEntry],
         scored_horses: list[ScoredHorse],
         decision: InvestmentDecision,
+        exotic_candidates: list[ExoticTicketCandidate] | None = None,
     ) -> RaceStrategyReport:
         """Interactions API の構造化出力を用いて最終買い目戦略レポートを生成する。"""
-        context_text = format_race_context(entries, scored_horses)
+        context_text = format_race_context(entries, scored_horses, exotic_candidates)
         prompt = (
             f"{context_text}\n\n"
             f"--- 事前判定ゲート結果 ---\n"
