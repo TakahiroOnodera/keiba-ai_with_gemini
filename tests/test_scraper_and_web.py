@@ -1,0 +1,116 @@
+"""出馬表 HTML パーサー（EUC-JP/UTF-8）および Web クオンツダッシュボードのテスト。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from keiba_ai.__main__ import run_cli
+from keiba_ai.config import Settings
+from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.data.scraper import (
+    RateLimitedHtmlFetcher,
+    decode_race_html,
+    parse_shutuba_html,
+    parse_shutuba_html_file,
+)
+from keiba_ai.schemas import RunningStyle
+from keiba_ai.web.server import DashboardApp
+
+SAMPLE_HTML = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_shutuba.html"
+
+
+def test_parse_sample_shutuba_html_and_euc_jp_decoding() -> None:
+    """サンプル出馬表 HTML の抽出および EUC-JP エンコードバイト列の自動判別を検証する。"""
+    entries = parse_shutuba_html_file(SAMPLE_HTML, race_id="202612280611")
+    assert len(entries) == 4
+    assert entries[0].race_name == "ホープフルSサンプル"
+    assert entries[0].course == "中山芝2000m"
+    assert entries[0].track_condition == "良"
+    assert entries[0].running_style == RunningStyle.LEAD
+    assert entries[3].running_style == RunningStyle.CLOSER
+    assert entries[3].odds == 18.6
+
+    # 国内競馬サイトで一般的な EUC-JP バイト列のデコード・パース検証
+    euc_bytes = SAMPLE_HTML.read_text(encoding="utf-8").encode("euc_jp")
+    decoded = decode_race_html(euc_bytes)
+    euc_entries = parse_shutuba_html(decoded, race_id="202612280612")
+    assert len(euc_entries) == 4
+    assert euc_entries[1].horse_name == "マジックサンズ風"
+
+
+def test_rate_limited_fetcher_guardrails() -> None:
+    """レート制限フェッチャーの最小間隔バリデーションおよび不正スキーム拒否を検証する。"""
+    with pytest.raises(ValueError, match="1.0 秒以上"):
+        RateLimitedHtmlFetcher(min_interval_sec=0.2)
+
+    fetcher = RateLimitedHtmlFetcher(min_interval_sec=1.5)
+    with pytest.raises(ValueError, match="http:// または https://"):
+        fetcher.fetch_and_parse("file:///etc/passwd", race_id="20260000")
+
+
+def test_dashboard_app_routes_and_cli_extensions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Web ダッシュボードの全 REST エンドポイントおよび import-html / dutching CLI を検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    app = DashboardApp(
+        settings=Settings(),
+        repository=repo,
+        auto_seed_samples=True,
+    )
+    try:
+        status, ctype, html_body = app.handle_get("/")
+        assert status == 200
+        assert "text/html" in ctype
+        assert "Keiba AI with Gemini" in html_body
+
+        r_status, _, races_json = app.handle_get("/api/races")
+        assert r_status == 200
+        races_data = json.loads(races_json)
+        assert len(races_data["races"]) >= 9  # サンプル出馬表 + 過去8R + HTMLサンプル
+
+        p_status, _, pred_json = app.handle_post(
+            "/api/predict",
+            {"race_id": "202612280611", "dry_run": True},
+        )
+        assert p_status == 200
+        pred_data = json.loads(pred_json)
+        assert pred_data["race_name"] == "ホープフルSサンプル"
+        assert len(pred_data["top_exotic_candidates"]) > 0
+
+        d_status, _, dutch_json = app.handle_post(
+            "/api/dutching",
+            {"ticket_odds": {"馬連1-4": 8.0, "ワイド1-4": 3.5}, "total_budget": 5_000},
+        )
+        assert d_status == 200
+        dutch_data = json.loads(dutch_json)
+        assert dutch_data["synthetic_odds"] > 2.0
+
+        bt_status, _, bt_json = app.handle_get("/api/backtest?strategy=kelly")
+        assert bt_status == 200
+        assert json.loads(bt_json)["total_races"] == 8
+    finally:
+        app.close()
+
+    # CLI の import-html -> predict (--skip-ingest --dry-run) & dutching サブコマンド検証
+    temp_db = tmp_path / "html_cli.duckdb"
+    monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(temp_db))
+
+    imp_out = json.loads(
+        run_cli(["import-html", "--html", str(SAMPLE_HTML), "--race-id", "202612289999"])
+    )
+    assert imp_out["ingested_horses"] == 4
+
+    pred_out = json.loads(
+        run_cli(["predict", "--race-id", "202612289999", "--skip-ingest", "--dry-run"])
+    )
+    assert pred_out["race_name"] == "ホープフルSサンプル"
+
+    dutch_cli_out = json.loads(
+        run_cli(["dutching", "--budget", "6000", "--odds", "単勝4=18.6,ワイド1-4=4.5"])
+    )
+    assert dutch_cli_out["allocated_total"] > 0

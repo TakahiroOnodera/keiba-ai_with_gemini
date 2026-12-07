@@ -145,8 +145,14 @@ class RaceDataRepository:
 
         if not validated_entries:
             return 0
+        return self.ingest_entries(validated_entries)
 
-        race_ids = sorted({entry.race_id for entry in validated_entries})
+    def ingest_entries(self, entries: list[HorseEntry]) -> int:
+        """検証済み HorseEntry リストを DuckDB にレース単位で冪等保存する。"""
+        if not entries:
+            return 0
+
+        race_ids = sorted({entry.race_id for entry in entries})
         for rid in race_ids:
             self._conn.execute("DELETE FROM race_entries WHERE race_id = ?", [rid])
 
@@ -167,7 +173,7 @@ class RaceDataRepository:
                 e.qualitative_note,
                 e.finish_position,
             )
-            for e in validated_entries
+            for e in entries
         ]
         self._conn.executemany(
             """
@@ -176,7 +182,7 @@ class RaceDataRepository:
             """,
             params,
         )
-        return len(validated_entries)
+        return len(entries)
 
     def get_race_entries(self, race_id: str) -> list[HorseEntry]:
         """指定レースIDの出走馬一覧を馬番昇順で取得する。"""
@@ -237,6 +243,24 @@ class RaceDataRepository:
             entry = HorseEntry.model_validate(dict(zip(columns, row, strict=True)))
             grouped[entry.race_id].append(entry)
         return dict(grouped)
+
+    def list_races(self) -> list[dict[str, object]]:
+        """DB に格納されている全レースの概要一覧を返す。"""
+        rel = self._conn.execute(
+            """
+            SELECT
+                race_id,
+                ANY_VALUE(race_name) AS race_name,
+                ANY_VALUE(course) AS course,
+                ANY_VALUE(track_condition) AS track_condition,
+                COUNT(*) AS head_count
+            FROM race_entries
+            GROUP BY race_id
+            ORDER BY race_id DESC
+            """
+        )
+        cols = [desc[0] for desc in rel.description]
+        return [dict(zip(cols, row, strict=True)) for row in rel.fetchall()]
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""
