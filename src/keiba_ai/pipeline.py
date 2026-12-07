@@ -1,0 +1,81 @@
+"""データ取込・定量ML予測・Gemini意思決定を統合するハイブリッド推論パイプライン。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from keiba_ai.config import Settings
+from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
+from keiba_ai.ml.predictor import QuantitativePredictor
+from keiba_ai.schemas import HybridPipelineResult, InvestmentDecision
+
+
+class HybridKeibaPipeline:
+    """定量スコアと Gemini 定性推論を一貫実行するファサードクラス。"""
+
+    def __init__(
+        self,
+        repository: RaceDataRepository,
+        predictor: QuantitativePredictor,
+        analyzer: GeminiRaceAnalyzer,
+        settings: Settings,
+    ) -> None:
+        self._repository = repository
+        self._predictor = predictor
+        self._analyzer = analyzer
+        self._settings = settings
+
+    def ingest_csv(self, csv_path: Path) -> int:
+        """出馬表 CSV を DuckDB リポジトリへ取り込む。"""
+        return self._repository.ingest_csv(csv_path)
+
+    def run_race(self, race_id: str, dry_run: bool = False) -> HybridPipelineResult:
+        """指定レースの定量スコアリング・参戦判定・買い目構築を実行する。
+
+        dry_run=True の場合は Gemini API を呼び出さず、ローカル定量EV評価のみを実行する。
+        """
+        entries = self._repository.get_race_entries(race_id)
+        if not entries:
+            raise ValueError(f"指定された race_id の出走データが存在しません: {race_id}")
+
+        scored_horses = self._predictor.score_race(entries)
+        race_name = entries[0].race_name
+
+        if dry_run:
+            max_ev = max((s.expected_value for s in scored_horses), default=0.0)
+            passes_ev = max_ev >= self._settings.min_expected_value
+            decision = InvestmentDecision(
+                should_invest=passes_ev,
+                invest_probability=1.0 if passes_ev else 0.0,
+                confidence=1.0,
+                pace_scenario="dry_run",
+                skip_reason=None if passes_ev else "ドライラン: 最大期待値が閾値未満",
+            )
+            return HybridPipelineResult(
+                race_id=race_id,
+                race_name=race_name,
+                scored_horses=scored_horses,
+                decision=decision,
+                strategy=None,
+            )
+
+        decision = self._analyzer.evaluate_investment_gate(entries, scored_horses)
+        if not decision.should_invest:
+            return HybridPipelineResult(
+                race_id=race_id,
+                race_name=race_name,
+                scored_horses=scored_horses,
+                decision=decision,
+                strategy=None,
+            )
+
+        strategy = self._analyzer.synthesize_race_strategy(entries, scored_horses, decision)
+        return HybridPipelineResult(
+            race_id=race_id,
+            race_name=race_name,
+            scored_horses=scored_horses,
+            decision=decision,
+            strategy=strategy,
+            used_model=self._analyzer.last_used_model,
+        )
