@@ -1,0 +1,112 @@
+"""ROI バックテストシミュレーターおよび統合 CLI サブコマンドのテスト。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from keiba_ai.__main__ import run_cli
+from keiba_ai.backtest.simulator import compute_kelly_stake, run_backtest
+from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.ml.predictor import QuantitativePredictor
+
+SAMPLE_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_entries.csv"
+HIST_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_historical_results.csv"
+
+
+def test_kelly_stake_calculation_rules() -> None:
+    """ケリー基準の100円単位丸め・マイナス期待値見送り・上限キャップを検証する。"""
+    # 期待値マイナス (0.10 * 5.0 = 0.50 < 1.0) の場合は賭け金 0 円
+    assert compute_kelly_stake(win_prob=0.10, odds=5.0, bankroll=100_000) == 0
+
+    # プラス期待値かつ上限キャップ 5% (100,000 * 0.05 = 5,000円) 以下に制御されること
+    stake = compute_kelly_stake(
+        win_prob=0.50,
+        odds=4.0,
+        bankroll=100_000,
+        kelly_fraction=0.50,
+        max_bet_fraction=0.05,
+    )
+    assert stake == 5_000
+    assert stake % 100 == 0
+
+
+def test_backtest_flat_and_kelly_execution() -> None:
+    """確定結果データに対する定額・ケリー双方のバックテスト集計整合性を検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(HIST_CSV)
+        completed = repo.get_completed_races()
+    finally:
+        repo.close()
+
+    predictor = QuantitativePredictor()
+    flat_report = run_backtest(
+        completed_races=completed,
+        predictor=predictor,
+        min_expected_value=1.05,
+        strategy="flat",
+        flat_stake=1_000,
+    )
+    assert flat_report.total_races == 8
+    assert flat_report.total_bets > 0
+    assert flat_report.total_staked == flat_report.total_bets * 1_000
+    assert flat_report.net_profit == flat_report.total_return - flat_report.total_staked
+
+    kelly_report = run_backtest(
+        completed_races=completed,
+        predictor=predictor,
+        min_expected_value=1.05,
+        strategy="kelly",
+    )
+    assert kelly_report.total_races == 8
+    assert kelly_report.total_staked % 100 == 0
+
+
+def test_cli_train_backtest_and_predict_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CLI の train -> backtest -> predict (--dry-run) 一連フローを検証する。"""
+    temp_db = tmp_path / "cli_test.duckdb"
+    temp_model = tmp_path / "cli_lgbm.txt"
+    monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(temp_db))
+
+    train_json = run_cli(
+        ["train", "--csv", str(HIST_CSV), "--model-out", str(temp_model), "--rounds", "20"]
+    )
+    train_data = json.loads(train_json)
+    assert train_data["num_train_races"] == 6
+    assert temp_model.exists()
+
+    bt_json = run_cli(
+        [
+            "backtest",
+            "--csv",
+            str(HIST_CSV),
+            "--model-file",
+            str(temp_model),
+            "--strategy",
+            "flat",
+        ]
+    )
+    bt_data = json.loads(bt_json)
+    assert bt_data["total_races"] == 8
+
+    # サブコマンド省略時の後方互換ドライランも検証
+    pred_json = run_cli(
+        [
+            "--csv",
+            str(SAMPLE_CSV),
+            "--race-id",
+            "202612270611",
+            "--model-file",
+            str(temp_model),
+            "--dry-run",
+        ]
+    )
+    pred_data = json.loads(pred_json)
+    assert pred_data["race_id"] == "202612270611"
+    assert len(pred_data["scored_horses"]) == 6

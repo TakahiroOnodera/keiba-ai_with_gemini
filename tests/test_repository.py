@@ -1,4 +1,4 @@
-"""DuckDB データリポジトリのユニットテスト。"""
+"""DuckDB データリポジトリおよび日本語 CSV 正規化のユニットテスト。"""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.schemas import RunningStyle
 
 SAMPLE_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_entries.csv"
 
@@ -26,6 +27,32 @@ def test_ingest_and_query_race_entries() -> None:
         assert len(entries) == 6
         assert [e.horse_number for e in entries] == [1, 2, 3, 4, 5, 6]
         assert entries[0].course == "中山芝2500m"
+        assert entries[0].finish_position is None
+    finally:
+        repo.close()
+
+
+def test_japanese_header_and_running_style_mapping(tmp_path: Path) -> None:
+    """日本語カラム名・日本語脚質表記・着順カラムが正しく正規化されることを検証する。"""
+    jp_csv = tmp_path / "jp_results.csv"
+    jp_csv.write_text(
+        "レースID,レース名,コース,馬場,馬番,馬名,騎手,斤量,単勝オッズ,上がり3F,スピード指数,脚質,コメント,着順\n"
+        "20260701,テスト特別,東京芝1800m,良,1,ニゲイチバン,武豊,57.0,4.5,34.2,95.0,逃げ,好仕上がり,2\n"
+        "20260701,テスト特別,東京芝1800m,良,2,サシキリオー,ルメール,57.0,2.8,33.4,98.0,差し,決め手上位,1\n",
+        encoding="utf-8",
+    )
+
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        ingested = repo.ingest_csv(jp_csv)
+        assert ingested == 2
+
+        completed = repo.get_completed_races()
+        assert "20260701" in completed
+        runners = completed["20260701"]
+        assert runners[0].running_style == RunningStyle.ESCAPE
+        assert runners[1].running_style == RunningStyle.STALK
+        assert runners[1].finish_position == 1
     finally:
         repo.close()
 

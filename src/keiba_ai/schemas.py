@@ -1,6 +1,6 @@
 """ハイブリッド競馬 AI のドメインスキーマ定義。
 
-出走表データ、定量 ML スコア、Decisions API 投資判定、および Interactions API 構造化出力を定義する。
+出走表データ、定量 ML スコア、学習・バックテスト評価指標、および Gemini 構造化出力を定義する。
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ class RunningStyle(StrEnum):
 
 
 class HorseEntry(BaseModel):
-    """レース出走馬の入力データレコード。"""
+    """レース出走馬の入力データレコード（未確定出馬表・過去確定結果の双方に対応）。"""
 
     race_id: str = Field(description="一意のレースID（例: 202612270611）")
     race_name: str = Field(description="レース名")
@@ -35,6 +35,12 @@ class HorseEntry(BaseModel):
     speed_index: float = Field(gt=0.0, description="過去走スピード指数")
     running_style: RunningStyle = Field(description="脚質区分")
     qualitative_note: str = Field(default="", description="調教・陣営コメント・コース適性メモ")
+    finish_position: int | None = Field(
+        default=None,
+        ge=1,
+        le=18,
+        description="確定着順（過去レース学習・バックテスト用。予想時は None）",
+    )
 
 
 class ScoredHorse(BaseModel):
@@ -46,6 +52,39 @@ class ScoredHorse(BaseModel):
     raw_score: float = Field(description="モデル出力ロジットまたは生スコア")
     win_prob: float = Field(ge=0.0, le=1.0, description="正規化済み推定勝率")
     expected_value: float = Field(ge=0.0, description="単勝期待値（推定勝率 × 単勝オッズ）")
+
+
+class TrainingMetrics(BaseModel):
+    """LightGBM モデル学習およびレース単位ホールドアウト検証の評価指標。"""
+
+    num_train_races: int = Field(ge=1, description="学習に使用したレース数")
+    num_val_races: int = Field(ge=1, description="検証に使用したレース数")
+    train_logloss: float = Field(ge=0.0, description="学習データの LogLoss")
+    val_logloss: float = Field(ge=0.0, description="検証データの正規化後 LogLoss")
+    val_brier_score: float = Field(ge=0.0, description="検証データの Brier スコア")
+    val_top1_accuracy: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="検証レースにおけるモデル勝率1位馬の実際の勝率（的中率）",
+    )
+    model_path: str | None = Field(default=None, description="保存先モデルファイルパス")
+
+
+class BacktestReport(BaseModel):
+    """過去確定レースに対する期待値投資シミュレーション（バックテスト）結果。"""
+
+    strategy: str = Field(description="資金配分方式（flat / kelly）")
+    min_expected_value: float = Field(description="適用した最小期待値（EV）閾値")
+    total_races: int = Field(ge=0, description="評価対象レース総数")
+    bet_races: int = Field(ge=0, description="実際に馬券を購入した参戦レース数")
+    total_bets: int = Field(ge=0, description="総購入点数")
+    hits: int = Field(ge=0, description="的中件数")
+    hit_rate: float = Field(ge=0.0, le=1.0, description="購入馬券ベースの的中率")
+    total_staked: int = Field(ge=0, description="総投資金額（円）")
+    total_return: int = Field(ge=0, description="総払戻金額（円）")
+    net_profit: int = Field(description="純損益（円）")
+    roi_pct: float = Field(ge=0.0, description="回収率（%）")
+    max_drawdown: int = Field(ge=0, description="最大ドローダウン（円）")
 
 
 class InvestmentDecision(BaseModel):

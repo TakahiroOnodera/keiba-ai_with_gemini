@@ -1,8 +1,13 @@
-"""DuckDB および Pydantic v2 を用いたレースデータ取込・クエリ基盤。"""
+"""DuckDB および Pydantic v2 を用いたレースデータ取込・クエリ基盤。
+
+英語標準ヘッダーに加え、一般的な国内競馬データ（日本語CSVヘッダーおよび日本語脚質表記）の
+自動正規化マッピングをサポートする。
+"""
 
 from __future__ import annotations
 
 import csv
+from collections import defaultdict
 from pathlib import Path
 
 import duckdb
@@ -22,8 +27,56 @@ _REQUIRED_COLUMNS = (
     "last_3f_avg",
     "speed_index",
     "running_style",
-    "qualitative_note",
 )
+
+# 日本語 CSV カラム名 -> 標準スキーマ名へのエイリアスマップ
+_COLUMN_ALIASES: dict[str, str] = {
+    "レースID": "race_id",
+    "レース名": "race_name",
+    "コース": "course",
+    "馬場": "track_condition",
+    "馬場状態": "track_condition",
+    "馬番": "horse_number",
+    "馬名": "horse_name",
+    "騎手": "jockey_name",
+    "騎手名": "jockey_name",
+    "斤量": "weight_carried",
+    "負担重量": "weight_carried",
+    "オッズ": "odds",
+    "単勝オッズ": "odds",
+    "単勝": "odds",
+    "上がり3F": "last_3f_avg",
+    "平均上がり3F": "last_3f_avg",
+    "スピード指数": "speed_index",
+    "指数": "speed_index",
+    "脚質": "running_style",
+    "メモ": "qualitative_note",
+    "コメント": "qualitative_note",
+    "備考": "qualitative_note",
+    "着順": "finish_position",
+    "確定着順": "finish_position",
+}
+
+# 日本語脚質ラベル -> RunningStyle 値への正規化マップ
+_RUNNING_STYLE_ALIASES: dict[str, str] = {
+    "逃げ": "escape",
+    "先行": "lead",
+    "差し": "stalk",
+    "追込": "closer",
+    "追い込み": "closer",
+}
+
+
+def normalize_column_name(raw_name: str) -> str:
+    """CSV ヘッダー名をトリムし、日本語エイリアスがあれば標準カラム名へ変換する。"""
+    cleaned = raw_name.strip()
+    return _COLUMN_ALIASES.get(cleaned, cleaned)
+
+
+def normalize_running_style(raw_value: str) -> str:
+    """脚質の日本語表記または英語表記を標準 Enum 値へ正規化する。"""
+    cleaned = raw_value.strip().lower()
+    return _RUNNING_STYLE_ALIASES.get(raw_value.strip(), cleaned)
 
 
 class RaceDataRepository:
@@ -37,7 +90,7 @@ class RaceDataRepository:
         self._init_schema()
 
     def _init_schema(self) -> None:
-        """DuckDB 上の出走表テーブルを初期化する。"""
+        """DuckDB 上の出走表・結果テーブルを初期化する。"""
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS race_entries (
@@ -54,25 +107,41 @@ class RaceDataRepository:
                 speed_index DOUBLE NOT NULL,
                 running_style VARCHAR NOT NULL,
                 qualitative_note VARCHAR NOT NULL,
+                finish_position INTEGER,
                 PRIMARY KEY (race_id, horse_number)
             )
             """
         )
 
     def ingest_csv(self, csv_path: Path) -> int:
-        """CSV ファイルを Pydantic で厳密検証し、DuckDB に冪等登録する。"""
+        """英語・日本語ヘッダーの CSV を Pydantic で検証し、DuckDB に冪等登録する。"""
         with csv_path.open("r", encoding="utf-8-sig", newline="") as fp:
             reader = csv.DictReader(fp)
-            fieldnames = reader.fieldnames or []
-            missing = [col for col in _REQUIRED_COLUMNS if col not in fieldnames]
+            raw_fields = reader.fieldnames or []
+            header_map = {raw: normalize_column_name(raw) for raw in raw_fields}
+            canonical_fields = set(header_map.values())
+
+            missing = [col for col in _REQUIRED_COLUMNS if col not in canonical_fields]
             if missing:
                 missing_str = ", ".join(missing)
                 raise ValueError(f"CSV に必須カラムが不足しています: {missing_str}")
 
             validated_entries: list[HorseEntry] = []
             for raw_row in reader:
-                cleaned = {col: (raw_row.get(col) or "").strip() for col in _REQUIRED_COLUMNS}
-                validated_entries.append(HorseEntry.model_validate(cleaned))
+                mapped: dict[str, object] = {}
+                for raw_col, canonical_col in header_map.items():
+                    val = (raw_row.get(raw_col) or "").strip()
+                    mapped[canonical_col] = val
+
+                mapped.setdefault("qualitative_note", "")
+                mapped["running_style"] = normalize_running_style(
+                    str(mapped.get("running_style", ""))
+                )
+
+                raw_pos = str(mapped.get("finish_position", "")).strip()
+                mapped["finish_position"] = int(raw_pos) if raw_pos.isdigit() else None
+
+                validated_entries.append(HorseEntry.model_validate(mapped))
 
         if not validated_entries:
             return 0
@@ -96,12 +165,14 @@ class RaceDataRepository:
                 e.speed_index,
                 e.running_style.value,
                 e.qualitative_note,
+                e.finish_position,
             )
             for e in validated_entries
         ]
         self._conn.executemany(
             """
-            INSERT INTO race_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO race_entries
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             params,
         )
@@ -124,7 +195,8 @@ class RaceDataRepository:
                 last_3f_avg,
                 speed_index,
                 running_style,
-                qualitative_note
+                qualitative_note,
+                finish_position
             FROM race_entries
             WHERE race_id = ?
             ORDER BY horse_number ASC
@@ -134,6 +206,37 @@ class RaceDataRepository:
         columns = [desc[0] for desc in rel.description]
         rows = rel.fetchall()
         return [HorseEntry.model_validate(dict(zip(columns, row, strict=True))) for row in rows]
+
+    def get_completed_races(self) -> dict[str, list[HorseEntry]]:
+        """確定着順 (finish_position) を持つ過去レース群を race_id 昇順で取得する。"""
+        rel = self._conn.execute(
+            """
+            SELECT
+                race_id,
+                race_name,
+                course,
+                track_condition,
+                horse_number,
+                horse_name,
+                jockey_name,
+                weight_carried,
+                odds,
+                last_3f_avg,
+                speed_index,
+                running_style,
+                qualitative_note,
+                finish_position
+            FROM race_entries
+            WHERE finish_position IS NOT NULL
+            ORDER BY race_id ASC, horse_number ASC
+            """
+        )
+        columns = [desc[0] for desc in rel.description]
+        grouped: dict[str, list[HorseEntry]] = defaultdict(list)
+        for row in rel.fetchall():
+            entry = HorseEntry.model_validate(dict(zip(columns, row, strict=True)))
+            grouped[entry.race_id].append(entry)
+        return dict(grouped)
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""
