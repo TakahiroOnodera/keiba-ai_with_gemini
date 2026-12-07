@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from keiba_ai.backtest.simulator import BetSizingStrategy, run_backtest
-from keiba_ai.config import Settings, normalize_gemini_model
+from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.predictor import QuantitativePredictor
@@ -39,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument(
         "--csv",
         type=Path,
-        default=Path("data/sample/sample_entries.csv"),
+        default=PROJECT_ROOT / "data" / "sample" / "sample_entries.csv",
         help="取り込む出馬表 CSV ファイルパス",
     )
     predict_parser.add_argument(
@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument(
         "--model-file",
         type=Path,
-        default=Path("models/lgbm_win.txt"),
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
         help="学習済み LightGBM モデルファイルパス（存在しない場合はベースライン推論）",
     )
     predict_parser.add_argument(
@@ -74,13 +74,13 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument(
         "--csv",
         type=Path,
-        default=Path("data/sample/sample_historical_results.csv"),
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
         help="確定着順を含む過去レース CSV ファイルパス",
     )
     train_parser.add_argument(
         "--model-out",
         type=Path,
-        default=Path("models/lgbm_win.txt"),
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
         help="学習済み LightGBM モデルの出力先パス",
     )
     train_parser.add_argument(
@@ -98,13 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser.add_argument(
         "--csv",
         type=Path,
-        default=Path("data/sample/sample_historical_results.csv"),
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
         help="バックテスト対象の過去レース CSV ファイルパス",
     )
     bt_parser.add_argument(
         "--model-file",
         type=Path,
-        default=Path("models/lgbm_win.txt"),
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
         help="使用する学習済み LightGBM モデルパス（未存在時はベースライン推論）",
     )
     bt_parser.add_argument(

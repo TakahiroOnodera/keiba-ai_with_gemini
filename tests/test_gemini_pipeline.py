@@ -79,7 +79,7 @@ def test_secret_masking_and_deprecated_model_substitution() -> None:
     )
     assert raw_secret not in repr(settings)
     assert raw_secret not in str(settings)
-    assert settings.gemini_model == "gemini-4-hydrogen"
+    assert settings.gemini_model == "gemini-4-carbon"
 
 
 def test_hybrid_pipeline_invest_and_structured_output() -> None:
@@ -142,7 +142,7 @@ def test_hybrid_pipeline_invest_and_structured_output() -> None:
     # Gemini 4 仕様検証: generation_config に非推奨の temperature を含めないこと
     assert len(fake_interactions.calls) == 1
     call_kwargs = fake_interactions.calls[0]
-    assert call_kwargs["model"] == "gemini-4-hydrogen"
+    assert call_kwargs["model"] == "gemini-4-carbon"
     assert "generation_config" not in call_kwargs
 
 
@@ -186,3 +186,62 @@ def test_hybrid_pipeline_skips_when_decision_gate_rejects() -> None:
     assert result.decision.should_invest is False
     assert result.strategy is None
     assert len(fake_interactions.calls) == 0
+
+
+def test_interactions_503_failover_to_fallback_model() -> None:
+    """503 高負荷エラー発生時に代替モデルへ自動フェイルオーバーすることを検証する。"""
+    expected_report = RaceStrategyReport(
+        race_id="202612270611",
+        pace_analysis="代替モデルによる展開推論",
+        top_pick_horse_number=5,
+        value_pick_horse_numbers=[1],
+        risk_factors=["馬場急変"],
+        tickets=[
+            RecommendedTicket(
+                bet_type="単勝",
+                horse_numbers=[5],
+                allocation_pct=100,
+                rationale="期待値最上位",
+            )
+        ],
+    )
+
+    class _FlakyInteractionsResource:
+        def __init__(self) -> None:
+            self.attempted_models: list[str] = []
+
+        def create(self, **kwargs: object) -> _FakeInteractionResponse:
+            model = str(kwargs["model"])
+            self.attempted_models.append(model)
+            if model == "gemini-4-carbon":
+                raise RuntimeError(
+                    "Error code: 503 - {'error': {'code': 'service_unavailable', "
+                    "'message': 'gemini-4-carbon is currently experiencing high demand'}}"
+                )
+            return _FakeInteractionResponse(output_text=expected_report.model_dump_json())
+
+    flaky_interactions = _FlakyInteractionsResource()
+    fake_decisions = _FakeDecisionsResource(invest_prob=0.82, pace="high_pace")
+    settings = Settings(gemini_api_key=SecretStr("mock-key"))
+
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        analyzer = GeminiRaceAnalyzer(
+            settings=settings,
+            v1_client=_FakeClient(interactions=flaky_interactions),  # type: ignore[arg-type]
+            v1beta_client=_FakeClient(decisions=fake_decisions),
+        )
+        pipeline = HybridKeibaPipeline(
+            repository=repo,
+            predictor=QuantitativePredictor(),
+            analyzer=analyzer,
+            settings=settings,
+        )
+        pipeline.ingest_csv(SAMPLE_CSV)
+        result = pipeline.run_race("202612270611")
+    finally:
+        repo.close()
+
+    assert flaky_interactions.attempted_models == ["gemini-4-carbon", "gemini-4-hydrogen"]
+    assert result.strategy is not None
+    assert result.strategy.top_pick_horse_number == 5

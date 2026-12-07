@@ -130,3 +130,7 @@ class HybridPipelineResult(BaseModel):
         default=None,
         description="買い目戦略レポート（見送り判定またはドライラン時は None）",
     )
+    used_model: str | None = Field(
+        default=None,
+        description="買い目戦略生成に実際に使用された Interactions API モデル名",
+    )

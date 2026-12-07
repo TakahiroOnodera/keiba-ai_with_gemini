@@ -77,4 +77,5 @@ class HybridKeibaPipeline:
             scored_horses=scored_horses,
             decision=decision,
             strategy=strategy,
+            used_model=self._analyzer.last_used_model,
         )

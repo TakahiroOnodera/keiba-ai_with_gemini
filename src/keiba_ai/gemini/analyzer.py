@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Protocol
 
 from google import genai
@@ -63,6 +64,32 @@ def format_race_context(
     return "\n".join(lines)
 
 
+def _is_permanent_model_unavailable(exc: Exception) -> bool:
+    """無料枠上限 0 (Paid専用) や提供終了 (404) など即時スキップ対象かを判定する。"""
+    lowered = str(exc).lower()
+    return "limit: 0" in lowered or "no longer available" in lowered or "404" in lowered
+
+
+def _is_transient_capacity_error(exc: Exception) -> bool:
+    """503 高負荷・429 制限・タイムアウトなど代替モデルへの切替対象かを判定する。"""
+    if _is_permanent_model_unavailable(exc):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (408, 429, 500, 502, 503, 504):
+        return True
+    lowered = str(exc).lower()
+    transient_markers = (
+        "503",
+        "429",
+        "service_unavailable",
+        "high demand",
+        "resource_exhausted",
+        "overloaded",
+        "timed out",
+    )
+    return any(marker in lowered for marker in transient_markers)
+
+
 class GeminiRaceAnalyzer:
     """Decisions API と Interactions API を組み合わせたハイブリッド意思決定クラス。"""
 
@@ -75,6 +102,7 @@ class GeminiRaceAnalyzer:
         self._settings = settings
         self._v1_client = v1_client
         self._v1beta_client = v1beta_client
+        self.last_used_model: str | None = None
 
     def _get_api_key(self) -> str:
         if self._settings.gemini_api_key is None:
@@ -85,14 +113,25 @@ class GeminiRaceAnalyzer:
 
     def _ensure_v1_client(self) -> genai.Client:
         if self._v1_client is None:
-            self._v1_client = genai.Client(api_key=self._get_api_key())
+            # モデル間フェイルオーバーを即座に行うため SDK 内部リトライを attempts=1 に抑制
+            self._v1_client = genai.Client(
+                api_key=self._get_api_key(),
+                http_options={
+                    "timeout": 45_000,
+                    "retry_options": {"attempts": 1},
+                },
+            )
         return self._v1_client  # type: ignore[return-value]
 
     def _ensure_v1beta_client(self) -> genai.Client:
         if self._v1beta_client is None:
             self._v1beta_client = genai.Client(
                 api_key=self._get_api_key(),
-                http_options={"api_version": "v1beta"},
+                http_options={
+                    "api_version": "v1beta",
+                    "timeout": 30_000,
+                    "retry_options": {"attempts": 2},
+                },
             )
         return self._v1beta_client  # type: ignore[return-value]
 
@@ -187,19 +226,46 @@ class GeminiRaceAnalyzer:
         )
 
         client = self._ensure_v1_client()
-        # Gemini 4 モデル仕様に準拠し、temperature / top_p / top_k は指定しない
-        interaction = client.interactions.create(
-            model=self._settings.gemini_model,
-            system_instruction=_SYSTEM_INSTRUCTION,
-            input=prompt,
-            response_format={
-                "type": "text",
-                "mime_type": "application/json",
-                "schema": RaceStrategyReport.model_json_schema(),
-            },
+        candidate_models = list(
+            dict.fromkeys([self._settings.gemini_model, *self._settings.fallback_gemini_models])
         )
 
-        if not interaction.output_text:
+        interaction = None
+        last_error: Exception | None = None
+        for model_name in candidate_models:
+            # 高可用フォールバックモデル群では一時的 503 に対し再試行を最大3回許容する
+            max_tries = 3 if model_name.startswith("gemini-3.5-") else 1
+            for attempt in range(max_tries):
+                try:
+                    # Gemini 4 モデル仕様に準拠し、temperature / top_p / top_k は指定しない
+                    interaction = client.interactions.create(
+                        model=model_name,
+                        system_instruction=_SYSTEM_INSTRUCTION,
+                        input=prompt,
+                        response_format={
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": RaceStrategyReport.model_json_schema(),
+                        },
+                    )
+                    self.last_used_model = model_name
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if not _is_transient_capacity_error(exc):
+                        raise
+                    if _is_permanent_model_unavailable(exc):
+                        break
+                    if attempt + 1 < max_tries:
+                        time.sleep(2.5 * (attempt + 1))
+            if interaction is not None:
+                break
+        if interaction is None and last_error is not None:
+            raise last_error
+
+        if interaction is None or not interaction.output_text:
+            if last_error is not None:
+                raise last_error
             raise RuntimeError("Gemini Interactions API から空の応答が返却されました。")
 
         return RaceStrategyReport.model_validate_json(interaction.output_text)

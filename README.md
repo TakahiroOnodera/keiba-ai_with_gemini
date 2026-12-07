@@ -17,7 +17,7 @@ LightGBM 定量予測モデル・ROIバックテスト基盤と **Gemini Interac
    - 定額投資（`flat`）および上限キャップ付き **フラクショナル・ケリー基準（`kelly`）** による回収率（ROI）・純損益・最大ドローダウンを算出
 4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
    - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定し、期待値の薄いレースを自動見送り（「ケン」判定による資金・トークン保護）
-   - **買い目ポートフォリオ合成 (`gemini-4-hydrogen` または `gemini-4-carbon` / Interactions API `v1` Structured Output)**: 定量EVと脚質・馬場・陣営コメントを統合し、Pydantic JSON Schema に厳密準拠した展開分析と資金配分（合計100%）付き推奨買い目を出力
+   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: プライマリモデル `gemini-4-carbon`（有料枠有効時に自動使用）から、無料枠制限（429）や一時的高負荷（503）発生時には `gemini-4-hydrogen` → `gemini-3.5-flash-lite` 群へ自動フェイルオーバーし、Pydantic JSON Schema に厳密準拠した展開分析と資金配分（合計100%）付き推奨買い目を出力
 
 ## ディレクトリ構成
 

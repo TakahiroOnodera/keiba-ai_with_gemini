@@ -11,9 +11,10 @@ from pathlib import Path
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, SecretStr
 
-_DEPRECATED_PREFIXES = ("gemini-1.5-", "gemini-2.0-", "gemini-2.5-")
-_DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+_DEPRECATED_PREFIXES = ("gemini-1.5-", "gemini-2.0-", "gemini-2.5-", "gemini-4-argon")
+_DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
 _DEFAULT_DECISION_MODEL = "gemini-decision-1"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 def normalize_gemini_model(model_name: str) -> str:
@@ -33,7 +34,11 @@ class Settings(BaseModel):
     )
     gemini_model: str = Field(
         default=_DEFAULT_GEMINI_MODEL,
-        description="定性推論・買い目合成に使用する Interactions API モデル",
+        description="定性推論・買い目合成に使用するプライマリ Interactions API モデル",
+    )
+    fallback_gemini_models: tuple[str, ...] = Field(
+        default=("gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.5-flash"),
+        description="無料枠制限 (429) や高負荷 (503) 発生時に自動切替する代替モデル順序",
     )
     decision_model: str = Field(
         default=_DEFAULT_DECISION_MODEL,
@@ -57,8 +62,11 @@ class Settings(BaseModel):
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> Settings:
-        """環境変数および .env ファイルから設定を読み込む。"""
-        load_dotenv(dotenv_path=env_file, override=False)
+        """環境変数およびプロジェクトルートの .env ファイルから設定を読み込む。"""
+        target_env = env_file
+        if target_env is None and (PROJECT_ROOT / ".env").exists():
+            target_env = PROJECT_ROOT / ".env"
+        load_dotenv(dotenv_path=target_env, override=False)
 
         raw_key = os.getenv("GEMINI_API_KEY", "").strip()
         secret_key = (
@@ -67,7 +75,8 @@ class Settings(BaseModel):
 
         raw_model = os.getenv("KEIBA_GEMINI_MODEL", _DEFAULT_GEMINI_MODEL)
         decision_model = os.getenv("KEIBA_DECISION_MODEL", _DEFAULT_DECISION_MODEL).strip()
-        duckdb_path = Path(os.getenv("KEIBA_DUCKDB_PATH", "data/keiba.duckdb"))
+        default_db = str(PROJECT_ROOT / "data" / "keiba.duckdb")
+        duckdb_path = Path(os.getenv("KEIBA_DUCKDB_PATH", default_db))
         min_ev = float(os.getenv("KEIBA_MIN_EXPECTED_VALUE", "1.05"))
         min_prob = float(os.getenv("KEIBA_MIN_DECISION_PROB", "0.55"))
 
