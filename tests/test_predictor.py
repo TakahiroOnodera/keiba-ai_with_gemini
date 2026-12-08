@@ -60,8 +60,13 @@ def test_time_split_trainer_and_model_persistence(tmp_path: Path) -> None:
     assert metrics.num_train_races == 6
     assert metrics.num_val_races == 2
     assert 0.0 <= metrics.val_top1_accuracy <= 1.0
+    assert len(metrics.feature_importances) == 19
+    assert sum(item.gain_pct for item in metrics.feature_importances) == pytest.approx(
+        100.0, abs=0.2
+    )
 
     reloaded_predictor = QuantitativePredictor(model_path=model_file)
     assert reloaded_predictor.is_trained is True
+    assert len(reloaded_predictor.get_feature_importances()) == 19
     scored = reloaded_predictor.score_race(sample_entries)
     assert sum(item.win_prob for item in scored) == pytest.approx(1.0, abs=1e-3)

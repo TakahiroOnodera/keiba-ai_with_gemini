@@ -11,7 +11,7 @@ LightGBM 定量予測・Harville 連勝式理論確率・ROIバックテスト�
    - **日本語・英語 CSV 自動正規化 (`repository.py`)**: 標準英語カラムに加え、日本語ヘッダー（`レースID`, `馬番`, `単勝オッズ`, `上がり3F`, `スピード指数`, `脚質`, `着順` 等）を自動マッピングし **Pydantic v2** で検証して **DuckDB** に冪等格納
    - **出馬表 HTML パーサー & レート制限フェッチャー (`scraper.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定に対応し、保存済み HTML または URL から出走表を抽出
 2. **定量予測・連勝式理論確率層 (`src/keiba_ai/ml/`)**
-   - **レース内相対特徴量 & 時系列分割 LightGBM (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外し、レース内相対Zスコア（指数・上がり3F）、平均斤量差、逃げ・先行馬比率（ペース負荷）の8次元特徴量で市場独立の勝率を推定
+   - **19次元ドメイン特徴量 & 時系列分割 LightGBM + Benter 較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外し、レース内相対Zスコア（指数・上がり3F）、斤量対馬体重比、枠順位置、当日馬体重・増減変動幅、前走からの休養日数・好ローテフラグ、芝/ダート別適性、距離帯別適性、騎手直近勝率、調教師直近勝率の **19次元特徴量** で市場独立の勝率を推定し、Benter (1994) 条件付きロジット最尤推定で較正。Gain 寄与率（%）による特徴量重要度出力にも対応
    - **Harville 連勝式エンジン & ダッチング配分 (`exotic.py`)**: 単勝勝率ベクトルから馬単・馬連・ワイド・三連複・三連単の理論的中確率と目標EV達成オッズを導出し、合成オッズおよび100円単位の均等払戻配分を計算
 3. **バックテスト・資金管理層 (`src/keiba_ai/backtest/`)**
    - JRA **100円単位購入・払戻ルール** 準拠の単勝バリュー投資シミュレーター（定額 `flat` ／上限キャップ付きフラクショナル・ケリー基準 `kelly`）
@@ -96,6 +96,9 @@ python -m venv .venv
 
 # 学習に一切使用していない未知の後半25%レース (--split val) で回収率を検証
 .\.venv\Scripts\python.exe -m keiba_ai backtest --skip-ingest --split val --strategy kelly
+
+# 学習済み LightGBM の19次元ドメイン特徴量重要度（Gain %）を確認
+.\.venv\Scripts\python.exe -m keiba_ai feature-importance
 ```
 
 ## 品質検証（Lint / Test）
