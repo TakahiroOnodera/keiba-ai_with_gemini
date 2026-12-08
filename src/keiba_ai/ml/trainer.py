@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import lightgbm as lgb
 import numpy as np
+from scipy.optimize import minimize
 
 from keiba_ai.ml.predictor import (
     QuantitativePredictor,
     build_feature_matrix,
+    softmax_probabilities,
     train_lightgbm_binary_model,
 )
 from keiba_ai.schemas import HorseEntry, TrainingMetrics
@@ -22,13 +25,11 @@ def _compute_binary_logloss(labels: np.ndarray, probs: np.ndarray) -> float:
     return float(np.mean(loss))
 
 
-def train_and_evaluate_from_races(
+def split_train_val_race_ids(
     completed_races: dict[str, list[HorseEntry]],
     val_ratio: float = 0.25,
-    num_boost_round: int = 60,
-    model_out_path: Path | None = None,
-) -> tuple[lgb.Booster, TrainingMetrics]:
-    """確定済みレース辞書を時系列順（race_id 昇順）に学習・検証分割し、モデルを学習・評価する。"""
+) -> tuple[list[str], list[str]]:
+    """確定済みレースIDを時系列昇順で学習用とホールドアウト検証用に分割する。"""
     sorted_race_ids = sorted(completed_races.keys())
     if len(sorted_race_ids) < 2:
         raise ValueError("学習と検証には最低2レース以上の確定結果データが必要です。")
@@ -36,14 +37,87 @@ def train_and_evaluate_from_races(
     val_count = max(1, int(round(len(sorted_race_ids) * val_ratio)))
     val_count = min(val_count, len(sorted_race_ids) - 1)
     split_idx = len(sorted_race_ids) - val_count
+    return sorted_race_ids[:split_idx], sorted_race_ids[split_idx:]
 
-    train_ids = sorted_race_ids[:split_idx]
-    val_ids = sorted_race_ids[split_idx:]
+
+def select_validation_races(
+    completed_races: dict[str, list[HorseEntry]],
+    val_ratio: float = 0.25,
+) -> dict[str, list[HorseEntry]]:
+    """学習に使用していない未知（Out-of-Sample）の後半検証レース辞書のみを抽出する。"""
+    _, val_ids = split_train_val_race_ids(completed_races, val_ratio=val_ratio)
+    return {rid: completed_races[rid] for rid in val_ids}
+
+
+def _fit_benter_calibration(
+    booster: lgb.Booster,
+    calib_races: list[list[HorseEntry]],
+) -> tuple[float, float]:
+    """学習末尾の較正分割上で Benter 条件付きロジット係数 (alpha, beta) を最尤推定する。"""
+    if len(calib_races) < 5:
+        return 0.20, 1.05
+
+    eps = 1e-6
+    race_fund_logs: list[np.ndarray] = []
+    race_mkt_logs: list[np.ndarray] = []
+    race_winners: list[np.ndarray] = []
+
+    for entries in calib_races:
+        feats = build_feature_matrix(entries)
+        raw_p = np.clip(np.asarray(booster.predict(feats), dtype=np.float64), eps, 1.0 - eps)
+        fund_p = raw_p / np.sum(raw_p)
+        inv_o = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
+        mkt_p = inv_o / np.sum(inv_o)
+        win_mask = np.array([1.0 if e.finish_position == 1 else 0.0 for e in entries])
+        if np.sum(win_mask) > 0:
+            race_fund_logs.append(np.log(fund_p + eps))
+            race_mkt_logs.append(np.log(mkt_p + eps))
+            race_winners.append(win_mask)
+
+    if not race_winners:
+        return 0.20, 1.05
+
+    def _neg_log_likelihood(params: np.ndarray) -> float:
+        alpha, beta = float(params[0]), float(params[1])
+        nll = 0.0
+        for f_log, m_log, w_mask in zip(race_fund_logs, race_mkt_logs, race_winners, strict=True):
+            probs = softmax_probabilities(alpha * f_log + beta * m_log)
+            nll -= float(np.sum(w_mask * np.log(probs + eps)))
+        return nll / len(race_winners)
+
+    res = minimize(
+        _neg_log_likelihood,
+        x0=np.array([0.25, 0.95]),
+        bounds=[(0.15, 1.5), (0.70, 1.25)],
+        method="L-BFGS-B",
+    )
+    if res.success:
+        return float(res.x[0]), float(res.x[1])
+    return 0.20, 1.05
+
+
+def train_and_evaluate_from_races(
+    completed_races: dict[str, list[HorseEntry]],
+    val_ratio: float = 0.25,
+    num_boost_round: int = 60,
+    model_out_path: Path | None = None,
+) -> tuple[lgb.Booster, TrainingMetrics]:
+    """確定済みレース辞書を時系列順（race_id 昇順）に学習・検証分割し、モデルを学習・評価する。"""
+    train_ids, val_ids = split_train_val_race_ids(completed_races, val_ratio=val_ratio)
+
+    # 学習セット末尾 20% を Benter 確率較正用に分離（検証セットは完全非接触）
+    if len(train_ids) >= 25:
+        calib_cut = int(len(train_ids) * 0.80)
+        subtrain_ids = train_ids[:calib_cut]
+        calib_ids = train_ids[calib_cut:]
+    else:
+        subtrain_ids = train_ids
+        calib_ids = []
 
     train_x_list: list[np.ndarray] = []
     train_y_list: list[np.ndarray] = []
 
-    for rid in train_ids:
+    for rid in subtrain_ids:
         entries = completed_races[rid]
         train_x_list.append(build_feature_matrix(entries))
         labels = np.array(
@@ -61,10 +135,19 @@ def train_and_evaluate_from_races(
         num_boost_round=num_boost_round,
     )
 
+    fund_alpha, market_beta = _fit_benter_calibration(
+        booster,
+        [completed_races[rid] for rid in calib_ids],
+    )
+
     raw_train_preds = np.asarray(booster.predict(train_x), dtype=np.float64)
     train_logloss = _compute_binary_logloss(train_y, raw_train_preds)
 
-    predictor = QuantitativePredictor(booster=booster)
+    predictor = QuantitativePredictor(
+        booster=booster,
+        fund_alpha=fund_alpha,
+        market_beta=market_beta,
+    )
     val_probs_all: list[float] = []
     val_labels_all: list[float] = []
     top1_hits = 0
@@ -93,6 +176,17 @@ def train_and_evaluate_from_races(
     if model_out_path is not None:
         model_out_path.parent.mkdir(parents=True, exist_ok=True)
         booster.save_model(str(model_out_path))
+        calib_path = Path(f"{model_out_path}.calib.json")
+        calib_path.write_text(
+            json.dumps(
+                {
+                    "fund_alpha": round(fund_alpha, 5),
+                    "market_beta": round(market_beta, 5),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
         saved_path_str = str(model_out_path)
 
     metrics = TrainingMetrics(

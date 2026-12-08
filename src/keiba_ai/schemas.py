@@ -30,7 +30,7 @@ class HorseEntry(BaseModel):
     horse_name: str = Field(description="馬名")
     jockey_name: str = Field(description="騎手名")
     weight_carried: float = Field(gt=40.0, le=65.0, description="負担重量（斤量 kg）")
-    odds: float = Field(gt=1.0, description="単勝オッズ")
+    odds: float = Field(ge=1.0, description="単勝オッズ（JRA 元返し 1.0倍以上）")
     last_3f_avg: float = Field(gt=30.0, lt=45.0, description="直近走の平均上がり3Fタイム（秒）")
     speed_index: float = Field(gt=0.0, description="過去走スピード指数")
     running_style: RunningStyle = Field(description="脚質区分")
@@ -80,6 +80,16 @@ class DutchingPlan(BaseModel):
     synthetic_odds: float = Field(gt=0.0, description="合成オッズ")
     allocations: dict[str, int] = Field(description="買い目識別子 -> 購入金額（100円単位）")
     expected_payout: int = Field(ge=0, description="いずれか1点的中時の概算払戻金額（円）")
+
+
+class KaggleImportSummary(BaseModel):
+    """Kaggle JRA 過去レースデータセットのリーク防止特徴量変換・取込結果サマリー。"""
+
+    raw_csv_path: str = Field(description="変換元の生 CSV パス")
+    output_csv_path: str = Field(description="正規化済み CSV の出力パス")
+    since_date: str = Field(description="抽出対象の開始日 (YYYY-MM-DD)")
+    imported_races: int = Field(ge=0, description="取り込んだ有効レース数")
+    imported_runners: int = Field(ge=0, description="取り込んだ総出走レコード数")
 
 
 class TrainingMetrics(BaseModel):

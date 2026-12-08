@@ -6,9 +6,10 @@ LightGBM 定量予測・Harville 連勝式理論確率・ROIバックテスト�
 
 本プロジェクトは「市場オッズから独立したファンダメンタル勝率・期待値（EV）算出」「Harville 公式による連勝式理論確率・合成オッズ配分」と「Gemini による定性展開推論および投資可否ゲート」を統合するハイブリッド構成を採用しています。
 
-1. **データ基盤・HTML取得層 (`src/keiba_ai/data/`)**
-   - **日本語・英語 CSV 自動正規化 (`repository.py`)**: 標準英語カラムに加え、日本語ヘッダー（`レースID`, `馬番`, `単勝オッズ`, `上がり3F`, `スピード指数`, `脚質` (`逃げ`/`先行`/`差し`/`追込`), `着順` 等）を自動マッピングし **Pydantic v2** で厳密検証して **DuckDB** に冪等格納
-   - **出馬表 HTML パーサー & レート制限フェッチャー (`scraper.py`)**: 国内競馬サイト特有の `EUC-JP` / `CP932` / `UTF-8` 文字コード自動判定に対応し、保存済み HTML または URL（最小間隔保証付き）から出走表を抽出
+1. **データ基盤・Kaggle / HTML 取得層 (`src/keiba_ai/data/`)**
+   - **Kaggle JRA 大規模データ自動取得 & リーク防止特徴量変換 (`kaggle_importer.py`)**: `kagglehub` を用いて公開 JRA データセット（`takamotoki/jra-horse-racing-dataset`）を自動取得し、DuckDB ウィンドウ関数（`ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING`）により当該レースのタイム・上がりを一切リークさせず過去5走履歴のみからスピード指数・平均上がり3F・脚質を高速生成
+   - **日本語・英語 CSV 自動正規化 (`repository.py`)**: 標準英語カラムに加え、日本語ヘッダー（`レースID`, `馬番`, `単勝オッズ`, `上がり3F`, `スピード指数`, `脚質`, `着順` 等）を自動マッピングし **Pydantic v2** で検証して **DuckDB** に冪等格納
+   - **出馬表 HTML パーサー & レート制限フェッチャー (`scraper.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定に対応し、保存済み HTML または URL から出走表を抽出
 2. **定量予測・連勝式理論確率層 (`src/keiba_ai/ml/`)**
    - **レース内相対特徴量 & 時系列分割 LightGBM (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外し、レース内相対Zスコア（指数・上がり3F）、平均斤量差、逃げ・先行馬比率（ペース負荷）の8次元特徴量で市場独立の勝率を推定
    - **Harville 連勝式エンジン & ダッチング配分 (`exotic.py`)**: 単勝勝率ベクトルから馬単・馬連・ワイド・三連複・三連単の理論的中確率と目標EV達成オッズを導出し、合成オッズおよび100円単位の均等払戻配分を計算
@@ -84,11 +85,17 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m keiba_ai dutching --budget 10000 --odds "単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8"
 ```
 
-### 4. LightGBM モデル学習 (`train`) とバックテスト (`backtest`)
+### 4. Kaggle JRA 実データの自動取得・本格 LightGBM 学習・未知データ検証 (`import-kaggle` / `train` / `backtest`)
 
 ```powershell
-.\.venv\Scripts\python.exe -m keiba_ai train --csv data/sample/sample_historical_results.csv
-.\.venv\Scripts\python.exe -m keiba_ai backtest --strategy kelly
+# Kaggle JRA データセットを自動取得し、直近 3,000 レース分のリーク防止特徴量を生成して DuckDB に一括登録
+.\.venv\Scripts\python.exe -m keiba_ai import-kaggle --since-date 2020-01-01 --max-races 3000
+
+# 登録された実レース（前半75%）で LightGBM モデルを学習・保存
+.\.venv\Scripts\python.exe -m keiba_ai train --skip-ingest --rounds 120
+
+# 学習に一切使用していない未知の後半25%レース (--split val) で回収率を検証
+.\.venv\Scripts\python.exe -m keiba_ai backtest --skip-ingest --split val --strategy kelly
 ```
 
 ## 品質検証（Lint / Test）

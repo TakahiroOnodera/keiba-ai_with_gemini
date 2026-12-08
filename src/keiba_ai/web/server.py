@@ -18,6 +18,7 @@ from keiba_ai.data.scraper import parse_shutuba_html_file
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
+from keiba_ai.ml.trainer import select_validation_races
 from keiba_ai.pipeline import HybridKeibaPipeline
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -262,6 +263,9 @@ class DashboardApp:
             raw_strat = query.get("strategy", ["kelly"])[0]
             strat: BetSizingStrategy = "flat" if raw_strat == "flat" else "kelly"
             completed = self.repository.get_completed_races()
+            # 学習済みモデル利用かつ十分なレース数がある場合は未知の検証期間のみで評価
+            if self.predictor.is_trained and len(completed) >= 20:
+                completed = select_validation_races(completed, val_ratio=0.25)
             report = run_backtest(
                 completed_races=completed,
                 predictor=self.predictor,

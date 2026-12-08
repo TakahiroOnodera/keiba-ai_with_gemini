@@ -14,6 +14,7 @@ secrets/
 data/raw/
 data/processed/
 models/*.txt
+models/*.json
 models/*.pkl
 models/*.ubj
 

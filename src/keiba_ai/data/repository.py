@@ -261,8 +261,8 @@ class RaceDataRepository:
             grouped[entry.race_id].append(entry)
         return dict(grouped)
 
-    def list_races(self) -> list[dict[str, object]]:
-        """DB に格納されている全レースの概要一覧を返す（スレッドセーフ）。"""
+    def list_races(self, limit: int = 300) -> list[dict[str, object]]:
+        """DB に格納されている直近レースの概要一覧を返す（スレッドセーフ）。"""
         with self._lock:
             cur = self._conn.cursor()
             try:
@@ -277,13 +277,56 @@ class RaceDataRepository:
                     FROM race_entries
                     GROUP BY race_id
                     ORDER BY race_id DESC
-                    """
+                    LIMIT ?
+                    """,
+                    [limit],
                 )
                 cols = [desc[0] for desc in rel.description]
                 raw_rows = rel.fetchall()
             finally:
                 cur.close()
         return [dict(zip(cols, row, strict=True)) for row in raw_rows]
+
+    def ingest_bulk_normalized_csv(self, csv_path: Path) -> int:
+        """正規化済み標準ヘッダー CSV を DuckDB ネイティブローダーで高速一括取込する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    CREATE TEMP TABLE tmp_bulk AS
+                    SELECT
+                        CAST(race_id AS VARCHAR) AS race_id,
+                        CAST(race_name AS VARCHAR) AS race_name,
+                        CAST(course AS VARCHAR) AS course,
+                        CAST(track_condition AS VARCHAR) AS track_condition,
+                        CAST(horse_number AS INTEGER) AS horse_number,
+                        CAST(horse_name AS VARCHAR) AS horse_name,
+                        CAST(jockey_name AS VARCHAR) AS jockey_name,
+                        CAST(weight_carried AS DOUBLE) AS weight_carried,
+                        CAST(odds AS DOUBLE) AS odds,
+                        CAST(last_3f_avg AS DOUBLE) AS last_3f_avg,
+                        CAST(speed_index AS DOUBLE) AS speed_index,
+                        CAST(running_style AS VARCHAR) AS running_style,
+                        COALESCE(CAST(qualitative_note AS VARCHAR), '') AS qualitative_note,
+                        TRY_CAST(finish_position AS INTEGER) AS finish_position
+                    FROM read_csv_auto(?, header=true, all_varchar=true)
+                    """,
+                    [str(csv_path)],
+                )
+                cur.execute(
+                    """
+                    DELETE FROM race_entries
+                    WHERE race_id IN (SELECT DISTINCT race_id FROM tmp_bulk)
+                    """
+                )
+                cur.execute("INSERT INTO race_entries SELECT * FROM tmp_bulk")
+                row = cur.execute("SELECT COUNT(*) FROM tmp_bulk").fetchone()
+                count = int(row[0]) if row else 0
+                cur.execute("DROP TABLE tmp_bulk")
+            finally:
+                cur.close()
+        return count
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""

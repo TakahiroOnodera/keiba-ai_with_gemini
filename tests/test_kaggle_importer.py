@@ -1,0 +1,189 @@
+"""Kaggle JRA データセット変換パイプラインのリーク防止不変性および一括学習テスト。"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from keiba_ai.__main__ import run_cli
+from keiba_ai.data.kaggle_importer import prepare_kaggle_jra_dataset
+
+_RAW_HEADERS = [
+    "レース日付",
+    "競馬場コード",
+    "競馬場名",
+    "レース番号",
+    "競争条件",
+    "レース名",
+    "障害区分",
+    "芝・ダート区分",
+    "距離(m)",
+    "馬場状態1",
+    "着順",
+    "馬番",
+    "馬名",
+    "性別",
+    "馬齢",
+    "斤量",
+    "騎手",
+    "タイム",
+    "2コーナー",
+    "3コーナー",
+    "4コーナー",
+    "上り",
+    "単勝",
+]
+
+
+def _write_synthetic_kaggle_raw_csv(
+    csv_path: Path,
+    final_race_hero_time: str = "1:58.0",
+    final_race_hero_last3f: str = "33.1",
+) -> None:
+    """同一馬が複数レースに出走する擬似 Kaggle 生 CSV を生成する。"""
+    dates = ["2020-01-05", "2020-03-01", "2020-05-01", "2020-07-01"]
+    rows: list[list[str]] = []
+
+    for r_idx, r_date in enumerate(dates):
+        for h_num in range(1, 7):
+            h_name = f"テストホース{h_num}"
+            is_last_hero = r_idx == 3 and h_num == 1
+            f_time = final_race_hero_time if is_last_hero else f"2:00.{h_num}"
+            last3f = final_race_hero_last3f if is_last_hero else f"34.{h_num}"
+            pos = 1 if h_num == 1 else h_num
+            odds = "3.5" if h_num == 1 else f"{h_num * 3.0:.1f}"
+            rows.append(
+                [
+                    r_date,
+                    "06",
+                    "中山",
+                    "11",
+                    "オープン",
+                    f"検証レース{r_idx + 1}",
+                    "",
+                    "芝",
+                    "2000",
+                    "良",
+                    str(pos),
+                    str(h_num),
+                    h_name,
+                    "牡",
+                    "4",
+                    "57",
+                    f"騎手{h_num}",
+                    f_time,
+                    str(h_num),
+                    str(h_num),
+                    str(h_num),
+                    last3f,
+                    odds,
+                ]
+            )
+
+    with csv_path.open("w", encoding="utf-8", newline="") as fp:
+        writer = csv.writer(fp)
+        writer.writerow(_RAW_HEADERS)
+        writer.writerows(rows)
+
+
+def test_kaggle_etl_strictly_prevents_target_leakage(tmp_path: Path) -> None:
+    """当該レースのタイム・上がり3Fを改変しても当該レースの特徴量が一切変化しない（ゼロリーク）ことを検証する。"""
+    raw_a = tmp_path / "raw_a.csv"
+    raw_b = tmp_path / "raw_b.csv"
+    out_a = tmp_path / "out_a.csv"
+    out_b = tmp_path / "out_b.csv"
+
+    # 最終レース (2020-07-01) の1番の走破タイム・上がりだけを極端に変化させる
+    _write_synthetic_kaggle_raw_csv(
+        raw_a, final_race_hero_time="1:55.0", final_race_hero_last3f="32.0"
+    )
+    _write_synthetic_kaggle_raw_csv(
+        raw_b, final_race_hero_time="2:09.9", final_race_hero_last3f="42.5"
+    )
+
+    summary_a = prepare_kaggle_jra_dataset(
+        raw_a, out_a, lookback_date="2020-01-01", target_since_date="2020-03-01", max_races=10
+    )
+    prepare_kaggle_jra_dataset(
+        raw_b, out_b, lookback_date="2020-01-01", target_since_date="2020-03-01", max_races=10
+    )
+    assert summary_a.imported_races == 3
+    assert summary_a.imported_runners == 18
+
+    with out_a.open("r", encoding="utf-8") as fa, out_b.open("r", encoding="utf-8") as fb:
+        rows_a = list(csv.DictReader(fa))
+        rows_b = list(csv.DictReader(fb))
+
+    # 最終レースにおける全特徴量が完全に一致（当該レースのタイム・上がりが一切リークしていない）
+    hero_a = [r for r in rows_a if r["race_id"] == "202007010611" and r["horse_number"] == "1"][0]
+    hero_b = [r for r in rows_b if r["race_id"] == "202007010611" and r["horse_number"] == "1"][0]
+    assert hero_a["speed_index"] == hero_b["speed_index"]
+    assert hero_a["last_3f_avg"] == hero_b["last_3f_avg"]
+    assert hero_a["running_style"] == hero_b["running_style"]
+
+
+def test_cli_import_kaggle_train_and_out_of_sample_backtest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """import-kaggle -> train (--skip-ingest) -> backtest (--split val) の一貫フローを検証する。"""
+    raw_csv = tmp_path / "raw_jra.csv"
+    out_csv = tmp_path / "prepared_jra.csv"
+    db_path = tmp_path / "kaggle_test.duckdb"
+    model_path = tmp_path / "kaggle_lgbm.txt"
+
+    _write_synthetic_kaggle_raw_csv(raw_csv)
+    monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(db_path))
+
+    imp_res = json.loads(
+        run_cli(
+            [
+                "import-kaggle",
+                "--raw-csv",
+                str(raw_csv),
+                "--out-csv",
+                str(out_csv),
+                "--lookback-date",
+                "2020-01-01",
+                "--since-date",
+                "2020-01-01",
+                "--max-races",
+                "10",
+            ]
+        )
+    )
+    assert imp_res["imported_races"] == 4
+
+    tr_res = json.loads(
+        run_cli(
+            [
+                "train",
+                "--skip-ingest",
+                "--model-out",
+                str(model_path),
+                "--rounds",
+                "15",
+            ]
+        )
+    )
+    assert tr_res["num_train_races"] == 3
+    assert tr_res["num_val_races"] == 1
+
+    bt_res = json.loads(
+        run_cli(
+            [
+                "backtest",
+                "--skip-ingest",
+                "--model-file",
+                str(model_path),
+                "--split",
+                "val",
+                "--strategy",
+                "flat",
+            ]
+        )
+    )
+    assert bt_res["total_races"] == 1
