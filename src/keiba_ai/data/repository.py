@@ -1,7 +1,7 @@
 """DuckDB および Pydantic v2 を用いたレースデータ取込・クエリ基盤。
 
-英語標準ヘッダーに加え、一般的な国内競馬データ（日本語CSVヘッダーおよび日本語脚質表記）の
-自動正規化マッピングをサポートする。
+英語標準ヘッダーに加え、国内競馬データの日本語CSVヘッダー・日本語脚質表記の自動正規化、
+および拡張ドメイン特徴量（枠番・馬体重増減・休養日数・コース/距離適性・騎手/調教師勝率）に対応する。
 """
 
 from __future__ import annotations
@@ -30,6 +30,17 @@ _REQUIRED_COLUMNS = (
     "running_style",
 )
 
+_OPTIONAL_NUMERIC_COLUMNS = (
+    "bracket_number",
+    "horse_weight",
+    "horse_weight_diff",
+    "days_since_last_race",
+    "surface_aptitude_index",
+    "distance_aptitude_index",
+    "jockey_win_rate",
+    "trainer_win_rate",
+)
+
 # 日本語 CSV カラム名 -> 標準スキーマ名へのエイリアスマップ
 _COLUMN_ALIASES: dict[str, str] = {
     "レースID": "race_id",
@@ -37,6 +48,8 @@ _COLUMN_ALIASES: dict[str, str] = {
     "コース": "course",
     "馬場": "track_condition",
     "馬場状態": "track_condition",
+    "枠": "bracket_number",
+    "枠番": "bracket_number",
     "馬番": "horse_number",
     "馬名": "horse_name",
     "騎手": "jockey_name",
@@ -56,9 +69,17 @@ _COLUMN_ALIASES: dict[str, str] = {
     "備考": "qualitative_note",
     "着順": "finish_position",
     "確定着順": "finish_position",
+    "馬体重": "horse_weight",
+    "増減": "horse_weight_diff",
+    "場体重増減": "horse_weight_diff",
+    "休養日数": "days_since_last_race",
+    "間隔日数": "days_since_last_race",
+    "馬場適性": "surface_aptitude_index",
+    "距離適性": "distance_aptitude_index",
+    "騎手勝率": "jockey_win_rate",
+    "調教師勝率": "trainer_win_rate",
 }
 
-# 日本語脚質ラベル -> RunningStyle 値への正規化マップ
 _RUNNING_STYLE_ALIASES: dict[str, str] = {
     "逃げ": "escape",
     "先行": "lead",
@@ -66,6 +87,31 @@ _RUNNING_STYLE_ALIASES: dict[str, str] = {
     "追込": "closer",
     "追い込み": "closer",
 }
+
+_ALL_DB_COLUMNS = (
+    "race_id",
+    "race_name",
+    "course",
+    "track_condition",
+    "horse_number",
+    "horse_name",
+    "jockey_name",
+    "weight_carried",
+    "odds",
+    "last_3f_avg",
+    "speed_index",
+    "running_style",
+    "qualitative_note",
+    "finish_position",
+    "bracket_number",
+    "horse_weight",
+    "horse_weight_diff",
+    "days_since_last_race",
+    "surface_aptitude_index",
+    "distance_aptitude_index",
+    "jockey_win_rate",
+    "trainer_win_rate",
+)
 
 
 def normalize_column_name(raw_name: str) -> str:
@@ -92,7 +138,7 @@ class RaceDataRepository:
         self._init_schema()
 
     def _init_schema(self) -> None:
-        """DuckDB 上の出走表・結果テーブルを初期化する。"""
+        """DuckDB 上の出走表・結果テーブルを初期化（既存テーブルへの自動カラム追加対応）する。"""
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS race_entries (
@@ -110,10 +156,32 @@ class RaceDataRepository:
                 running_style VARCHAR NOT NULL,
                 qualitative_note VARCHAR NOT NULL,
                 finish_position INTEGER,
+                bracket_number INTEGER DEFAULT 0,
+                horse_weight DOUBLE DEFAULT 470.0,
+                horse_weight_diff DOUBLE DEFAULT 0.0,
+                days_since_last_race INTEGER DEFAULT 35,
+                surface_aptitude_index DOUBLE DEFAULT 0.0,
+                distance_aptitude_index DOUBLE DEFAULT 0.0,
+                jockey_win_rate DOUBLE DEFAULT 0.07,
+                trainer_win_rate DOUBLE DEFAULT 0.07,
                 PRIMARY KEY (race_id, horse_number)
             )
             """
         )
+        extra_cols = (
+            ("bracket_number", "INTEGER DEFAULT 0"),
+            ("horse_weight", "DOUBLE DEFAULT 470.0"),
+            ("horse_weight_diff", "DOUBLE DEFAULT 0.0"),
+            ("days_since_last_race", "INTEGER DEFAULT 35"),
+            ("surface_aptitude_index", "DOUBLE DEFAULT 0.0"),
+            ("distance_aptitude_index", "DOUBLE DEFAULT 0.0"),
+            ("jockey_win_rate", "DOUBLE DEFAULT 0.07"),
+            ("trainer_win_rate", "DOUBLE DEFAULT 0.07"),
+        )
+        for col_name, col_def in extra_cols:
+            self._conn.execute(
+                f"ALTER TABLE race_entries ADD COLUMN IF NOT EXISTS {col_name} {col_def}"
+            )
 
     def ingest_csv(self, csv_path: Path) -> int:
         """英語・日本語ヘッダーの CSV を Pydantic で検証し、DuckDB に冪等登録する。"""
@@ -133,6 +201,8 @@ class RaceDataRepository:
                 mapped: dict[str, object] = {}
                 for raw_col, canonical_col in header_map.items():
                     val = (raw_row.get(raw_col) or "").strip()
+                    if canonical_col in _OPTIONAL_NUMERIC_COLUMNS and val == "":
+                        continue
                     mapped[canonical_col] = val
 
                 mapped.setdefault("qualitative_note", "")
@@ -171,19 +241,26 @@ class RaceDataRepository:
                 e.running_style.value,
                 e.qualitative_note,
                 e.finish_position,
+                e.bracket_number,
+                e.horse_weight,
+                e.horse_weight_diff,
+                e.days_since_last_race,
+                e.surface_aptitude_index,
+                e.distance_aptitude_index,
+                e.jockey_win_rate,
+                e.trainer_win_rate,
             )
             for e in entries
         ]
+        placeholders = ", ".join(["?"] * len(_ALL_DB_COLUMNS))
+        col_list = ", ".join(_ALL_DB_COLUMNS)
         with self._lock:
             cur = self._conn.cursor()
             try:
                 for rid in race_ids:
                     cur.execute("DELETE FROM race_entries WHERE race_id = ?", [rid])
                 cur.executemany(
-                    """
-                    INSERT INTO race_entries
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    f"INSERT INTO race_entries ({col_list}) VALUES ({placeholders})",
                     params,
                 )
             finally:
@@ -192,26 +269,13 @@ class RaceDataRepository:
 
     def get_race_entries(self, race_id: str) -> list[HorseEntry]:
         """指定レースIDの出走馬一覧を馬番昇順で取得する（スレッドセーフ）。"""
+        col_list = ", ".join(_ALL_DB_COLUMNS)
         with self._lock:
             cur = self._conn.cursor()
             try:
                 rel = cur.execute(
-                    """
-                    SELECT
-                        race_id,
-                        race_name,
-                        course,
-                        track_condition,
-                        horse_number,
-                        horse_name,
-                        jockey_name,
-                        weight_carried,
-                        odds,
-                        last_3f_avg,
-                        speed_index,
-                        running_style,
-                        qualitative_note,
-                        finish_position
+                    f"""
+                    SELECT {col_list}
                     FROM race_entries
                     WHERE race_id = ?
                     ORDER BY horse_number ASC
@@ -226,26 +290,13 @@ class RaceDataRepository:
 
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
         """確定着順を持つ過去レース群を race_id 昇順で取得する（スレッドセーフ）。"""
+        col_list = ", ".join(_ALL_DB_COLUMNS)
         with self._lock:
             cur = self._conn.cursor()
             try:
                 rel = cur.execute(
-                    """
-                    SELECT
-                        race_id,
-                        race_name,
-                        course,
-                        track_condition,
-                        horse_number,
-                        horse_name,
-                        jockey_name,
-                        weight_carried,
-                        odds,
-                        last_3f_avg,
-                        speed_index,
-                        running_style,
-                        qualitative_note,
-                        finish_position
+                    f"""
+                    SELECT {col_list}
                     FROM race_entries
                     WHERE finish_position IS NOT NULL
                     ORDER BY race_id ASC, horse_number ASC
@@ -289,11 +340,36 @@ class RaceDataRepository:
 
     def ingest_bulk_normalized_csv(self, csv_path: Path) -> int:
         """正規化済み標準ヘッダー CSV を DuckDB ネイティブローダーで高速一括取込する。"""
+        col_list = ", ".join(_ALL_DB_COLUMNS)
         with self._lock:
             cur = self._conn.cursor()
             try:
                 cur.execute(
                     """
+                    CREATE TEMP TABLE tmp_raw_csv AS
+                    SELECT * FROM read_csv_auto(?, header=true, all_varchar=true)
+                    """,
+                    [str(csv_path)],
+                )
+                desc_rows = cur.execute("DESCRIBE tmp_raw_csv").fetchall()
+                present_cols = {str(r[0]) for r in desc_rows}
+
+                def _opt_expr(col_name: str, sql_type: str, default_lit: str) -> str:
+                    if col_name in present_cols:
+                        return f"COALESCE(TRY_CAST({col_name} AS {sql_type}), {default_lit})"
+                    return f"CAST({default_lit} AS {sql_type})"
+
+                b_expr = _opt_expr("bracket_number", "INTEGER", "0")
+                hw_expr = _opt_expr("horse_weight", "DOUBLE", "470.0")
+                hwd_expr = _opt_expr("horse_weight_diff", "DOUBLE", "0.0")
+                days_expr = _opt_expr("days_since_last_race", "INTEGER", "35")
+                surf_expr = _opt_expr("surface_aptitude_index", "DOUBLE", "0.0")
+                dist_expr = _opt_expr("distance_aptitude_index", "DOUBLE", "0.0")
+                jwr_expr = _opt_expr("jockey_win_rate", "DOUBLE", "0.07")
+                twr_expr = _opt_expr("trainer_win_rate", "DOUBLE", "0.07")
+
+                cur.execute(
+                    f"""
                     CREATE TEMP TABLE tmp_bulk AS
                     SELECT
                         CAST(race_id AS VARCHAR) AS race_id,
@@ -309,10 +385,17 @@ class RaceDataRepository:
                         CAST(speed_index AS DOUBLE) AS speed_index,
                         CAST(running_style AS VARCHAR) AS running_style,
                         COALESCE(CAST(qualitative_note AS VARCHAR), '') AS qualitative_note,
-                        TRY_CAST(finish_position AS INTEGER) AS finish_position
-                    FROM read_csv_auto(?, header=true, all_varchar=true)
-                    """,
-                    [str(csv_path)],
+                        TRY_CAST(finish_position AS INTEGER) AS finish_position,
+                        {b_expr} AS bracket_number,
+                        {hw_expr} AS horse_weight,
+                        {hwd_expr} AS horse_weight_diff,
+                        {days_expr} AS days_since_last_race,
+                        {surf_expr} AS surface_aptitude_index,
+                        {dist_expr} AS distance_aptitude_index,
+                        {jwr_expr} AS jockey_win_rate,
+                        {twr_expr} AS trainer_win_rate
+                    FROM tmp_raw_csv
+                    """
                 )
                 cur.execute(
                     """
@@ -320,10 +403,13 @@ class RaceDataRepository:
                     WHERE race_id IN (SELECT DISTINCT race_id FROM tmp_bulk)
                     """
                 )
-                cur.execute("INSERT INTO race_entries SELECT * FROM tmp_bulk")
+                cur.execute(
+                    f"INSERT INTO race_entries ({col_list}) SELECT {col_list} FROM tmp_bulk"
+                )
                 row = cur.execute("SELECT COUNT(*) FROM tmp_bulk").fetchone()
                 count = int(row[0]) if row else 0
                 cur.execute("DROP TABLE tmp_bulk")
+                cur.execute("DROP TABLE tmp_raw_csv")
             finally:
                 cur.close()
         return count

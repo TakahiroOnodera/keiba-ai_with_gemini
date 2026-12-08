@@ -70,6 +70,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .badge.ok { background: rgba(16,185,129,0.2); color: var(--pos); }
   .badge.ng { background: rgba(245,158,11,0.2); color: var(--warn); }
+  .fi-row { margin-bottom: 7px; }
+  .fi-head { display: flex; justify-content: space-between; font-size: 0.82rem; }
+  .fi-bar-bg {
+    height: 7px; background: #0b1120; border-radius: 4px;
+    overflow: hidden; margin-top: 3px;
+  }
+  .fi-bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--pos)); }
   @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -121,6 +128,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <h3 style="margin-top:0;">過去レース ROI バックテスト (Kelly基準)</h3>
         <div id="btBox" style="font-size:0.9rem;">読込中...</div>
       </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">LightGBM ドメイン特徴量重要度 (Gain %)</h3>
+        <div id="fiBox" style="font-size:0.85rem;color:var(--muted);">読込中...</div>
+      </div>
     </div>
   </div>
 
@@ -145,6 +157,26 @@ async function init() {
     `対象: ${bt.total_races}R (参戦 ${bt.bet_races}R) / 的中率: ${hitPct}%<br>` +
     `総投資: ¥${stakedStr} → 払戻: ¥${retStr}<br>` +
     `<span class="ev-high">回収率 ROI: ${bt.roi_pct}% (純利益 ¥${profStr})</span>`;
+
+  const fiRes = await fetch('/api/feature-importance');
+  const fi = await fiRes.json();
+  if (!fi.is_trained || fi.features.length === 0) {
+    document.getElementById('fiBox').textContent =
+      '未学習（ベースラインモード）。train コマンド実行後に重要度が表示されます。';
+  } else {
+    const maxG = Math.max(...fi.features.map(x => x.gain_pct), 1.0);
+    const calib = `Benter統合係数: α(独自)=${fi.calibration.fund_alpha} / ` +
+      `β(市場)=${fi.calibration.market_beta}`;
+    const bars = fi.features.slice(0, 12).map(f => {
+      const w = Math.min(100, (f.gain_pct / maxG) * 100).toFixed(1);
+      return `<div class="fi-row"><div class="fi-head">` +
+        `<span>${f.label_ja}</span><span>${f.gain_pct.toFixed(1)}%</span></div>` +
+        `<div class="fi-bar-bg"><div class="fi-bar-fill" style="width:${w}%"></div></div></div>`;
+    }).join('');
+    document.getElementById('fiBox').innerHTML =
+      `<div style="margin-bottom:10px;color:var(--accent);font-size:0.8rem;">${calib}</div>` +
+      bars;
+  }
 }
 
 async function runPredict(dryRun) {
@@ -257,6 +289,16 @@ class DashboardApp:
         if path == "/api/races":
             races = self.repository.list_races()
             body = json.dumps({"races": races}, ensure_ascii=False)
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", body
+
+        if path == "/api/feature-importance":
+            items = [item.model_dump() for item in self.predictor.get_feature_importances()]
+            payload = {
+                "is_trained": self.predictor.is_trained,
+                "calibration": self.predictor.calibration_params,
+                "features": items,
+            }
+            body = json.dumps(payload, ensure_ascii=False)
             return int(HTTPStatus.OK), "application/json; charset=utf-8", body
 
         if path == "/api/backtest":

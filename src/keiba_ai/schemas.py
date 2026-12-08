@@ -41,6 +41,50 @@ class HorseEntry(BaseModel):
         le=18,
         description="確定着順（過去レース学習・バックテスト用。予想時は None）",
     )
+    bracket_number: int = Field(
+        default=0,
+        ge=0,
+        le=8,
+        description="枠番（1〜8。0 の場合は馬番と頭数から相対枠位置を自動推定）",
+    )
+    horse_weight: float = Field(
+        default=470.0,
+        gt=300.0,
+        lt=700.0,
+        description="当日馬体重 (kg)",
+    )
+    horse_weight_diff: float = Field(
+        default=0.0,
+        ge=-60.0,
+        le=60.0,
+        description="当日馬体重増減 (kg)",
+    )
+    days_since_last_race: int = Field(
+        default=35,
+        ge=0,
+        le=2000,
+        description="前走からの休養・間隔日数",
+    )
+    surface_aptitude_index: float = Field(
+        default=0.0,
+        description="同一馬場区分（芝/ダート）での過去平均優位スコア",
+    )
+    distance_aptitude_index: float = Field(
+        default=0.0,
+        description="同一距離帯での過去平均優位スコア",
+    )
+    jockey_win_rate: float = Field(
+        default=0.07,
+        ge=0.0,
+        le=1.0,
+        description="騎手の直近過去勝率（ゼロリーク集計）",
+    )
+    trainer_win_rate: float = Field(
+        default=0.07,
+        ge=0.0,
+        le=1.0,
+        description="調教師の直近過去勝率（ゼロリーク集計）",
+    )
 
 
 class ScoredHorse(BaseModel):
@@ -92,6 +136,15 @@ class KaggleImportSummary(BaseModel):
     imported_runners: int = Field(ge=0, description="取り込んだ総出走レコード数")
 
 
+class FeatureImportanceItem(BaseModel):
+    """LightGBM モデルの個別特徴量重要度レコード。"""
+
+    feature_name: str = Field(description="内部特徴量ID")
+    label_ja: str = Field(description="日本語表示ラベル")
+    gain_pct: float = Field(ge=0.0, le=100.0, description="総情報利得（Gain）に対する寄与率（%）")
+    split_count: int = Field(ge=0, description="決定木での分岐採用回数")
+
+
 class TrainingMetrics(BaseModel):
     """LightGBM モデル学習およびレース単位ホールドアウト検証の評価指標。"""
 
@@ -104,6 +157,18 @@ class TrainingMetrics(BaseModel):
         ge=0.0,
         le=1.0,
         description="検証レースにおけるモデル勝率1位馬の実際の勝率（的中率）",
+    )
+    benter_alpha: float = Field(
+        default=0.20,
+        description="最尤推定された独自ファンダメンタルモデルのロジット重み",
+    )
+    benter_beta: float = Field(
+        default=1.00,
+        description="最尤推定された市場オッズ暗示確率のロジット重み",
+    )
+    feature_importances: list[FeatureImportanceItem] = Field(
+        default_factory=list,
+        description="Gain 寄与率降順の特徴量重要度一覧",
     )
     model_path: str | None = Field(default=None, description="保存先モデルファイルパス")
 

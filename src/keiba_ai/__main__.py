@@ -36,6 +36,7 @@ _SUBCOMMANDS = {
     "import-kaggle",
     "import-html",
     "dutching",
+    "feature-importance",
     "serve",
 }
 
@@ -237,6 +238,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="買い目=オッズのカンマ区切り指定（例: 単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8）",
     )
 
+    # feature-importance サブコマンド
+    fi_parser = subparsers.add_parser(
+        "feature-importance",
+        help="学習済み LightGBM モデルの19次元ドメイン特徴量重要度（Gain %%）を表示する",
+    )
+    fi_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="学習済み LightGBM モデルファイルパス",
+    )
+
     # serve サブコマンド
     serve_parser = subparsers.add_parser(
         "serve",
@@ -278,6 +291,15 @@ def run_cli(argv: list[str] | None = None) -> str:
         odds_map = _parse_odds_spec(args.odds)
         plan = compute_dutching_allocation(ticket_odds=odds_map, total_budget=args.budget)
         return plan.model_dump_json(indent=2)
+
+    if args.command == "feature-importance":
+        predictor = QuantitativePredictor(model_path=args.model_file)
+        fi_payload = {
+            "is_trained": predictor.is_trained,
+            "calibration": predictor.calibration_params,
+            "features": [item.model_dump() for item in predictor.get_feature_importances()],
+        }
+        return json.dumps(fi_payload, ensure_ascii=False, indent=2)
 
     if args.command == "serve":
         app = DashboardApp(settings=settings)

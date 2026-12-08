@@ -12,6 +12,7 @@ from scipy.optimize import minimize
 from keiba_ai.ml.predictor import (
     QuantitativePredictor,
     build_feature_matrix,
+    extract_feature_importances,
     softmax_probabilities,
     train_lightgbm_binary_model,
 )
@@ -172,6 +173,7 @@ def train_and_evaluate_from_races(
     val_brier = float(np.mean((val_p_arr - val_y_arr) ** 2))
     val_top1_acc = top1_hits / len(val_ids)
 
+    importances = extract_feature_importances(booster)
     saved_path_str: str | None = None
     if model_out_path is not None:
         model_out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,7 +184,9 @@ def train_and_evaluate_from_races(
                 {
                     "fund_alpha": round(fund_alpha, 5),
                     "market_beta": round(market_beta, 5),
+                    "feature_importances": [item.model_dump() for item in importances],
                 },
+                ensure_ascii=False,
                 indent=2,
             ),
             encoding="utf-8",
@@ -196,6 +200,9 @@ def train_and_evaluate_from_races(
         val_logloss=round(val_logloss, 4),
         val_brier_score=round(val_brier, 4),
         val_top1_accuracy=round(val_top1_acc, 4),
+        benter_alpha=round(fund_alpha, 4),
+        benter_beta=round(market_beta, 4),
+        feature_importances=importances,
         model_path=saved_path_str,
     )
     return booster, metrics

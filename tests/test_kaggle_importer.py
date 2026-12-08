@@ -23,12 +23,16 @@ _RAW_HEADERS = [
     "距離(m)",
     "馬場状態1",
     "着順",
+    "枠番",
     "馬番",
     "馬名",
     "性別",
     "馬齢",
     "斤量",
     "騎手",
+    "調教師",
+    "馬体重",
+    "場体重増減",
     "タイム",
     "2コーナー",
     "3コーナー",
@@ -69,11 +73,15 @@ def _write_synthetic_kaggle_raw_csv(
                     "良",
                     str(pos),
                     str(h_num),
+                    str(h_num),
                     h_name,
                     "牡",
                     "4",
                     "57",
                     f"騎手{h_num}",
+                    f"調教師{h_num}",
+                    str(470 + h_num * 4),
+                    str(-2 if h_num % 2 == 0 else 4),
                     f_time,
                     str(h_num),
                     str(h_num),
@@ -123,6 +131,12 @@ def test_kaggle_etl_strictly_prevents_target_leakage(tmp_path: Path) -> None:
     assert hero_a["speed_index"] == hero_b["speed_index"]
     assert hero_a["last_3f_avg"] == hero_b["last_3f_avg"]
     assert hero_a["running_style"] == hero_b["running_style"]
+    assert hero_a["surface_aptitude_index"] == hero_b["surface_aptitude_index"]
+    assert hero_a["distance_aptitude_index"] == hero_b["distance_aptitude_index"]
+    assert hero_a["jockey_win_rate"] == hero_b["jockey_win_rate"]
+    assert hero_a["trainer_win_rate"] == hero_b["trainer_win_rate"]
+    # 2020-05-01 から 2020-07-01 までの正確な休養日数 (61日) が算出されていること
+    assert hero_a["days_since_last_race"] == "61"
 
 
 def test_cli_import_kaggle_train_and_out_of_sample_backtest(
@@ -187,3 +201,7 @@ def test_cli_import_kaggle_train_and_out_of_sample_backtest(
         )
     )
     assert bt_res["total_races"] == 1
+
+    fi_res = json.loads(run_cli(["feature-importance", "--model-file", str(model_path)]))
+    assert fi_res["is_trained"] is True
+    assert len(fi_res["features"]) == 19
