@@ -1,12 +1,13 @@
-"""コマンドラインから学習・バックテスト・HTML取込・合成オッズ配分・Webダッシュボードを実行する統合CLI。
+"""コマンドラインからKaggle取込・学習・バックテスト・HTML取込・合成オッズ配分・Webサーバーを実行する統合CLI。
 
 サブコマンド:
-- predict    : 出馬表 CSV / DB から定量EV + Harville連勝式確率 + Gemini 推論を実行
-- train      : 過去レース確定結果 CSV から LightGBM モデルを学習・評価・保存
-- backtest   : 確定結果 CSV に対して単勝期待値投資（定額 / ケリー基準）の回収率を検証
-- import-html: 保存済み出馬表 HTML または URL（レート制限付き）をパースして DuckDB へ取込
-- dutching   : 複数買い目のオッズから合成オッズと100円単位の均等払戻配分を算出
-- serve      : ローカル Web クオンツダッシュボードを起動
+- predict      : 出馬表 CSV / DB から定量EV + Harville連勝式確率 + Gemini 推論を実行
+- train        : 過去レース確定結果から LightGBM モデルを時系列分割で学習・評価・保存
+- backtest     : 確定結果に対して単勝期待値投資（定額 / ケリー基準・未知検証分割）の回収率を検証
+- import-kaggle: Kaggle JRA 公開データを自動取得し、リーク防止過去走特徴量へ変換して高速登録
+- import-html  : 保存済み出馬表 HTML または URL（レート制限付き）をパースして DuckDB へ取込
+- dutching     : 複数買い目のオッズから合成オッズと100円単位の均等払戻配分を算出
+- serve        : ローカル Web クオンツダッシュボードを起動
 """
 
 from __future__ import annotations
@@ -18,23 +19,32 @@ from pathlib import Path
 
 from keiba_ai.backtest.simulator import BetSizingStrategy, run_backtest
 from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
+from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
-from keiba_ai.ml.trainer import train_and_evaluate_from_races
+from keiba_ai.ml.trainer import select_validation_races, train_and_evaluate_from_races
 from keiba_ai.pipeline import HybridKeibaPipeline
 from keiba_ai.web.server import DashboardApp, serve_dashboard
 
-_SUBCOMMANDS = {"predict", "train", "backtest", "import-html", "dutching", "serve"}
+_SUBCOMMANDS = {
+    "predict",
+    "train",
+    "backtest",
+    "import-kaggle",
+    "import-html",
+    "dutching",
+    "serve",
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
     """サブコマンド対応の CLI パーサーを構築する。"""
     parser = argparse.ArgumentParser(
         prog="keiba_ai",
-        description="ハイブリッド競馬AI（LightGBM 定量学習・Harville連勝式・Gemini 推論基盤）",
+        description="ハイブリッド競馬AI（Kaggle JRA 学習・Harville連勝式・Gemini 推論基盤）",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -81,13 +91,18 @@ def build_parser() -> argparse.ArgumentParser:
     # train サブコマンド
     train_parser = subparsers.add_parser(
         "train",
-        help="確定着順付き CSV から LightGBM 二値分類モデルを時系列分割で学習・保存する",
+        help="確定着順データから LightGBM 二値分類モデルを時系列分割で学習・保存する",
     )
     train_parser.add_argument(
         "--csv",
         type=Path,
         default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
-        help="確定着順を含む過去レース CSV ファイルパス",
+        help="確定着順を含む過去レース CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    train_parser.add_argument(
+        "--skip-ingest",
+        action="store_true",
+        help="CSV 取込をスキップし、すでに DuckDB に格納済みの確定レースで学習する",
     )
     train_parser.add_argument(
         "--model-out",
@@ -98,20 +113,25 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument(
         "--rounds",
         type=int,
-        default=60,
+        default=100,
         help="LightGBM のブースティング反復回数",
     )
 
     # backtest サブコマンド
     bt_parser = subparsers.add_parser(
         "backtest",
-        help="確定着順付き CSV に対して期待値投資バックテスト（ROI・ドローダウン算出）を実行する",
+        help="確定着順データに対して期待値投資バックテスト（ROI・ドローダウン算出）を実行する",
     )
     bt_parser.add_argument(
         "--csv",
         type=Path,
         default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
-        help="バックテスト対象の過去レース CSV ファイルパス",
+        help="バックテスト対象の過去レース CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    bt_parser.add_argument(
+        "--skip-ingest",
+        action="store_true",
+        help="CSV 取込をスキップし、すでに DuckDB に格納済みの確定レースで検証する",
     )
     bt_parser.add_argument(
         "--model-file",
@@ -126,10 +146,52 @@ def build_parser() -> argparse.ArgumentParser:
         help="資金配分戦略（flat: 定額 / kelly: フラクショナル・ケリー基準）",
     )
     bt_parser.add_argument(
+        "--split",
+        choices=["all", "val"],
+        default="all",
+        help="評価対象範囲（all: 全確定レース / val: 学習未使用の後半25%%未知検証レースのみ）",
+    )
+    bt_parser.add_argument(
         "--min-ev",
         type=float,
         default=None,
         help="投資対象とする最小期待値（未指定時は設定値 KEIBA_MIN_EXPECTED_VALUE）",
+    )
+
+    # import-kaggle サブコマンド
+    kg_parser = subparsers.add_parser(
+        "import-kaggle",
+        help="Kaggle JRA 公開データを取得し、リーク防止特徴量を生成して DuckDB に一括登録する",
+    )
+    kg_parser.add_argument(
+        "--raw-csv",
+        type=Path,
+        default=None,
+        help="既存の生 JRA CSV パス（省略時は kagglehub で自動ダウンロード）",
+    )
+    kg_parser.add_argument(
+        "--out-csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "processed" / "jra_kaggle_prepared.csv",
+        help="変換後の正規化 CSV 保存先パス",
+    )
+    kg_parser.add_argument(
+        "--lookback-date",
+        type=str,
+        default="2018-01-01",
+        help="各馬の過去5走履歴を集計する参照開始日 (YYYY-MM-DD)",
+    )
+    kg_parser.add_argument(
+        "--since-date",
+        type=str,
+        default="2020-01-01",
+        help="学習・検証用に抽出する対象レース開始日 (YYYY-MM-DD)",
+    )
+    kg_parser.add_argument(
+        "--max-races",
+        type=int,
+        default=2500,
+        help="抽出する直近レースの上限数",
     )
 
     # import-html サブコマンド
@@ -227,6 +289,18 @@ def run_cli(argv: list[str] | None = None) -> str:
 
     repo = RaceDataRepository(db_path=settings.duckdb_path)
     try:
+        if args.command == "import-kaggle":
+            raw_csv = args.raw_csv if args.raw_csv is not None else download_kaggle_jra_csv()
+            summary = prepare_kaggle_jra_dataset(
+                raw_csv_path=raw_csv,
+                output_csv_path=args.out_csv,
+                lookback_date=args.lookback_date,
+                target_since_date=args.since_date,
+                max_races=args.max_races,
+            )
+            repo.ingest_bulk_normalized_csv(args.out_csv)
+            return summary.model_dump_json(indent=2)
+
         if args.command == "import-html":
             if args.url:
                 fetcher = RateLimitedHtmlFetcher()
@@ -234,13 +308,13 @@ def run_cli(argv: list[str] | None = None) -> str:
             else:
                 entries = parse_shutuba_html_file(html_path=args.html, race_id=args.race_id)
             ingested = repo.ingest_entries(entries)
-            summary = {
+            html_summary = {
                 "race_id": args.race_id,
                 "race_name": entries[0].race_name,
                 "course": entries[0].course,
                 "ingested_horses": ingested,
             }
-            return json.dumps(summary, ensure_ascii=False, indent=2)
+            return json.dumps(html_summary, ensure_ascii=False, indent=2)
 
         if args.command == "predict":
             if args.gemini_model:
@@ -261,7 +335,8 @@ def run_cli(argv: list[str] | None = None) -> str:
             return pred_result.model_dump_json(indent=2)
 
         if args.command == "train":
-            repo.ingest_csv(args.csv)
+            if not args.skip_ingest:
+                repo.ingest_csv(args.csv)
             completed = repo.get_completed_races()
             _, metrics = train_and_evaluate_from_races(
                 completed_races=completed,
@@ -271,8 +346,11 @@ def run_cli(argv: list[str] | None = None) -> str:
             return metrics.model_dump_json(indent=2)
 
         if args.command == "backtest":
-            repo.ingest_csv(args.csv)
+            if not args.skip_ingest:
+                repo.ingest_csv(args.csv)
             completed = repo.get_completed_races()
+            if args.split == "val":
+                completed = select_validation_races(completed, val_ratio=0.25)
             predictor = QuantitativePredictor(model_path=args.model_file)
             min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
             strategy_mode: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"

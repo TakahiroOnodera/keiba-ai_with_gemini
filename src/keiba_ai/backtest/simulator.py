@@ -40,6 +40,8 @@ def run_backtest(
     flat_stake: int = 1_000,
     kelly_fraction: float = 0.25,
     max_bets_per_race: int = 1,
+    max_odds: float = 40.0,
+    min_win_prob: float = 0.04,
 ) -> BacktestReport:
     """確定済みレース群に対して単勝バリュー投資シミュレーションを実行する。"""
     if flat_stake < 100 or flat_stake % 100 != 0:
@@ -60,7 +62,13 @@ def run_backtest(
         entry_by_num = {e.horse_number: e for e in entries}
         scored = predictor.score_race(entries)
 
-        candidates = [s for s in scored if s.expected_value >= min_expected_value]
+        candidates = [
+            s
+            for s in scored
+            if s.expected_value >= min_expected_value
+            and s.odds <= max_odds
+            and s.win_prob >= min_win_prob
+        ]
         selected = candidates[:max_bets_per_race]
 
         race_staked = 0
