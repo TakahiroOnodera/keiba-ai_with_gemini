@@ -1,25 +1,25 @@
 # keiba-ai_with_gemini
 
-LightGBM 定量予測・Harville 連勝式理論確率・ROIバックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム。
+19次元ドメイン特徴量 LightGBM・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 実払戻マルチ券種バックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.5.0`）。
 
 ## アーキテクチャ概要
 
-本プロジェクトは「市場オッズから独立したファンダメンタル勝率・期待値（EV）算出」「Harville 公式による連勝式理論確率・合成オッズ配分」と「Gemini による定性展開推論および投資可否ゲート」を統合するハイブリッド構成を採用しています。
+本プロジェクトは「市場オッズから独立した19次元ファンダメンタル勝率・期待値（EV）算出」「Stern (1990) ガンマ減衰補正付き連勝式確率・合成市場オッズ評価・ダッチング配分」と「Gemini による定性展開推論および投資可否ゲート」を統合するハイブリッド構成を採用しています。
 
-1. **データ基盤・Kaggle / HTML 取得層 (`src/keiba_ai/data/`)**
-   - **Kaggle JRA 大規模データ自動取得 & リーク防止特徴量変換 (`kaggle_importer.py`)**: `kagglehub` を用いて公開 JRA データセット（`takamotoki/jra-horse-racing-dataset`）を自動取得し、DuckDB ウィンドウ関数（`ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING`）により当該レースのタイム・上がりを一切リークさせず過去5走履歴のみからスピード指数・平均上がり3F・脚質を高速生成
-   - **日本語・英語 CSV 自動正規化 (`repository.py`)**: 標準英語カラムに加え、日本語ヘッダー（`レースID`, `馬番`, `単勝オッズ`, `上がり3F`, `スピード指数`, `脚質`, `着順` 等）を自動マッピングし **Pydantic v2** で検証して **DuckDB** に冪等格納
+1. **データ基盤・Kaggle 確定払戻 / HTML 取得層 (`src/keiba_ai/data/`)**
+   - **Kaggle JRA レース結果 & 公式確定払戻データ統合 (`kaggle_importer.py`)**: `kagglehub` を用いて公開 JRA データセット（`takamotoki/jra-horse-racing-dataset`）のレース結果と公式確定払戻テーブル（`odds.csv`: 単勝・複勝・馬連・ワイド・馬単・三連複・三連単、同着対応）を時系列正規化 `race_id` で自動突合。DuckDB ウィンドウ関数（`ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING`）により当該レースのタイム・上がりを一切リークさせず19次元特徴量を高速生成
+   - **日本語・英語 CSV 自動正規化 & スレッドセーフ DuckDB (`repository.py`)**: 出走表（`race_entries`）および公式確定払戻（`race_payouts`）を **Pydantic v2** で検証し、`RLock` + カーソル分離によりマルチスレッド環境でも安全に **DuckDB** へ冪等格納
    - **出馬表 HTML パーサー & レート制限フェッチャー (`scraper.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定に対応し、保存済み HTML または URL から出走表を抽出
-2. **定量予測・連勝式理論確率層 (`src/keiba_ai/ml/`)**
-   - **19次元ドメイン特徴量 & 時系列分割 LightGBM + Benter 較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外し、レース内相対Zスコア（指数・上がり3F）、斤量対馬体重比、枠順位置、当日馬体重・増減変動幅、前走からの休養日数・好ローテフラグ、芝/ダート別適性、距離帯別適性、騎手直近勝率、調教師直近勝率の **19次元特徴量** で市場独立の勝率を推定し、Benter (1994) 条件付きロジット最尤推定で較正。Gain 寄与率（%）による特徴量重要度出力にも対応
-   - **Harville 連勝式エンジン & ダッチング配分 (`exotic.py`)**: 単勝勝率ベクトルから馬単・馬連・ワイド・三連複・三連単の理論的中確率と目標EV達成オッズを導出し、合成オッズおよび100円単位の均等払戻配分を計算
-3. **バックテスト・資金管理層 (`src/keiba_ai/backtest/`)**
-   - JRA **100円単位購入・払戻ルール** 準拠の単勝バリュー投資シミュレーター（定額 `flat` ／上限キャップ付きフラクショナル・ケリー基準 `kelly`）
+2. **定量予測・Stern 補正連勝式確率層 (`src/keiba_ai/ml/`)**
+   - **19次元ドメイン特徴量 LightGBM + Benter & Stern 最尤較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外した19次元特徴量（相対スピード指数Z、相対上がり3F Z、斤量対馬体重比、枠順位置、馬体重増減、休養日数、芝/ダ適性、距離帯適性、騎手/調教師直近勝率）で勝率を推定。学習末尾の較正分割（検証データ完全非接触）にて Benter (1994) ロジット重み $(\alpha, \beta)$ と2・3着条件付き確率の **Stern (1990) 減衰係数 $\gamma$** を最尤推定
+   - **Stern / Harville 連勝式テンソルエンジン & ダッチング配分 (`exotic.py`)**: NumPy 3次元テンソル演算により複勝（JRA 出走頭数別 2/3着払い準拠）・馬単・馬連・ワイド・三連複・三連単の理論的中確率および単勝オッズ由来の推定市場オッズ・合成期待値（Estimated EV）を一括算出し、100円単位の均等払戻配分を計算
+3. **単勝・複合馬券バックテスト・資金管理層 (`src/keiba_ai/backtest/`)**
+   - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）および複合馬券（単勝・複勝・ワイド・馬連・馬単・三連複・三連単）マルチチケット・バックテスト（`run_exotic_backtest`：券種別プレイアビリティ境界・定額 `flat` ／上限キャップ付きフラクショナル・ケリー基準 `kelly`・券種別 ROI 内訳出力）
 4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
    - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定し、期待値の薄いレースを自動見送り（「ケン」判定）
-   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: 単勝EVおよび Harville 連勝式理論確率を入力コンテキストに統合し、`gemini-4-carbon`（有料枠有効時）から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替して資金配分合計100%の推奨買い目を生成
+   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: 単勝EVおよび Stern/Harville 連勝式評価を入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替して推奨買い目を生成
 5. **ローカル Web クオンツダッシュボード (`src/keiba_ai/web/`)**
-   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバーにより、単勝EV・Harville連勝式確率表・Gemini買い目推論・ケリー基準バックテスト結果をブラウザ上でインタラクティブに操作・可視化
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/dutching`, `/api/backtest`, `/api/backtest-exotic`, `/api/feature-importance`）により、単勝EV・Stern連勝式合成EV・Gemini推論・単勝/複合馬券バックテスト・特徴量重要度をブラウザ上で可視化
 
 ## ディレクトリ構成
 
@@ -30,24 +30,26 @@ keiba-ai_with_gemini/
 ├── data/sample/
 │   ├── sample_entries.csv                # 予想用サンプル出馬表 CSV
 │   ├── sample_historical_results.csv     # 学習・バックテスト用サンプル過去確定結果 CSV
+│   ├── sample_historical_payouts.csv     # 複合馬券精算検証用サンプル確定払戻 CSV
 │   └── sample_shutuba.html               # HTML インポート検証用サンプル出馬表
 ├── pyproject.toml                        # パッケージ依存関係・Ruff・Pytest 設定
 ├── src/keiba_ai/
-│   ├── __main__.py                       # 統合 CLI (predict / train / backtest / import-html / dutching / serve)
+│   ├── __main__.py                       # 統合 CLI (predict / train / backtest / backtest-exotic / import-kaggle / import-html / dutching / feature-importance / serve)
 │   ├── config.py                         # 環境変数ローダー（SecretStr による API キー保護）
-│   ├── schemas.py                        # Pydantic ドメインモデル定義
+│   ├── schemas.py                        # Pydantic v2 ドメインモデル定義
 │   ├── pipeline.py                       # ハイブリッド推論オーケストレーター
 │   ├── data/
-│   │   ├── repository.py                 # DuckDB + 日本語/英語 CSV 正規化リポジトリ
+│   │   ├── kaggle_importer.py            # Kaggle JRA 19次元特徴量 & 公式確定払戻 ETL
+│   │   ├── repository.py                 # DuckDB 出走表・確定払戻スレッドセーフリポジトリ
 │   │   └── scraper.py                    # EUC-JP/UTF-8 対応 HTML パーサー & レート制限フェッチャー
 │   ├── ml/
-│   │   ├── predictor.py                  # 相対特徴量生成・LightGBM 推論器
-│   │   ├── trainer.py                    # レース単位時系列分割トレーナー
-│   │   └── exotic.py                     # Harville 連勝式確率・合成オッズ・ダッチング計算
-│   ├── backtest/simulator.py             # 定額・ケリー基準 ROI バックテスター
+│   │   ├── predictor.py                  # 19次元特徴量生成・LightGBM 推論器
+│   │   ├── trainer.py                    # 時系列分割 + Benter (α, β) & Stern (γ) 最尤較正トレーナー
+│   │   └── exotic.py                     # Stern/Harville 連勝式確率テンソル・合成EV・ダッチング計算
+│   ├── backtest/simulator.py             # 単勝 & 公式払戻マルチ券種 ROI バックテスター
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート
+└── tests/                                # ユニット・統合テストスイート (24 tests)
 ```
 
 ## セットアップ手順
@@ -69,36 +71,31 @@ python -m venv .venv
 # ブラウザで http://127.0.0.1:8000 を開く
 ```
 
-### 2. 出馬表 HTML のインポート (`import-html`) とレース推論 (`predict`)
+### 2. Kaggle JRA 実データ & 公式払戻の取得・学習・単勝/複合馬券バックテスト
 
 ```powershell
-# ローカル保存 HTML（または --url）を DuckDB に取込
-.\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
+# Kaggle JRA データセット（レース結果 + odds.csv 確定払戻金）を自動取得・正規化して DuckDB に一括登録
+.\.venv\Scripts\python.exe -m keiba_ai import-kaggle --lookback-date 2017-01-01 --since-date 2019-06-01 --max-races 4000
 
-# 取り込んだレースに対してハイブリッド推論を実行（--dry-run で API 呼び出しなしの高速定量・連勝式分析）
-.\.venv\Scripts\python.exe -m keiba_ai predict --race-id 202612280611 --skip-ingest
-```
+# 前半75%（3,000レース）で LightGBM + Benter (α, β) + Stern (γ) を時系列学習・保存
+.\.venv\Scripts\python.exe -m keiba_ai train --skip-ingest --rounds 100
 
-### 3. 合成オッズ・ダッチング資金配分計算 (`dutching`)
-
-```powershell
-.\.venv\Scripts\python.exe -m keiba_ai dutching --budget 10000 --odds "単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8"
-```
-
-### 4. Kaggle JRA 実データの自動取得・本格 LightGBM 学習・未知データ検証 (`import-kaggle` / `train` / `backtest`)
-
-```powershell
-# Kaggle JRA データセットを自動取得し、直近 3,000 レース分のリーク防止特徴量を生成して DuckDB に一括登録
-.\.venv\Scripts\python.exe -m keiba_ai import-kaggle --since-date 2020-01-01 --max-races 3000
-
-# 登録された実レース（前半75%）で LightGBM モデルを学習・保存
-.\.venv\Scripts\python.exe -m keiba_ai train --skip-ingest --rounds 120
-
-# 学習に一切使用していない未知の後半25%レース (--split val) で回収率を検証
+# 学習未使用の後半25%未知レース (--split val: 1,000レース) で単勝バックテスト
 .\.venv\Scripts\python.exe -m keiba_ai backtest --skip-ingest --split val --strategy kelly
 
-# 学習済み LightGBM の19次元ドメイン特徴量重要度（Gain %）を確認
+# 未知レース (--split val) に対して公式確定払戻金と Stern 補正を用いた5券種複合馬券バックテスト
+.\.venv\Scripts\python.exe -m keiba_ai backtest-exotic --skip-ingest --split val --strategy kelly --bet-types "単勝,複勝,ワイド,馬連,三連複"
+
+# 学習済み LightGBM の19次元ドメイン特徴量重要度（Gain %）と較正パラメータを確認
 .\.venv\Scripts\python.exe -m keiba_ai feature-importance
+```
+
+### 3. 出馬表 HTML のインポート (`import-html`)・レース推論 (`predict`)・ダッチング配分 (`dutching`)
+
+```powershell
+.\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
+.\.venv\Scripts\python.exe -m keiba_ai predict --race-id 202612280611 --skip-ingest --dry-run
+.\.venv\Scripts\python.exe -m keiba_ai dutching --budget 10000 --odds "単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8"
 ```
 
 ## 品質検証（Lint / Test）
@@ -111,6 +108,6 @@ python -m venv .venv
 
 ## ブランチ運用ルール
 
-- `main`: 安定版リリースブランチ（直接コミット禁止）
-- `develop`: 開発統合ブランチ（直接コミット禁止）
-- 作業時は `feat/*`、`fix/*`、`chore/*` 等の作業ブランチを作成し、Lint・テスト通過後に Pull Request 経由でマージしてください。
+- `main`: 安定版リリースブランチ（直接コミット禁止・GitHub Branch Protection 適用済み）
+- `develop`: 開発統合ブランチ（直接コミット禁止・GitHub Branch Protection 適用済み）
+- 作業時は `feat/*`、`fix/*`、`chore/*` 等の作業ブランチを作成し、Lint・テスト（`lint-and-test` CI）通過後に Pull Request 経由でマージしてください。

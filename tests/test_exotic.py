@@ -9,9 +9,12 @@ import pytest
 from keiba_ai.ml.exotic import (
     compute_dutching_allocation,
     compute_exacta_prob,
+    compute_place_prob,
     compute_quinella_prob,
+    compute_race_exotic_tables,
     compute_trio_prob,
     compute_wide_prob,
+    format_combination_key,
     generate_top_exotic_candidates,
 )
 from keiba_ai.schemas import ScoredHorse
@@ -101,3 +104,55 @@ def test_dutching_synthetic_odds_and_100yen_rounding() -> None:
     assert plan.allocations["馬連3-5"] == 6_000
     assert plan.allocations["馬連1-5"] == 3_000
     assert plan.expected_payout == 36_000
+
+
+def test_stern_gamma_conservation_and_directional_bias_correction() -> None:
+    """Stern (gamma < 1.0) の確率保存則・複勝頭数条件・人気馬2着割引特性を検証する。"""
+    probs_8 = {
+        1: 0.44,
+        2: 0.18,
+        3: 0.12,
+        4: 0.09,
+        5: 0.06,
+        6: 0.05,
+        7: 0.035,
+        8: 0.025,
+    }
+    tbl = compute_race_exotic_tables(probs_8, stern_gamma=0.73)
+
+    # 1着勝率は Stern gamma の値によらず完全保存されること
+    assert float(tbl.win[0]) == pytest.approx(0.44, abs=1e-6)
+    assert float(tbl.exacta.sum()) == pytest.approx(1.0, abs=1e-6)
+    assert float(tbl.trifecta.sum()) == pytest.approx(1.0, abs=1e-6)
+    # 順不同テンソルの対称要素を除いた上三角合計の保存則
+    n = len(probs_8)
+    quin_sum = sum(float(tbl.quinella[i, j]) for i in range(n) for j in range(i + 1, n))
+    wide_sum = sum(float(tbl.wide[i, j]) for i in range(n) for j in range(i + 1, n))
+    trio_sum = sum(
+        float(tbl.trio[i, j, k]) for i in range(n) for j in range(i + 1, n) for k in range(j + 1, n)
+    )
+    assert quin_sum == pytest.approx(1.0, abs=1e-6)
+    assert wide_sum == pytest.approx(3.0, abs=1e-6)
+    assert trio_sum == pytest.approx(1.0, abs=1e-6)
+    # 8頭立ての複勝（3着払い）合計は 3.0
+    place_sum_8 = sum(compute_place_prob(probs_8, h, stern_gamma=0.73) for h in probs_8)
+    assert place_sum_8 == pytest.approx(3.0, abs=1e-6)
+
+    # 6頭立ての複勝（JRA 2着払い条件）合計は 2.0
+    probs_6 = {1: 0.40, 2: 0.22, 3: 0.15, 4: 0.10, 5: 0.08, 6: 0.05}
+    place_sum_6 = sum(compute_place_prob(probs_6, h, stern_gamma=0.73) for h in probs_6)
+    assert place_sum_6 == pytest.approx(2.0, abs=1e-6)
+
+    # 2番1着時の本命1番の2着確率は Harville(1.0) より Stern(0.73) の方が低く補正されること
+    harville_fav_2nd = compute_exacta_prob(probs_8, first=2, second=1, stern_gamma=1.0)
+    stern_fav_2nd = compute_exacta_prob(probs_8, first=2, second=1, stern_gamma=0.73)
+    harville_long_2nd = compute_exacta_prob(probs_8, first=2, second=8, stern_gamma=1.0)
+    stern_long_2nd = compute_exacta_prob(probs_8, first=2, second=8, stern_gamma=0.73)
+    assert stern_fav_2nd < harville_fav_2nd
+    assert stern_long_2nd > harville_long_2nd
+
+    # 正規化キーの順序規則（順不同 vs 着順指定）
+    assert format_combination_key("馬連", [8, 3]) == "3-8"
+    assert format_combination_key("馬単", [8, 3]) == "8-3"
+    assert format_combination_key("三連複", [9, 2, 5]) == "2-5-9"
+    assert format_combination_key("三連単", [9, 2, 5]) == "9-2-5"

@@ -190,9 +190,11 @@ class QuantitativePredictor:
         model_path: Path | None = None,
         fund_alpha: float = 0.20,
         market_beta: float = 1.00,
+        stern_gamma: float = 1.00,
     ) -> None:
         self._fund_alpha = fund_alpha
         self._market_beta = market_beta
+        self._stern_gamma = stern_gamma
 
         if booster is not None:
             self._booster: lgb.Booster | None = booster
@@ -205,6 +207,7 @@ class QuantitativePredictor:
                     calib_data = json.loads(calib_path.read_text(encoding="utf-8"))
                     self._fund_alpha = float(calib_data.get("fund_alpha", fund_alpha))
                     self._market_beta = float(calib_data.get("market_beta", market_beta))
+                    self._stern_gamma = float(calib_data.get("stern_gamma", stern_gamma))
             else:
                 self._booster = None
         else:
@@ -216,11 +219,17 @@ class QuantitativePredictor:
         return self._booster is not None
 
     @property
+    def stern_gamma(self) -> float:
+        """現在適用されている2・3着条件付き確率の Stern 減衰係数 gamma を返す。"""
+        return self._stern_gamma
+
+    @property
     def calibration_params(self) -> dict[str, float]:
-        """現在適用されている Benter ロジット統合係数 (fund_alpha, market_beta) を返す。"""
+        """現在適用されている Benter ロジット統合係数および Stern 減衰係数を返す。"""
         return {
             "fund_alpha": round(self._fund_alpha, 4),
             "market_beta": round(self._market_beta, 4),
+            "stern_gamma": round(self._stern_gamma, 4),
         }
 
     def get_feature_importances(self) -> list[FeatureImportanceItem]:

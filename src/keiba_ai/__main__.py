@@ -17,7 +17,12 @@ import json
 import sys
 from pathlib import Path
 
-from keiba_ai.backtest.simulator import BetSizingStrategy, run_backtest
+from keiba_ai.backtest.simulator import (
+    DEFAULT_EXOTIC_BET_TYPES,
+    BetSizingStrategy,
+    run_backtest,
+    run_exotic_backtest,
+)
 from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
 from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
 from keiba_ai.data.repository import RaceDataRepository
@@ -33,6 +38,7 @@ _SUBCOMMANDS = {
     "predict",
     "train",
     "backtest",
+    "backtest-exotic",
     "import-kaggle",
     "import-html",
     "dutching",
@@ -159,6 +165,71 @@ def build_parser() -> argparse.ArgumentParser:
         help="投資対象とする最小期待値（未指定時は設定値 KEIBA_MIN_EXPECTED_VALUE）",
     )
 
+    # backtest-exotic サブコマンド
+    bte_parser = subparsers.add_parser(
+        "backtest-exotic",
+        help="確定払戻金データと Stern 補正連勝式確率を用いた複合馬券バックテストを実行する",
+    )
+    bte_parser.add_argument(
+        "--csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
+        help="バックテスト対象の過去レース CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    bte_parser.add_argument(
+        "--payouts-csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_payouts.csv",
+        help="確定払戻金 CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    bte_parser.add_argument(
+        "--skip-ingest",
+        action="store_true",
+        help="CSV 取込をスキップし、すでに DuckDB に格納済みの確定レース・払戻金で検証する",
+    )
+    bte_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="使用する学習済み LightGBM モデルパス",
+    )
+    bte_parser.add_argument(
+        "--strategy",
+        choices=["flat", "kelly"],
+        default="kelly",
+        help="資金配分戦略（flat: 定額 / kelly: フラクショナル・ケリー基準）",
+    )
+    bte_parser.add_argument(
+        "--split",
+        choices=["all", "val"],
+        default="val",
+        help="評価対象範囲（all: 全確定レース / val: 学習未使用の後半25%%未知検証レースのみ）",
+    )
+    bte_parser.add_argument(
+        "--bet-types",
+        type=str,
+        default=",".join(DEFAULT_EXOTIC_BET_TYPES),
+        help="カンマ区切りの対象券種（例: 単勝,複勝,ワイド,馬連,三連複）",
+    )
+    bte_parser.add_argument(
+        "--min-ev",
+        type=float,
+        default=None,
+        help="投資対象とする最小期待値（未指定時は設定値 KEIBA_MIN_EXPECTED_VALUE）",
+    )
+    bte_parser.add_argument(
+        "--stern-gamma",
+        type=float,
+        default=None,
+        help="Stern ガンマ減衰係数の上書き（省略時はモデル較正値、1.0 指定で Harville）",
+    )
+    bte_parser.add_argument(
+        "--max-bets-per-race",
+        type=int,
+        default=2,
+        help="1レースあたりの最大購入点数",
+    )
+
     # import-kaggle サブコマンド
     kg_parser = subparsers.add_parser(
         "import-kaggle",
@@ -171,10 +242,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="既存の生 JRA CSV パス（省略時は kagglehub で自動ダウンロード）",
     )
     kg_parser.add_argument(
+        "--odds-csv",
+        type=Path,
+        default=None,
+        help="確定払戻 odds CSV パス（省略時は生 CSV と同一フォルダから自動検出）",
+    )
+    kg_parser.add_argument(
         "--out-csv",
         type=Path,
         default=PROJECT_ROOT / "data" / "processed" / "jra_kaggle_prepared.csv",
         help="変換後の正規化 CSV 保存先パス",
+    )
+    kg_parser.add_argument(
+        "--out-payouts-csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "processed" / "jra_kaggle_payouts.csv",
+        help="変換後の正規化済み確定払戻 CSV 保存先パス",
     )
     kg_parser.add_argument(
         "--lookback-date",
@@ -319,8 +402,12 @@ def run_cli(argv: list[str] | None = None) -> str:
                 lookback_date=args.lookback_date,
                 target_since_date=args.since_date,
                 max_races=args.max_races,
+                odds_csv_path=args.odds_csv,
+                output_payout_csv_path=args.out_payouts_csv,
             )
             repo.ingest_bulk_normalized_csv(args.out_csv)
+            if summary.imported_payout_rows > 0:
+                repo.ingest_bulk_payouts_csv(args.out_payouts_csv)
             return summary.model_dump_json(indent=2)
 
         if args.command == "import-html":
@@ -383,6 +470,30 @@ def run_cli(argv: list[str] | None = None) -> str:
                 strategy=strategy_mode,
             )
             return report.model_dump_json(indent=2)
+
+        if args.command == "backtest-exotic":
+            if not args.skip_ingest:
+                repo.ingest_csv(args.csv)
+                repo.ingest_bulk_payouts_csv(args.payouts_csv)
+            completed = repo.get_completed_races()
+            if args.split == "val":
+                completed = select_validation_races(completed, val_ratio=0.25)
+            payout_lookup = repo.get_payout_lookup(completed.keys())
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
+            exotic_strat: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
+            bet_types = [s.strip() for s in str(args.bet_types).split(",") if s.strip()]
+            exotic_report = run_exotic_backtest(
+                completed_races=completed,
+                payout_lookup=payout_lookup,
+                predictor=predictor,
+                bet_types=bet_types,
+                min_expected_value=min_ev,
+                strategy=exotic_strat,
+                max_bets_per_race=args.max_bets_per_race,
+                stern_gamma=args.stern_gamma,
+            )
+            return exotic_report.model_dump_json(indent=2)
 
         raise ValueError(f"未対応のコマンドです: {args.command}")
     finally:
