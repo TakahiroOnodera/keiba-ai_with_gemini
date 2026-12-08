@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 
 from keiba_ai.__main__ import run_cli
-from keiba_ai.data.kaggle_importer import prepare_kaggle_jra_dataset
+from keiba_ai.data.kaggle_importer import (
+    parse_corner_outside_depths,
+    prepare_kaggle_jra_dataset,
+)
 
 _RAW_HEADERS = [
     "レース日付",
@@ -204,7 +207,7 @@ def test_cli_import_kaggle_train_and_out_of_sample_backtest(
 
     fi_res = json.loads(run_cli(["feature-importance", "--model-file", str(model_path)]))
     assert fi_res["is_trained"] is True
-    assert len(fi_res["features"]) == 19
+    assert len(fi_res["features"]) == 26
 
 
 def test_kaggle_import_with_odds_payout_extraction(
@@ -312,3 +315,135 @@ def test_kaggle_import_with_odds_payout_extraction(
         run_cli(["backtest-exotic", "--skip-ingest", "--split", "all", "--min-ev", "0.5"])
     )
     assert bte_res["payout_matched_races"] == 2
+
+
+def test_laptime_and_corner_formation_zero_leakage_and_odd_distance_norm(
+    tmp_path: Path,
+) -> None:
+    """ラップ・通過順隊列特徴量の抽出、奇数100m距離正規化、およびゼロリーク不変性を検証する。"""
+    # JRA 公式コーナー隊列の並走外回し深度パース検証
+    depths = parse_corner_outside_depths("(*1,2)4(3,7)-8-(6,11,10,5)9")
+    assert depths[1] == 0
+    assert depths[2] == 1
+    assert depths[6] == 0
+    assert depths[11] == 1
+    assert depths[10] == 2
+    assert depths[5] == 3
+
+    headers = ["レースID", *_RAW_HEADERS]
+    races = [
+        ("202101010611", "2021-01-05"),
+        ("202102010611", "2021-03-01"),
+        ("202103010611", "2021-05-01"),
+    ]
+
+    def _build_fixture(dir_path: Path, final_lap_last3f: str, final_c4: str) -> Path:
+        dir_path.mkdir(parents=True, exist_ok=True)
+        rr_path = dir_path / "19860105-20210731_race_result.csv"
+        lp_path = dir_path / "19860105-20210731_laptime.csv"
+        cp_path = dir_path / "20020615-20210731_corner_passing_order.csv"
+
+        rr_rows: list[list[str]] = []
+        lp_rows: list[list[str]] = []
+        cp_rows: list[list[str]] = []
+
+        for idx, (raw_rid, r_date) in enumerate(races):
+            for h_num in range(1, 7):
+                # 1番は4角5番手から1着へ差し切る設定
+                c34 = "5" if h_num == 1 else str(h_num)
+                last3f = "33.8" if h_num == 1 else f"35.{h_num}"
+                rr_rows.append(
+                    [
+                        raw_rid,
+                        r_date,
+                        "06",
+                        "中山",
+                        "11",
+                        "オープン",
+                        "展開検証S",
+                        "",
+                        "芝",
+                        "1700" if idx == 0 else "2000",
+                        "良",
+                        str(h_num),
+                        str(h_num),
+                        str(h_num),
+                        f"展開馬{h_num}",
+                        "牡",
+                        "4",
+                        "57",
+                        f"騎手{h_num}",
+                        f"調教師{h_num}",
+                        "480",
+                        "0",
+                        f"1:59.{h_num}",
+                        c34,
+                        c34,
+                        c34,
+                        last3f,
+                        f"{h_num * 3.0:.1f}",
+                    ]
+                )
+            if idx == 0:
+                # 奇数100m距離(1700m): ラップ1=7.0秒, 前半29.5(600m換算35.4) - 上がり38.0 = -2.6
+                lp_rows.append([raw_rid, "7.0", "29.5", "38.0"])
+                cp_rows.append([raw_rid, "(2,3,4)(5,6,1)", "(2,3,4)(5,6,1)"])
+            elif idx == 1:
+                # スロー瞬発戦: 前半36.8秒 - 上がり34.8秒 = +2.0 (後傾スロー), 1番は4頭目大外回し
+                lp_rows.append([raw_rid, "12.5", "36.8", "34.8"])
+                cp_rows.append([raw_rid, "(2,3)(4,5,6,1)", "(2,3)(4,5,6,1)"])
+            else:
+                lp_rows.append([raw_rid, "12.0", "35.0", final_lap_last3f])
+                cp_rows.append([raw_rid, final_c4, final_c4])
+
+        with rr_path.open("w", encoding="utf-8", newline="") as fp:
+            w = csv.writer(fp)
+            w.writerow(headers)
+            w.writerows(rr_rows)
+        with lp_path.open("w", encoding="utf-8", newline="") as fp:
+            w = csv.writer(fp)
+            w.writerow(["レースID", "ラップタイム1", "前半3ハロン", "上がり3ハロン"])
+            w.writerows(lp_rows)
+        with cp_path.open("w", encoding="utf-8", newline="") as fp:
+            w = csv.writer(fp)
+            w.writerow(["レースID", "3コーナー", "4コーナー"])
+            w.writerows(cp_rows)
+
+        out_path = dir_path / "out.csv"
+        summary = prepare_kaggle_jra_dataset(
+            rr_path,
+            out_path,
+            lookback_date="2021-01-01",
+            target_since_date="2021-01-01",
+            max_races=10,
+        )
+        assert summary.laptime_matched_races == 3
+        assert summary.corner_matched_races == 3
+        return out_path
+
+    out_a = _build_fixture(tmp_path / "case_a", "33.5", "1,2,3,4,5,6")
+    out_b = _build_fixture(tmp_path / "case_b", "41.0", "(6,5,4,3,2,1)")
+
+    with out_a.open("r", encoding="utf-8") as fa, out_b.open("r", encoding="utf-8") as fb:
+        rows_a = list(csv.DictReader(fa))
+        rows_b = list(csv.DictReader(fb))
+
+    hero_a = [r for r in rows_a if r["race_id"] == "202105010611" and r["horse_number"] == "1"][0]
+    hero_b = [r for r in rows_b if r["race_id"] == "202105010611" and r["horse_number"] == "1"][0]
+
+    # 第1戦・第2戦の履歴から正の展開特徴量・前走外回しロス (3.0) が正しく生成されていること
+    assert float(hero_a["closing_kick_index"]) > 0.0
+    assert float(hero_a["high_pace_aptitude"]) > 0.0
+    assert float(hero_a["slow_pace_aptitude"]) > 0.0
+    assert float(hero_a["corner_gain_index"]) > 0.0
+    assert float(hero_a["prev_outside_loss"]) == pytest.approx(3.0, abs=1e-2)
+
+    # 当該最終レースのラップ・通過順隊列を極端に改変しても当該レースの特徴量は一切変化しないこと
+    for col in (
+        "closing_kick_index",
+        "high_pace_aptitude",
+        "slow_pace_aptitude",
+        "corner_gain_index",
+        "prev_outside_loss",
+    ):
+        assert hero_a[col] == hero_b[col]

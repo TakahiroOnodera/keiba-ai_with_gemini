@@ -248,6 +248,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="確定払戻 odds CSV パス（省略時は生 CSV と同一フォルダから自動検出）",
     )
     kg_parser.add_argument(
+        "--laptime-csv",
+        type=Path,
+        default=None,
+        help="ラップタイム CSV パス（省略時は生 CSV と同一フォルダから自動検出）",
+    )
+    kg_parser.add_argument(
+        "--corner-csv",
+        type=Path,
+        default=None,
+        help="コーナー通過順隊列 CSV パス（省略時は生 CSV と同一フォルダから自動検出）",
+    )
+    kg_parser.add_argument(
         "--out-csv",
         type=Path,
         default=PROJECT_ROOT / "data" / "processed" / "jra_kaggle_prepared.csv",
@@ -324,7 +336,7 @@ def build_parser() -> argparse.ArgumentParser:
     # feature-importance サブコマンド
     fi_parser = subparsers.add_parser(
         "feature-importance",
-        help="学習済み LightGBM モデルの19次元ドメイン特徴量重要度（Gain %%）を表示する",
+        help="学習済み LightGBM モデルの26次元ドメイン特徴量重要度（Gain %%）を表示する",
     )
     fi_parser.add_argument(
         "--model-file",
@@ -404,6 +416,8 @@ def run_cli(argv: list[str] | None = None) -> str:
                 max_races=args.max_races,
                 odds_csv_path=args.odds_csv,
                 output_payout_csv_path=args.out_payouts_csv,
+                laptime_csv_path=args.laptime_csv,
+                corner_csv_path=args.corner_csv,
             )
             repo.ingest_bulk_normalized_csv(args.out_csv)
             if summary.imported_payout_rows > 0:

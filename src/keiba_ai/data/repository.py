@@ -39,6 +39,11 @@ _OPTIONAL_NUMERIC_COLUMNS = (
     "distance_aptitude_index",
     "jockey_win_rate",
     "trainer_win_rate",
+    "closing_kick_index",
+    "high_pace_aptitude",
+    "slow_pace_aptitude",
+    "corner_gain_index",
+    "prev_outside_loss",
 )
 
 # 日本語 CSV カラム名 -> 標準スキーマ名へのエイリアスマップ
@@ -78,6 +83,11 @@ _COLUMN_ALIASES: dict[str, str] = {
     "距離適性": "distance_aptitude_index",
     "騎手勝率": "jockey_win_rate",
     "調教師勝率": "trainer_win_rate",
+    "対レース上がり差": "closing_kick_index",
+    "ハイペース適性": "high_pace_aptitude",
+    "スロー適性": "slow_pace_aptitude",
+    "位置押し上げ": "corner_gain_index",
+    "前走外回しロス": "prev_outside_loss",
 }
 
 _RUNNING_STYLE_ALIASES: dict[str, str] = {
@@ -111,6 +121,11 @@ _ALL_DB_COLUMNS = (
     "distance_aptitude_index",
     "jockey_win_rate",
     "trainer_win_rate",
+    "closing_kick_index",
+    "high_pace_aptitude",
+    "slow_pace_aptitude",
+    "corner_gain_index",
+    "prev_outside_loss",
 )
 
 
@@ -164,6 +179,11 @@ class RaceDataRepository:
                 distance_aptitude_index DOUBLE DEFAULT 0.0,
                 jockey_win_rate DOUBLE DEFAULT 0.07,
                 trainer_win_rate DOUBLE DEFAULT 0.07,
+                closing_kick_index DOUBLE DEFAULT 0.0,
+                high_pace_aptitude DOUBLE DEFAULT 0.0,
+                slow_pace_aptitude DOUBLE DEFAULT 0.0,
+                corner_gain_index DOUBLE DEFAULT 0.0,
+                prev_outside_loss DOUBLE DEFAULT 0.0,
                 PRIMARY KEY (race_id, horse_number)
             )
             """
@@ -177,6 +197,11 @@ class RaceDataRepository:
             ("distance_aptitude_index", "DOUBLE DEFAULT 0.0"),
             ("jockey_win_rate", "DOUBLE DEFAULT 0.07"),
             ("trainer_win_rate", "DOUBLE DEFAULT 0.07"),
+            ("closing_kick_index", "DOUBLE DEFAULT 0.0"),
+            ("high_pace_aptitude", "DOUBLE DEFAULT 0.0"),
+            ("slow_pace_aptitude", "DOUBLE DEFAULT 0.0"),
+            ("corner_gain_index", "DOUBLE DEFAULT 0.0"),
+            ("prev_outside_loss", "DOUBLE DEFAULT 0.0"),
         )
         for col_name, col_def in extra_cols:
             self._conn.execute(
@@ -261,6 +286,11 @@ class RaceDataRepository:
                 e.distance_aptitude_index,
                 e.jockey_win_rate,
                 e.trainer_win_rate,
+                e.closing_kick_index,
+                e.high_pace_aptitude,
+                e.slow_pace_aptitude,
+                e.corner_gain_index,
+                e.prev_outside_loss,
             )
             for e in entries
         ]
@@ -379,6 +409,11 @@ class RaceDataRepository:
                 dist_expr = _opt_expr("distance_aptitude_index", "DOUBLE", "0.0")
                 jwr_expr = _opt_expr("jockey_win_rate", "DOUBLE", "0.07")
                 twr_expr = _opt_expr("trainer_win_rate", "DOUBLE", "0.07")
+                ck_expr = _opt_expr("closing_kick_index", "DOUBLE", "0.0")
+                hpa_expr = _opt_expr("high_pace_aptitude", "DOUBLE", "0.0")
+                spa_expr = _opt_expr("slow_pace_aptitude", "DOUBLE", "0.0")
+                cg_expr = _opt_expr("corner_gain_index", "DOUBLE", "0.0")
+                pol_expr = _opt_expr("prev_outside_loss", "DOUBLE", "0.0")
 
                 cur.execute(
                     f"""
@@ -405,7 +440,12 @@ class RaceDataRepository:
                         {surf_expr} AS surface_aptitude_index,
                         {dist_expr} AS distance_aptitude_index,
                         {jwr_expr} AS jockey_win_rate,
-                        {twr_expr} AS trainer_win_rate
+                        {twr_expr} AS trainer_win_rate,
+                        {ck_expr} AS closing_kick_index,
+                        {hpa_expr} AS high_pace_aptitude,
+                        {spa_expr} AS slow_pace_aptitude,
+                        {cg_expr} AS corner_gain_index,
+                        {pol_expr} AS prev_outside_loss
                     FROM tmp_raw_csv
                     """
                 )

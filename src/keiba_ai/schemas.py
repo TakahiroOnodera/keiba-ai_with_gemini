@@ -85,6 +85,27 @@ class HorseEntry(BaseModel):
         le=1.0,
         description="調教師の直近過去勝率（ゼロリーク集計）",
     )
+    closing_kick_index: float = Field(
+        default=0.0,
+        description="過去走におけるレース全体上がり3Fに対する個体上がり優位秒数（正値ほど優秀）",
+    )
+    high_pace_aptitude: float = Field(
+        default=0.0,
+        description="前傾ハイペース戦における過去相対パフォーマンス指数",
+    )
+    slow_pace_aptitude: float = Field(
+        default=0.0,
+        description="後傾スロー瞬発力戦における過去相対パフォーマンス指数",
+    )
+    corner_gain_index: float = Field(
+        default=0.0,
+        description="過去走の3〜4コーナーからゴールまでの相対着順押し上げ指数",
+    )
+    prev_outside_loss: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="前走3〜4コーナーでの並走外回し距離ロス深度（0=最内ラチ沿い）",
+    )
 
 
 class ScoredHorse(BaseModel):
@@ -163,6 +184,16 @@ class KaggleImportSummary(BaseModel):
         default=0,
         ge=0,
         description="取り込んだ確定払戻レコード総数",
+    )
+    laptime_matched_races: int = Field(
+        default=0,
+        ge=0,
+        description="ラップタイムCSVと突合できた対象レース数",
+    )
+    corner_matched_races: int = Field(
+        default=0,
+        ge=0,
+        description="コーナー通過順隊列CSVと突合できた対象レース数",
     )
 
 
