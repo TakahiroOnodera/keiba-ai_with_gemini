@@ -94,6 +94,12 @@ def test_dashboard_app_routes_and_cli_extensions(
         assert bt_status == 200
         assert json.loads(bt_json)["total_races"] == 8
 
+        bte_status, _, bte_json = app.handle_get("/api/backtest-exotic?strategy=kelly")
+        assert bte_status == 200
+        bte_data = json.loads(bte_json)
+        assert bte_data["payout_matched_races"] == 8
+        assert len(bte_data["breakdown_by_type"]) == 5
+
         fi_status, _, fi_json = app.handle_get("/api/feature-importance")
         assert fi_status == 200
         assert "features" in json.loads(fi_json)

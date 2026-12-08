@@ -7,7 +7,7 @@ from pathlib import Path
 
 import lightgbm as lgb
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import minimize, minimize_scalar
 
 from keiba_ai.ml.predictor import (
     QuantitativePredictor,
@@ -97,6 +97,49 @@ def _fit_benter_calibration(
     return 0.20, 1.05
 
 
+def _fit_stern_gamma(
+    predictor: QuantitativePredictor,
+    calib_races: list[list[HorseEntry]],
+) -> float:
+    """較正分割の2・3着確定着順に対する条件付き対数尤度から Stern 減衰係数 gamma を最尤推定する。"""
+    top3_samples: list[tuple[np.ndarray, int, int, int]] = []
+    for entries in calib_races:
+        if len(entries) < 4:
+            continue
+        pos_by_num = {e.horse_number: e.finish_position for e in entries}
+        scored = sorted(predictor.score_race(entries), key=lambda s: s.horse_number)
+        probs = np.array([max(s.win_prob, 1e-9) for s in scored], dtype=np.float64)
+        probs /= np.sum(probs)
+
+        idx_by_pos: dict[int, int] = {}
+        for idx, s in enumerate(scored):
+            pos = pos_by_num.get(s.horse_number)
+            if pos in (1, 2, 3) and pos not in idx_by_pos:
+                idx_by_pos[pos] = idx
+        if len(idx_by_pos) == 3:
+            top3_samples.append((probs, idx_by_pos[1], idx_by_pos[2], idx_by_pos[3]))
+
+    if len(top3_samples) < 10:
+        return 1.0
+
+    def _neg_cond_loglik(gamma: float) -> float:
+        nll = 0.0
+        for probs, i1, i2, i3 in top3_samples:
+            w = np.power(probs, gamma)
+            w_sum = float(np.sum(w))
+            denom2 = max(w_sum - float(w[i1]), 1e-12)
+            p2 = float(w[i2]) / denom2
+            denom3 = max(denom2 - float(w[i2]), 1e-12)
+            p3 = float(w[i3]) / denom3
+            nll -= float(np.log(max(p2, 1e-12)) + np.log(max(p3, 1e-12)))
+        return nll / len(top3_samples)
+
+    res = minimize_scalar(_neg_cond_loglik, bounds=(0.45, 1.15), method="bounded")
+    if res.success:
+        return float(res.x)
+    return 1.0
+
+
 def train_and_evaluate_from_races(
     completed_races: dict[str, list[HorseEntry]],
     val_ratio: float = 0.25,
@@ -136,18 +179,32 @@ def train_and_evaluate_from_races(
         num_boost_round=num_boost_round,
     )
 
+    calib_entries_list = [completed_races[rid] for rid in calib_ids]
     fund_alpha, market_beta = _fit_benter_calibration(
         booster,
-        [completed_races[rid] for rid in calib_ids],
+        calib_entries_list,
     )
 
     raw_train_preds = np.asarray(booster.predict(train_x), dtype=np.float64)
     train_logloss = _compute_binary_logloss(train_y, raw_train_preds)
 
+    base_predictor = QuantitativePredictor(
+        booster=booster,
+        fund_alpha=fund_alpha,
+        market_beta=market_beta,
+    )
+    stern_sources = (
+        calib_entries_list
+        if len(calib_entries_list) >= 10
+        else [completed_races[rid] for rid in train_ids]
+    )
+    stern_gamma = _fit_stern_gamma(base_predictor, stern_sources)
+
     predictor = QuantitativePredictor(
         booster=booster,
         fund_alpha=fund_alpha,
         market_beta=market_beta,
+        stern_gamma=stern_gamma,
     )
     val_probs_all: list[float] = []
     val_labels_all: list[float] = []
@@ -184,6 +241,7 @@ def train_and_evaluate_from_races(
                 {
                     "fund_alpha": round(fund_alpha, 5),
                     "market_beta": round(market_beta, 5),
+                    "stern_gamma": round(stern_gamma, 5),
                     "feature_importances": [item.model_dump() for item in importances],
                 },
                 ensure_ascii=False,
@@ -202,6 +260,7 @@ def train_and_evaluate_from_races(
         val_top1_accuracy=round(val_top1_acc, 4),
         benter_alpha=round(fund_alpha, 4),
         benter_beta=round(market_beta, 4),
+        stern_gamma=round(stern_gamma, 4),
         feature_importances=importances,
         model_path=saved_path_str,
     )

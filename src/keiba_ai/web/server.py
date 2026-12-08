@@ -11,7 +11,12 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from keiba_ai.backtest.simulator import BetSizingStrategy, run_backtest
+from keiba_ai.backtest.simulator import (
+    DEFAULT_EXOTIC_BET_TYPES,
+    BetSizingStrategy,
+    run_backtest,
+    run_exotic_backtest,
+)
 from keiba_ai.config import PROJECT_ROOT, Settings
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import parse_shutuba_html_file
@@ -83,7 +88,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
   <h1>Keiba AI with Gemini — Quant Dashboard</h1>
   <div class="sub">
-    LightGBM 定量EV × Harville 連勝式理論確率 × Gemini Decisions / Interactions API
+    LightGBM 19次元定量EV × Stern/Harville 連勝式確率 × Gemini Decisions / Interactions API
   </div>
 
   <div class="card controls">
@@ -108,9 +113,14 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">Harville 連勝式（馬連・ワイド・三連複）理論確率上位</h3>
+        <h3 style="margin-top:0;">Stern / Harville 連勝式 理論確率・合成EV上位</h3>
         <table id="exoticTable">
-          <thead><tr><th>券種</th><th>組合せ</th><th>理論的中率</th><th>損益分岐オッズ</th><th>目標EV達成オッズ</th></tr></thead>
+          <thead>
+            <tr>
+              <th>券種</th><th>組合せ</th><th>理論的中率</th>
+              <th>推定市場オッズ</th><th>推定EV</th><th>目標EV達成オッズ</th>
+            </tr>
+          </thead>
           <tbody></tbody>
         </table>
       </div>
@@ -125,8 +135,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">過去レース ROI バックテスト (Kelly基準)</h3>
+        <h3 style="margin-top:0;">単勝 ROI バックテスト (Kelly基準)</h3>
         <div id="btBox" style="font-size:0.9rem;">読込中...</div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">複合馬券 実払戻バックテスト (Stern補正・5券種)</h3>
+        <div id="btExoticBox" style="font-size:0.88rem;">読込中...</div>
       </div>
 
       <div class="card">
@@ -156,7 +171,29 @@ async function init() {
   document.getElementById('btBox').innerHTML =
     `対象: ${bt.total_races}R (参戦 ${bt.bet_races}R) / 的中率: ${hitPct}%<br>` +
     `総投資: ¥${stakedStr} → 払戻: ¥${retStr}<br>` +
-    `<span class="ev-high">回収率 ROI: ${bt.roi_pct}% (純利益 ¥${profStr})</span>`;
+    `<span class="ev-high">回収率 ROI: ${bt.roi_pct}% (純損益 ¥${profStr})</span>`;
+
+  const bteRes = await fetch('/api/backtest-exotic?strategy=kelly');
+  const bte = await bteRes.json();
+  if (bte.payout_matched_races === 0) {
+    document.getElementById('btExoticBox').textContent =
+      '確定払戻データが未登録です。import-kaggle 実行後に複合馬券成績が表示されます。';
+  } else {
+    const eHit = (bte.hit_rate * 100).toFixed(1);
+    const eRows = bte.breakdown_by_type.filter(x => x.total_bets > 0).map(x =>
+      `<tr><td>${x.bet_type}</td><td>${x.total_bets}点</td>` +
+      `<td>${(x.hit_rate * 100).toFixed(1)}%</td>` +
+      `<td class="${x.roi_pct >= 100 ? 'ev-high' : ''}">${x.roi_pct.toFixed(1)}%</td></tr>`
+    ).join('');
+    document.getElementById('btExoticBox').innerHTML =
+      `照合: ${bte.payout_matched_races}R (参戦 ${bte.bet_races}R / ${bte.total_bets}点) ` +
+      `/ Stern γ=${bte.stern_gamma}<br>` +
+      `的中率: ${eHit}% / DD: ¥${bte.max_drawdown.toLocaleString()}<br>` +
+      `<span class="${bte.roi_pct >= 100 ? 'ev-high' : ''}">` +
+      `複合回収率 ROI: ${bte.roi_pct}% (純損益 ¥${bte.net_profit.toLocaleString()})</span>` +
+      (eRows ? `<table><thead><tr><th>券種</th><th>点数</th><th>的中率</th><th>ROI</th></tr>` +
+      `</thead><tbody>${eRows}</tbody></table>` : '');
+  }
 
   const fiRes = await fetch('/api/feature-importance');
   const fi = await fiRes.json();
@@ -165,8 +202,9 @@ async function init() {
       '未学習（ベースラインモード）。train コマンド実行後に重要度が表示されます。';
   } else {
     const maxG = Math.max(...fi.features.map(x => x.gain_pct), 1.0);
-    const calib = `Benter統合係数: α(独自)=${fi.calibration.fund_alpha} / ` +
-      `β(市場)=${fi.calibration.market_beta}`;
+    const gammaVal = fi.calibration.stern_gamma ?? 1.0;
+    const calib = `Benter α=${fi.calibration.fund_alpha} / ` +
+      `β=${fi.calibration.market_beta} / Stern γ=${gammaVal}`;
     const bars = fi.features.slice(0, 12).map(f => {
       const w = Math.min(100, (f.gain_pct / maxG) * 100).toFixed(1);
       return `<div class="fi-row"><div class="fi-head">` +
@@ -199,11 +237,15 @@ async function runPredict(dryRun) {
         `<td class="${evCls}">${h.expected_value.toFixed(2)}</td></tr>`;
     }).join('');
 
-    document.querySelector('#exoticTable tbody').innerHTML = out.top_exotic_candidates.map(c =>
-      `<tr><td>${c.bet_type}</td><td>${c.horse_numbers.join('-')}</td>` +
-      `<td>${(c.hit_prob*100).toFixed(1)}%</td><td>${c.fair_odds}倍</td>` +
-      `<td class="ev-high">${c.min_profitable_odds}倍以上</td></tr>`
-    ).join('');
+    document.querySelector('#exoticTable tbody').innerHTML = out.top_exotic_candidates.map(c => {
+      const estOdds = c.estimated_market_odds != null ? `${c.estimated_market_odds}倍` : '-';
+      const estEv = c.estimated_ev != null ? c.estimated_ev.toFixed(2) : '-';
+      const evCls = (c.estimated_ev != null && c.estimated_ev >= 1.05) ? 'ev-high' : '';
+      return `<tr><td>${c.bet_type}</td><td>${c.horse_numbers.join('-')}</td>` +
+        `<td>${(c.hit_prob*100).toFixed(1)}%</td><td>${estOdds}</td>` +
+        `<td class="${evCls}">${estEv}</td>` +
+        `<td class="ev-high">${c.min_profitable_odds}倍以上</td></tr>`;
+    }).join('');
 
     const d = out.decision;
     let html = `<p><span class="badge ${d.should_invest ? 'ok' : 'ng'}">` +
@@ -268,11 +310,14 @@ class DashboardApp:
         sample_dir = PROJECT_ROOT / "data" / "sample"
         entries_csv = sample_dir / "sample_entries.csv"
         hist_csv = sample_dir / "sample_historical_results.csv"
+        payouts_csv = sample_dir / "sample_historical_payouts.csv"
         html_sample = sample_dir / "sample_shutuba.html"
         if entries_csv.exists():
             self.repository.ingest_csv(entries_csv)
         if hist_csv.exists():
             self.repository.ingest_csv(hist_csv)
+        if payouts_csv.exists():
+            self.repository.ingest_bulk_payouts_csv(payouts_csv)
         if html_sample.exists():
             parsed = parse_shutuba_html_file(html_sample, race_id="202612280611")
             self.repository.ingest_entries(parsed)
@@ -315,6 +360,37 @@ class DashboardApp:
                 strategy=strat,
             )
             return int(HTTPStatus.OK), "application/json; charset=utf-8", report.model_dump_json()
+
+        if path == "/api/backtest-exotic":
+            raw_strat = query.get("strategy", ["kelly"])[0]
+            exotic_strat: BetSizingStrategy = "flat" if raw_strat == "flat" else "kelly"
+            raw_min_ev = query.get("min_ev", [None])[0]
+            min_ev = (
+                float(raw_min_ev) if raw_min_ev is not None else self.settings.min_expected_value
+            )
+            raw_gamma = query.get("stern_gamma", [None])[0]
+            stern_gamma = float(raw_gamma) if raw_gamma is not None else None
+            raw_types = query.get("bet_types", [",".join(DEFAULT_EXOTIC_BET_TYPES)])[0]
+            bet_types = [s.strip() for s in raw_types.split(",") if s.strip()]
+
+            completed = self.repository.get_completed_races()
+            if self.predictor.is_trained and len(completed) >= 20:
+                completed = select_validation_races(completed, val_ratio=0.25)
+            payout_lookup = self.repository.get_payout_lookup(completed.keys())
+            exotic_report = run_exotic_backtest(
+                completed_races=completed,
+                payout_lookup=payout_lookup,
+                predictor=self.predictor,
+                bet_types=bet_types,
+                min_expected_value=min_ev,
+                strategy=exotic_strat,
+                stern_gamma=stern_gamma,
+            )
+            return (
+                int(HTTPStatus.OK),
+                "application/json; charset=utf-8",
+                exotic_report.model_dump_json(),
+            )
 
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err

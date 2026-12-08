@@ -44,6 +44,7 @@ class HybridKeibaPipeline:
         exotic_candidates = generate_top_exotic_candidates(
             scored_horses=scored_horses,
             min_expected_value=self._settings.min_expected_value,
+            stern_gamma=self._predictor.stern_gamma,
         )
         race_name = entries[0].race_name
 

@@ -99,21 +99,41 @@ class ScoredHorse(BaseModel):
 
 
 class ExoticTicketCandidate(BaseModel):
-    """Harville の条件付き確率モデルに基づく連勝式馬券（馬連・ワイド・三連複等）の理論評価。"""
+    """Harville / Stern 条件付き確率モデルに基づく連勝式馬券の理論確率・期待値評価。"""
 
-    bet_type: str = Field(description="券種（馬連 / 馬単 / ワイド / 三連複 / 三連単）")
+    bet_type: str = Field(description="券種（複勝 / 馬連 / 馬単 / ワイド / 三連複 / 三連単）")
     horse_numbers: list[int] = Field(description="対象馬番の組み合わせ")
-    hit_prob: float = Field(ge=0.0, le=1.0, description="Harville 公式による理論的中確率")
+    hit_prob: float = Field(ge=0.0, le=1.0, description="Harville / Stern 公式による理論的中確率")
     fair_odds: float = Field(gt=0.0, description="理論損益分岐オッズ（1 / hit_prob）")
     min_profitable_odds: float = Field(
         gt=0.0,
         description="目標期待値閾値を満たすために必要な最低オッズ",
+    )
+    estimated_market_odds: float | None = Field(
+        default=None,
+        description="単勝オッズとJRA控除率から推定した合成市場オッズ",
+    )
+    estimated_ev: float | None = Field(
+        default=None,
+        description="推定市場オッズに対する合成期待値",
     )
     market_odds: float | None = Field(default=None, description="実オッズ（提供された場合）")
     expected_value: float | None = Field(
         default=None,
         description="実オッズ提供時の連勝式期待値",
     )
+
+
+class RacePayoutRecord(BaseModel):
+    """JRA 公式の確定払戻金レコード（100円あたりの払戻金額・同着対応）。"""
+
+    race_id: str = Field(description="時系列正規化済みレースID（例: 202107310412）")
+    bet_type: str = Field(
+        description="券種（単勝 / 複勝 / 枠連 / 馬連 / ワイド / 馬単 / 三連複 / 三連単）"
+    )
+    combination: str = Field(description="正規化済み馬番組み合わせキー（例: '6-8'）")
+    payout_yen: int = Field(ge=100, description="100円あたりの確定払戻金額（円）")
+    popularity: int | None = Field(default=None, ge=1, description="確定人気順位")
 
 
 class DutchingPlan(BaseModel):
@@ -134,6 +154,16 @@ class KaggleImportSummary(BaseModel):
     since_date: str = Field(description="抽出対象の開始日 (YYYY-MM-DD)")
     imported_races: int = Field(ge=0, description="取り込んだ有効レース数")
     imported_runners: int = Field(ge=0, description="取り込んだ総出走レコード数")
+    imported_payout_races: int = Field(
+        default=0,
+        ge=0,
+        description="確定払戻金を取り込んだレース数",
+    )
+    imported_payout_rows: int = Field(
+        default=0,
+        ge=0,
+        description="取り込んだ確定払戻レコード総数",
+    )
 
 
 class FeatureImportanceItem(BaseModel):
@@ -166,6 +196,10 @@ class TrainingMetrics(BaseModel):
         default=1.00,
         description="最尤推定された市場オッズ暗示確率のロジット重み",
     )
+    stern_gamma: float = Field(
+        default=1.00,
+        description="2・3着条件付き確率に対する Stern ガンマ減衰係数の最尤推定値",
+    )
     feature_importances: list[FeatureImportanceItem] = Field(
         default_factory=list,
         description="Gain 寄与率降順の特徴量重要度一覧",
@@ -188,6 +222,47 @@ class BacktestReport(BaseModel):
     net_profit: int = Field(description="純損益（円）")
     roi_pct: float = Field(ge=0.0, description="回収率（%）")
     max_drawdown: int = Field(ge=0, description="最大ドローダウン（円）")
+
+
+class TicketTypeBreakdown(BaseModel):
+    """複合馬券バックテストにおける券種別の成績内訳。"""
+
+    bet_type: str = Field(
+        description="券種（単勝 / 複勝 / ワイド / 馬連 / 馬単 / 三連複 / 三連単）"
+    )
+    total_bets: int = Field(ge=0, description="購入点数")
+    hits: int = Field(ge=0, description="的中件数")
+    hit_rate: float = Field(ge=0.0, le=1.0, description="的中率")
+    total_staked: int = Field(ge=0, description="投資金額合計（円）")
+    total_return: int = Field(ge=0, description="払戻金額合計（円）")
+    net_profit: int = Field(description="純損益（円）")
+    roi_pct: float = Field(ge=0.0, description="回収率（%）")
+
+
+class ExoticBacktestReport(BaseModel):
+    """確定払戻金テーブルを用いた複合馬券（単勝・複勝・ワイド・馬連・三連複等）バックテスト結果。"""
+
+    strategy: str = Field(description="資金配分方式（flat / kelly）")
+    bet_types: list[str] = Field(description="評価対象の券種リスト")
+    stern_gamma: float = Field(gt=0.0, description="適用した Stern ガンマ減衰係数（1.0=Harville）")
+    min_expected_value: float = Field(description="適用した最小期待値（EV）閾値")
+    total_races: int = Field(ge=0, description="入力対象レース総数")
+    payout_matched_races: int = Field(
+        ge=0, description="確定払戻データが照合できた評価対象レース数"
+    )
+    bet_races: int = Field(ge=0, description="実際に馬券を購入した参戦レース数")
+    total_bets: int = Field(ge=0, description="総購入点数")
+    hits: int = Field(ge=0, description="的中件数")
+    hit_rate: float = Field(ge=0.0, le=1.0, description="購入馬券ベースの的中率")
+    total_staked: int = Field(ge=0, description="総投資金額（円）")
+    total_return: int = Field(ge=0, description="総払戻金額（円）")
+    net_profit: int = Field(description="純損益（円）")
+    roi_pct: float = Field(ge=0.0, description="回収率（%）")
+    max_drawdown: int = Field(ge=0, description="最大ドローダウン（円）")
+    breakdown_by_type: list[TicketTypeBreakdown] = Field(
+        default_factory=list,
+        description="券種別の投資成績内訳",
+    )
 
 
 class InvestmentDecision(BaseModel):
