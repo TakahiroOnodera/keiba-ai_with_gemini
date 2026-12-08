@@ -93,6 +93,10 @@ def test_dashboard_app_routes_and_cli_extensions(
         bt_status, _, bt_json = app.handle_get("/api/backtest?strategy=kelly")
         assert bt_status == 200
         assert json.loads(bt_json)["total_races"] == 8
+
+        fi_status, _, fi_json = app.handle_get("/api/feature-importance")
+        assert fi_status == 200
+        assert "features" in json.loads(fi_json)
     finally:
         app.close()
 

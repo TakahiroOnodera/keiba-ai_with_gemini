@@ -1,18 +1,19 @@
-"""LightGBM による定量勝率予測および単勝期待値（EV）計算エンジン。
+"""LightGBM による19次元ドメイン特徴量勝率予測・特徴量重要度算出エンジン。
 
-オッズ（市場確率）を特徴量から意図的に除外し、レース内相対Zスコアおよび先行馬比率（ペース負荷）に基づく
-ファンダメンタル勝率を推定することで、市場オッズとの歪み（プラス期待値）を検出する。
+オッズ（市場確率）を特徴量から除外し、スピード指数・上がり3F・斤量馬体重比・枠順・馬体重増減・
+休養ローテーション・芝ダ適性・距離帯適性・騎手/調教師勝率の19次元特徴量から独自勝率を推定する。
 """
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import lightgbm as lgb
 import numpy as np
 
-from keiba_ai.schemas import HorseEntry, RunningStyle, ScoredHorse
+from keiba_ai.schemas import FeatureImportanceItem, HorseEntry, RunningStyle, ScoredHorse
 
 _STYLE_ENCODING: dict[RunningStyle, float] = {
     RunningStyle.ESCAPE: 0.0,
@@ -28,16 +29,50 @@ FEATURE_NAMES: tuple[str, ...] = (
     "last_3f_z",
     "neg_weight",
     "weight_diff",
+    "weight_to_body_ratio",
     "style_code",
     "front_runner_ratio",
+    "bracket_pos_norm",
+    "horse_weight",
+    "body_weight_diff",
+    "abs_body_weight_diff",
+    "log_rest_days",
+    "is_optimal_rotation",
+    "surface_aptitude",
+    "distance_aptitude",
+    "jockey_win_rate",
+    "trainer_win_rate",
 )
+
+FEATURE_LABELS_JA: dict[str, str] = {
+    "speed_index": "過去走スピード指数",
+    "speed_index_z": "レース内相対スピード指数 (Z)",
+    "neg_last_3f": "直近平均上がり3F性能",
+    "last_3f_z": "レース内相対上がり3F (Z)",
+    "neg_weight": "負担重量（斤量）",
+    "weight_diff": "レース平均斤量差",
+    "weight_to_body_ratio": "斤量対馬体重比",
+    "style_code": "脚質区分",
+    "front_runner_ratio": "先行馬比率（ペース負荷）",
+    "bracket_pos_norm": "枠順内外バイアス位置",
+    "horse_weight": "当日馬体重 (kg)",
+    "body_weight_diff": "馬体重増減 (kg)",
+    "abs_body_weight_diff": "馬体重変動幅 (|増減|)",
+    "log_rest_days": "前走からの休養日数 (対数)",
+    "is_optimal_rotation": "好ローテフラグ（中2〜6週）",
+    "surface_aptitude": "芝・ダート別過去適性",
+    "distance_aptitude": "距離帯別過去適性",
+    "jockey_win_rate": "騎手直近勝率",
+    "trainer_win_rate": "調教師直近勝率",
+}
 
 
 def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
-    """出走馬リストからレース内相対特徴量を含む行列 (N, 8) を生成する。"""
+    """出走馬リストから19次元の競馬ドメイン特徴量行列 (N, 19) を生成する。"""
     if not entries:
         raise ValueError("出走馬リストが空のため特徴量行列を生成できません。")
 
+    n_runners = len(entries)
     speeds = np.array([e.speed_index for e in entries], dtype=np.float64)
     neg_last3f = np.array([-e.last_3f_avg for e in entries], dtype=np.float64)
     weights = np.array([e.weight_carried for e in entries], dtype=np.float64)
@@ -49,10 +84,20 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
     front_count = sum(
         1 for e in entries if e.running_style in (RunningStyle.ESCAPE, RunningStyle.LEAD)
     )
-    front_ratio = front_count / len(entries)
+    front_ratio = front_count / n_runners
 
     rows: list[list[float]] = []
     for idx, entry in enumerate(entries):
+        if entry.bracket_number >= 1:
+            bracket_norm = (entry.bracket_number - 1.0) / 7.0
+        else:
+            bracket_norm = (entry.horse_number - 1.0) / max(n_runners - 1.0, 1.0)
+
+        body_w = max(entry.horse_weight, 350.0)
+        w_ratio = entry.weight_carried / body_w
+        rest_days = max(entry.days_since_last_race, 0)
+        optimal_rot = 1.0 if 14 <= rest_days <= 45 else 0.0
+
         rows.append(
             [
                 float(speeds[idx]),
@@ -61,17 +106,49 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
                 float(last3f_z[idx]),
                 float(-weights[idx]),
                 float(weight_diff[idx]),
+                float(w_ratio),
                 _STYLE_ENCODING[entry.running_style],
                 front_ratio,
+                float(bracket_norm),
+                float(body_w),
+                float(entry.horse_weight_diff),
+                float(abs(entry.horse_weight_diff)),
+                math.log1p(rest_days),
+                optimal_rot,
+                float(entry.surface_aptitude_index),
+                float(entry.distance_aptitude_index),
+                float(entry.jockey_win_rate),
+                float(entry.trainer_win_rate),
             ]
         )
     return np.asarray(rows, dtype=np.float64)
 
 
+def extract_feature_importances(booster: lgb.Booster) -> list[FeatureImportanceItem]:
+    """学習済み LightGBM Booster から Gain 寄与率（%）降順の特徴量重要度リストを生成する。"""
+    gains = np.asarray(booster.feature_importance(importance_type="gain"), dtype=np.float64)
+    splits = np.asarray(booster.feature_importance(importance_type="split"), dtype=np.int64)
+    names = booster.feature_name()
+
+    total_gain = float(np.sum(gains))
+    items: list[FeatureImportanceItem] = []
+    for name, gain_val, split_val in zip(names, gains, splits, strict=True):
+        pct = (float(gain_val) / total_gain * 100.0) if total_gain > 0.0 else 0.0
+        items.append(
+            FeatureImportanceItem(
+                feature_name=name,
+                label_ja=FEATURE_LABELS_JA.get(name, name),
+                gain_pct=round(pct, 2),
+                split_count=int(split_val),
+            )
+        )
+    return sorted(items, key=lambda x: x.gain_pct, reverse=True)
+
+
 def train_lightgbm_binary_model(
     features: np.ndarray,
     labels: np.ndarray,
-    num_boost_round: int = 60,
+    num_boost_round: int = 80,
 ) -> lgb.Booster:
     """過去レース特徴量と1着フラグ (0/1) から正則化付き LightGBM 二値分類モデルを学習する。"""
     n_samples = int(features.shape[0])
@@ -105,14 +182,14 @@ def softmax_probabilities(logits: np.ndarray) -> np.ndarray:
 
 
 class QuantitativePredictor:
-    """定量スコアおよび単勝期待値（EV）を算出する予測器（Benter 条件付きロジット較正対応）。"""
+    """定量スコア・単勝期待値（EV）・特徴量重要度を管理する予測器。"""
 
     def __init__(
         self,
         booster: lgb.Booster | None = None,
         model_path: Path | None = None,
         fund_alpha: float = 0.20,
-        market_beta: float = 1.05,
+        market_beta: float = 1.00,
     ) -> None:
         self._fund_alpha = fund_alpha
         self._market_beta = market_beta
@@ -120,12 +197,16 @@ class QuantitativePredictor:
         if booster is not None:
             self._booster: lgb.Booster | None = booster
         elif model_path is not None and model_path.exists():
-            self._booster = lgb.Booster(model_file=str(model_path))
-            calib_path = Path(f"{model_path}.calib.json")
-            if calib_path.exists():
-                calib_data = json.loads(calib_path.read_text(encoding="utf-8"))
-                self._fund_alpha = float(calib_data.get("fund_alpha", fund_alpha))
-                self._market_beta = float(calib_data.get("market_beta", market_beta))
+            loaded = lgb.Booster(model_file=str(model_path))
+            if loaded.num_feature() == len(FEATURE_NAMES):
+                self._booster = loaded
+                calib_path = Path(f"{model_path}.calib.json")
+                if calib_path.exists():
+                    calib_data = json.loads(calib_path.read_text(encoding="utf-8"))
+                    self._fund_alpha = float(calib_data.get("fund_alpha", fund_alpha))
+                    self._market_beta = float(calib_data.get("market_beta", market_beta))
+            else:
+                self._booster = None
         else:
             self._booster = None
 
@@ -133,6 +214,20 @@ class QuantitativePredictor:
     def is_trained(self) -> bool:
         """学習済み LightGBM モデルがロードされているかを返す。"""
         return self._booster is not None
+
+    @property
+    def calibration_params(self) -> dict[str, float]:
+        """現在適用されている Benter ロジット統合係数 (fund_alpha, market_beta) を返す。"""
+        return {
+            "fund_alpha": round(self._fund_alpha, 4),
+            "market_beta": round(self._market_beta, 4),
+        }
+
+    def get_feature_importances(self) -> list[FeatureImportanceItem]:
+        """ロード済みモデルの特徴量重要度一覧を返す（未学習時は空リスト）。"""
+        if self._booster is None:
+            return []
+        return extract_feature_importances(self._booster)
 
     def score_race(self, entries: list[HorseEntry]) -> list[ScoredHorse]:
         """出走馬の推定勝率と期待値を算出し、期待値の降順で返却する。"""
@@ -145,7 +240,6 @@ class QuantitativePredictor:
             raw_logits = np.log(clipped / (1.0 - clipped))
             fund_probs = clipped / np.sum(clipped)
 
-            # Benter (1994) 条件付きロジット統合: 学習済み係数 (alpha, beta) で大穴バイアスを較正
             inv_odds = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
             market_probs = inv_odds / np.sum(inv_odds)
             blended_log = self._fund_alpha * np.log(fund_probs + eps) + self._market_beta * np.log(
@@ -153,7 +247,6 @@ class QuantitativePredictor:
             )
             win_probs = softmax_probabilities(blended_log)
         else:
-            # コールドスタート用ベースライン: レース内相対Zスコアと斤量差を合成
             speed_z = features[:, 1]
             last3f_z = features[:, 3]
             weight_diff = features[:, 5]
