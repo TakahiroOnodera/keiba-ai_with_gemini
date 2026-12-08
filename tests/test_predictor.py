@@ -15,7 +15,7 @@ HIST_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_his
 
 
 def test_cold_start_quantitative_scoring_and_features() -> None:
-    """8次元相対特徴量の生成および未学習時の勝率正規化・EV降順ソートを検証する。"""
+    """26次元展開統合特徴量の生成および未学習時の勝率正規化・EV降順ソートを検証する。"""
     repo = RaceDataRepository(db_path=":memory:")
     try:
         repo.ingest_csv(SAMPLE_CSV)
@@ -60,13 +60,14 @@ def test_time_split_trainer_and_model_persistence(tmp_path: Path) -> None:
     assert metrics.num_train_races == 6
     assert metrics.num_val_races == 2
     assert 0.0 <= metrics.val_top1_accuracy <= 1.0
-    assert len(metrics.feature_importances) == 19
+    assert len(FEATURE_NAMES) == 26
+    assert len(metrics.feature_importances) == len(FEATURE_NAMES)
     assert sum(item.gain_pct for item in metrics.feature_importances) == pytest.approx(
         100.0, abs=0.2
     )
 
     reloaded_predictor = QuantitativePredictor(model_path=model_file)
     assert reloaded_predictor.is_trained is True
-    assert len(reloaded_predictor.get_feature_importances()) == 19
+    assert len(reloaded_predictor.get_feature_importances()) == len(FEATURE_NAMES)
     scored = reloaded_predictor.score_race(sample_entries)
     assert sum(item.win_prob for item in scored) == pytest.approx(1.0, abs=1e-3)

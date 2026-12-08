@@ -1,7 +1,7 @@
-"""LightGBM による19次元ドメイン特徴量勝率予測・特徴量重要度算出エンジン。
+"""LightGBM による26次元ドメイン特徴量（展開ペース・コーナー隊列バイアス統合）勝率予測エンジン。
 
-オッズ（市場確率）を特徴量から除外し、スピード指数・上がり3F・斤量馬体重比・枠順・馬体重増減・
-休養ローテーション・芝ダ適性・距離帯適性・騎手/調教師勝率の19次元特徴量から独自勝率を推定する。
+オッズ（市場確率）を特徴量から除外し、スピード指数・上がり3F・対レース上がり優位・ハイ/スローペース適性・
+3〜4角進出度・前走外回し距離ロス・斤量馬体重比・枠順・休養・芝ダ/距離適性・騎手/調教師勝率の26次元特徴量で推定する。
 """
 
 from __future__ import annotations
@@ -42,6 +42,13 @@ FEATURE_NAMES: tuple[str, ...] = (
     "distance_aptitude",
     "jockey_win_rate",
     "trainer_win_rate",
+    "closing_kick_index",
+    "closing_kick_z",
+    "high_pace_aptitude",
+    "slow_pace_aptitude",
+    "pace_scenario_match",
+    "corner_gain_index",
+    "prev_outside_loss",
 )
 
 FEATURE_LABELS_JA: dict[str, str] = {
@@ -64,11 +71,18 @@ FEATURE_LABELS_JA: dict[str, str] = {
     "distance_aptitude": "距離帯別過去適性",
     "jockey_win_rate": "騎手直近勝率",
     "trainer_win_rate": "調教師直近勝率",
+    "closing_kick_index": "対レース上がり3F優位指数",
+    "closing_kick_z": "レース内相対上がり優位 (Z)",
+    "high_pace_aptitude": "前傾ハイペース耐性指数",
+    "slow_pace_aptitude": "後傾スロー瞬発戦適性指数",
+    "pace_scenario_match": "想定ペース×適性シナジー",
+    "corner_gain_index": "3角〜直線ポジション進出度",
+    "prev_outside_loss": "前走コーナー外回しロス補正",
 }
 
 
 def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
-    """出走馬リストから19次元の競馬ドメイン特徴量行列 (N, 19) を生成する。"""
+    """出走馬リストから26次元の競馬ドメイン特徴量行列 (N, 26) を生成する。"""
     if not entries:
         raise ValueError("出走馬リストが空のため特徴量行列を生成できません。")
 
@@ -76,15 +90,18 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
     speeds = np.array([e.speed_index for e in entries], dtype=np.float64)
     neg_last3f = np.array([-e.last_3f_avg for e in entries], dtype=np.float64)
     weights = np.array([e.weight_carried for e in entries], dtype=np.float64)
+    kicks = np.array([e.closing_kick_index for e in entries], dtype=np.float64)
 
     speed_z = (speeds - np.mean(speeds)) / (np.std(speeds) + 1e-6)
     last3f_z = (neg_last3f - np.mean(neg_last3f)) / (np.std(neg_last3f) + 1e-6)
+    kick_z = (kicks - np.mean(kicks)) / (np.std(kicks) + 1e-6)
     weight_diff = np.mean(weights) - weights
 
     front_count = sum(
         1 for e in entries if e.running_style in (RunningStyle.ESCAPE, RunningStyle.LEAD)
     )
     front_ratio = front_count / n_runners
+    high_pace_weight = 1.0 / (1.0 + math.exp(-6.0 * (front_ratio - 0.30)))
 
     rows: list[list[float]] = []
     for idx, entry in enumerate(entries):
@@ -97,6 +114,11 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
         w_ratio = entry.weight_carried / body_w
         rest_days = max(entry.days_since_last_race, 0)
         optimal_rot = 1.0 if 14 <= rest_days <= 45 else 0.0
+
+        pace_match = (
+            high_pace_weight * entry.high_pace_aptitude
+            + (1.0 - high_pace_weight) * entry.slow_pace_aptitude
+        )
 
         rows.append(
             [
@@ -119,6 +141,13 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
                 float(entry.distance_aptitude_index),
                 float(entry.jockey_win_rate),
                 float(entry.trainer_win_rate),
+                float(entry.closing_kick_index),
+                float(kick_z[idx]),
+                float(entry.high_pace_aptitude),
+                float(entry.slow_pace_aptitude),
+                float(pace_match),
+                float(entry.corner_gain_index),
+                float(entry.prev_outside_loss),
             ]
         )
     return np.asarray(rows, dtype=np.float64)

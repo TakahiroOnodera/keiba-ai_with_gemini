@@ -18,6 +18,8 @@ from keiba_ai.schemas import KaggleImportSummary, RacePayoutRecord
 DEFAULT_KAGGLE_DATASET = "takamotoki/jra-horse-racing-dataset"
 DEFAULT_RAW_FILENAME = "19860105-20210731_race_result.csv"
 DEFAULT_ODDS_FILENAME = "19860105-20210731_odds.csv"
+DEFAULT_LAPTIME_FILENAME = "19860105-20210731_laptime.csv"
+DEFAULT_CORNER_FILENAME = "20020615-20210731_corner_passing_order.csv"
 
 # (券種名, 最大同着スロット数, 馬番カラム接尾辞タプル)
 _PAYOUT_SLOT_SPECS: tuple[tuple[str, int, tuple[str, ...]], ...] = (
@@ -38,6 +40,180 @@ def find_kaggle_jra_odds_csv(raw_race_csv_path: Path) -> Path | None:
         return sibling
     candidates = sorted(raw_race_csv_path.parent.rglob("*odds*.csv"))
     return candidates[0] if candidates else None
+
+
+def find_kaggle_jra_laptime_csv(raw_race_csv_path: Path) -> Path | None:
+    """レース結果 CSV と同一ディレクトリ配下からラップタイム CSV を自動検出する。"""
+    sibling = raw_race_csv_path.parent / DEFAULT_LAPTIME_FILENAME
+    if sibling.exists():
+        return sibling
+    candidates = sorted(raw_race_csv_path.parent.rglob("*laptime*.csv"))
+    return candidates[0] if candidates else None
+
+
+def find_kaggle_jra_corner_csv(raw_race_csv_path: Path) -> Path | None:
+    """レース結果 CSV と同一ディレクトリ配下からコーナー通過順隊列 CSV を自動検出する。"""
+    sibling = raw_race_csv_path.parent / DEFAULT_CORNER_FILENAME
+    if sibling.exists():
+        return sibling
+    candidates = sorted(raw_race_csv_path.parent.rglob("*corner_passing_order*.csv"))
+    return candidates[0] if candidates else None
+
+
+def parse_corner_outside_depths(formation: str) -> dict[int, int]:
+    """JRA コーナー通過順文字列から各馬の並走外回し深度 (0=最内, 1=2頭目外...) を抽出する。"""
+    text = (formation or "").strip()
+    if not text:
+        return {}
+    depths: dict[int, int] = {}
+    in_paren = False
+    current_depth = 0
+    idx = 0
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "(":
+            in_paren = True
+            current_depth = 0
+            idx += 1
+        elif ch == ")":
+            in_paren = False
+            current_depth = 0
+            idx += 1
+        elif ch == ",":
+            if in_paren:
+                current_depth += 1
+            idx += 1
+        elif ch.isdigit():
+            end = idx
+            while end < length and text[end].isdigit():
+                end += 1
+            horse_num = int(text[idx:end])
+            if 1 <= horse_num <= 18 and horse_num not in depths:
+                depths[horse_num] = current_depth if in_paren else 0
+            idx = end
+        else:
+            idx += 1
+    return depths
+
+
+def _populate_laptime_and_corner_tables(
+    conn: duckdb.DuckDBPyConnection,
+    laptime_csv: Path | None,
+    corner_csv: Path | None,
+    lookback_year: str,
+) -> None:
+    """インメモリ DuckDB 上にラップタイムおよびコーナー外回し深度の参照テーブルを構築する。"""
+    conn.execute(
+        """
+        CREATE TEMP TABLE laptime_ref (
+            raw_race_id VARCHAR PRIMARY KEY,
+            race_last3f DOUBLE,
+            race_pace_diff DOUBLE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TEMP TABLE corner_outside_ref (
+            raw_race_id VARCHAR,
+            horse_number INTEGER,
+            outside_depth DOUBLE,
+            PRIMARY KEY (raw_race_id, horse_number)
+        )
+        """
+    )
+    conn.execute("CREATE TEMP TABLE corner_race_ids_ref (raw_race_id VARCHAR PRIMARY KEY)")
+
+    if laptime_csv is not None and laptime_csv.exists():
+        conn.execute(
+            """
+            INSERT INTO laptime_ref
+            WITH raw_lp AS (
+                SELECT
+                    TRIM("レースID") AS raw_race_id,
+                    TRY_CAST(TRIM("ラップタイム1") AS DOUBLE) AS lap1,
+                    TRY_CAST(TRIM("前半3ハロン") AS DOUBLE) AS raw_first3f,
+                    CASE
+                        WHEN TRY_CAST(TRIM("上がり3ハロン") AS DOUBLE) BETWEEN 31.0 AND 45.0
+                        THEN TRY_CAST(TRIM("上がり3ハロン") AS DOUBLE)
+                        ELSE NULL
+                    END AS clean_last3f
+                FROM read_csv_auto(?, header=true, all_varchar=true)
+                WHERE TRIM(COALESCE("レースID", '')) != ''
+                  AND SUBSTR(TRIM("レースID"), 1, 4) >= ?
+                QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM("レースID")) = 1
+            ),
+            equiv_lp AS (
+                SELECT
+                    raw_race_id,
+                    clean_last3f,
+                    CASE
+                        WHEN raw_first3f IS NOT NULL AND lap1 > 4.0 AND lap1 < 9.5
+                             AND (raw_first3f * 1.2) BETWEEN 31.0 AND 45.0
+                        THEN raw_first3f * 1.2
+                        WHEN raw_first3f BETWEEN 31.0 AND 45.0
+                        THEN raw_first3f
+                        ELSE NULL
+                    END AS first3f_600m_equiv
+                FROM raw_lp
+            )
+            SELECT
+                raw_race_id,
+                clean_last3f,
+                CASE
+                    WHEN first3f_600m_equiv IS NOT NULL AND clean_last3f IS NOT NULL
+                    THEN ROUND(first3f_600m_equiv - clean_last3f, 3)
+                    ELSE NULL
+                END AS race_pace_diff
+            FROM equiv_lp
+            WHERE clean_last3f IS NOT NULL
+            """,
+            [str(laptime_csv), lookback_year],
+        )
+
+    if corner_csv is not None and corner_csv.exists():
+        cp_rows = conn.execute(
+            """
+            SELECT
+                TRIM("レースID") AS raw_race_id,
+                COALESCE("3コーナー", '') AS c3,
+                COALESCE("4コーナー", '') AS c4
+            FROM read_csv_auto(?, header=true, all_varchar=true)
+            WHERE TRIM(COALESCE("レースID", '')) != ''
+              AND SUBSTR(TRIM("レースID"), 1, 4) >= ?
+            QUALIFY ROW_NUMBER() OVER (PARTITION BY TRIM("レースID")) = 1
+            """,
+            [str(corner_csv), lookback_year],
+        ).fetchall()
+
+        valid_race_ids: list[str] = []
+        depth_tuples: list[str] = []
+        for raw_rid, c3_raw, c4_raw in cp_rows:
+            rid = str(raw_rid).strip()
+            if not rid or "'" in rid:
+                continue
+            d3 = parse_corner_outside_depths(str(c3_raw))
+            d4 = parse_corner_outside_depths(str(c4_raw))
+            if d3 or d4:
+                valid_race_ids.append(f"('{rid}')")
+            for num in set(d3.keys()) | set(d4.keys()):
+                if num in d3 and num in d4:
+                    val = round(0.4 * d3[num] + 0.6 * d4[num], 2)
+                elif num in d4:
+                    val = float(d4[num])
+                else:
+                    val = float(d3[num])
+                if val > 0.0:
+                    depth_tuples.append(f"('{rid}', {num}, {val})")
+
+        batch_size = 5000
+        for start in range(0, len(valid_race_ids), batch_size):
+            chunk = ", ".join(valid_race_ids[start : start + batch_size])
+            conn.execute(f"INSERT INTO corner_race_ids_ref VALUES {chunk}")
+        for start in range(0, len(depth_tuples), batch_size):
+            chunk = ", ".join(depth_tuples[start : start + batch_size])
+            conn.execute(f"INSERT INTO corner_outside_ref VALUES {chunk}")
 
 
 def _parse_clean_int(raw_val: object) -> int | None:
@@ -202,10 +378,22 @@ def prepare_kaggle_jra_dataset(
     max_races: int = 4000,
     odds_csv_path: Path | None = None,
     output_payout_csv_path: Path | None = None,
+    laptime_csv_path: Path | None = None,
+    corner_csv_path: Path | None = None,
 ) -> KaggleImportSummary:
-    """生 JRA CSV からリークなしの19次元相当ドメイン特徴量（および任意の確定払戻CSV）を生成する。"""
+    """生 JRA CSV・ラップ・通過順データからゼロリーク26次元相当ドメイン特徴量を生成する。"""
     if max_races < 2:
         raise ValueError("max_races は 2 以上で指定してください。")
+
+    resolved_lap = (
+        laptime_csv_path
+        if laptime_csv_path is not None
+        else find_kaggle_jra_laptime_csv(raw_csv_path)
+    )
+    resolved_corner = (
+        corner_csv_path if corner_csv_path is not None else find_kaggle_jra_corner_csv(raw_csv_path)
+    )
+    lookback_year = lookback_date[:4] if len(lookback_date) >= 4 else "2017"
 
     output_csv_path.parent.mkdir(parents=True, exist_ok=True)
     conn = duckdb.connect(":memory:")
@@ -215,6 +403,13 @@ def prepare_kaggle_jra_dataset(
             [str(raw_csv_path)],
         ).fetchall()
         raw_cols = {str(r[0]) for r in desc}
+
+        _populate_laptime_and_corner_tables(
+            conn=conn,
+            laptime_csv=resolved_lap if "レースID" in raw_cols else None,
+            corner_csv=resolved_corner if "レースID" in raw_cols else None,
+            lookback_year=lookback_year,
+        )
 
         def _col_or_null(col_ja: str) -> str:
             return f'"{col_ja}"' if col_ja in raw_cols else "NULL"
@@ -227,7 +422,7 @@ def prepare_kaggle_jra_dataset(
 
         conn.execute(
             f"""
-            CREATE TEMP TABLE prepared_jra AS
+            CREATE TEMP TABLE causal_all AS
             WITH raw_filtered AS (
                 SELECT
                     TRIM(COALESCE({raw_id_col}, '')) AS raw_race_id,
@@ -295,7 +490,11 @@ def prepare_kaggle_jra_dataset(
                         TRY_CAST(TRIM("2コーナー") AS DOUBLE),
                         TRY_CAST(TRIM("3コーナー") AS DOUBLE),
                         TRY_CAST(TRIM("4コーナー") AS DOUBLE)
-                    ) AS corner_pos
+                    ) AS corner_pos,
+                    COALESCE(
+                        TRY_CAST(TRIM("3コーナー") AS DOUBLE),
+                        TRY_CAST(TRIM("4コーナー") AS DOUBLE)
+                    ) AS corner34_pos
                 FROM read_csv_auto(?, header=true, all_varchar=true)
                 WHERE TRIM(COALESCE("障害区分", '')) = ''
                   AND TRIM(COALESCE("芝・ダート区分", '')) IN ('芝', 'ダート')
@@ -310,15 +509,23 @@ def prepare_kaggle_jra_dataset(
             ),
             deduped AS (
                 SELECT
-                    *,
-                    COUNT(*) OVER (PARTITION BY norm_race_id) AS head_count,
-                    ROUND(AVG(finish_sec) OVER (PARTITION BY norm_race_id), 6) AS race_mean_sec
-                FROM raw_filtered
+                    rf.*,
+                    lp.race_last3f,
+                    lp.race_pace_diff,
+                    COALESCE(co.outside_depth, 0.0) AS this_outside_depth,
+                    COUNT(*) OVER (PARTITION BY rf.norm_race_id) AS head_count,
+                    ROUND(
+                        AVG(rf.finish_sec) OVER (PARTITION BY rf.norm_race_id), 6
+                    ) AS race_mean_sec
+                FROM raw_filtered rf
+                LEFT JOIN laptime_ref lp ON rf.raw_race_id = lp.raw_race_id
+                LEFT JOIN corner_outside_ref co
+                    ON rf.raw_race_id = co.raw_race_id AND rf.horse_number = co.horse_number
                 QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY norm_race_id, horse_number ORDER BY finish_position ASC
+                    PARTITION BY rf.norm_race_id, rf.horse_number ORDER BY rf.finish_position ASC
                 ) = 1
             ),
-            per_race_perf AS (
+            per_race_base AS (
                 SELECT
                     *,
                     COALESCE(
@@ -357,8 +564,36 @@ def prepare_kaggle_jra_dataset(
                         WHEN corner_pos IS NOT NULL AND head_count > 0
                         THEN corner_pos / CAST(head_count AS DOUBLE)
                         ELSE NULL
-                    END AS this_pos_ratio
+                    END AS this_pos_ratio,
+                    CASE
+                        WHEN race_last3f IS NOT NULL AND this_last3f IS NOT NULL
+                        THEN race_last3f - this_last3f
+                        ELSE NULL
+                    END AS this_closing_diff,
+                    CASE
+                        WHEN corner34_pos IS NOT NULL AND head_count > 1
+                        THEN (corner34_pos - CAST(finish_position AS DOUBLE))
+                             / CAST(head_count - 1 AS DOUBLE)
+                        ELSE NULL
+                    END AS this_corner_gain
                 FROM deduped
+            ),
+            per_race_perf AS (
+                SELECT
+                    *,
+                    CASE
+                        WHEN race_pace_diff IS NOT NULL AND race_pace_diff <= -0.8
+                             AND this_speed_fig IS NOT NULL
+                        THEN this_speed_fig - 90.0
+                        ELSE NULL
+                    END AS this_high_pace_perf,
+                    CASE
+                        WHEN race_pace_diff IS NOT NULL AND race_pace_diff >= 0.5
+                             AND this_speed_fig IS NOT NULL
+                        THEN this_speed_fig - 90.0
+                        ELSE NULL
+                    END AS this_slow_pace_perf
+                FROM per_race_base
             ),
             causal_window AS (
                 SELECT
@@ -460,18 +695,119 @@ def prepare_kaggle_jra_dataset(
                     ) AS distance_aptitude_index,
                     ROUND(LEAST(GREATEST(jockey_prior_wr, 0.0), 1.0), 4) AS jockey_win_rate,
                     ROUND(LEAST(GREATEST(trainer_prior_wr, 0.0), 1.0), 4) AS trainer_win_rate,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                COALESCE(
+                                    AVG(this_closing_diff) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                        ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING
+                                    ),
+                                    0.0
+                                ),
+                                -5.0
+                            ),
+                            5.0
+                        ),
+                        3
+                    ) AS closing_kick_index,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                COALESCE(
+                                    AVG(this_high_pace_perf) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                        ROWS BETWEEN 8 PRECEDING AND 1 PRECEDING
+                                    ),
+                                    0.0
+                                ),
+                                -30.0
+                            ),
+                            30.0
+                        ),
+                        3
+                    ) AS high_pace_aptitude,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                COALESCE(
+                                    AVG(this_slow_pace_perf) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                        ROWS BETWEEN 8 PRECEDING AND 1 PRECEDING
+                                    ),
+                                    0.0
+                                ),
+                                -30.0
+                            ),
+                            30.0
+                        ),
+                        3
+                    ) AS slow_pace_aptitude,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                COALESCE(
+                                    AVG(this_corner_gain) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                        ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING
+                                    ),
+                                    0.0
+                                ),
+                                -1.0
+                            ),
+                            1.0
+                        ),
+                        4
+                    ) AS corner_gain_index,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                COALESCE(
+                                    LAG(this_outside_depth, 1) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                    ),
+                                    0.0
+                                ),
+                                0.0
+                            ),
+                            6.0
+                        ),
+                        2
+                    ) AS prev_outside_loss,
                     sex_age,
                     finish_position
                 FROM per_race_perf
-            ),
-            selected_races AS (
+            )
+            SELECT * FROM causal_window
+            """,
+            [str(raw_csv_path), lookback_date],
+        )
+
+        conn.execute(
+            """
+            CREATE TEMP TABLE selected_race_bridge AS
+            SELECT DISTINCT c.race_id, c.raw_race_id
+            FROM causal_all c
+            INNER JOIN (
                 SELECT DISTINCT race_id
-                FROM causal_window
+                FROM causal_all
                 WHERE race_date >= ?
                   AND head_count >= 6
                 ORDER BY race_id DESC
                 LIMIT ?
-            )
+            ) s ON c.race_id = s.race_id
+            """,
+            [target_since_date, max_races],
+        )
+
+        conn.execute(
+            """
+            CREATE TEMP TABLE prepared_jra AS
             SELECT
                 c.race_id,
                 c.race_name,
@@ -514,12 +850,18 @@ def prepare_kaggle_jra_dataset(
                 c.surface_aptitude_index,
                 c.distance_aptitude_index,
                 c.jockey_win_rate,
-                c.trainer_win_rate
-            FROM causal_window c
-            INNER JOIN selected_races s ON c.race_id = s.race_id
+                c.trainer_win_rate,
+                c.closing_kick_index,
+                c.high_pace_aptitude,
+                c.slow_pace_aptitude,
+                c.corner_gain_index,
+                c.prev_outside_loss
+            FROM causal_all c
+            INNER JOIN (
+                SELECT DISTINCT race_id FROM selected_race_bridge
+            ) s ON c.race_id = s.race_id
             ORDER BY c.race_id ASC, c.horse_number ASC
-            """,
-            [str(raw_csv_path), lookback_date, target_since_date, max_races],
+            """
         )
 
         stats_row = conn.execute(
@@ -527,6 +869,24 @@ def prepare_kaggle_jra_dataset(
         ).fetchone()
         race_count = int(stats_row[0]) if stats_row else 0
         runner_count = int(stats_row[1]) if stats_row else 0
+
+        lap_cnt_row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT sb.race_id)
+            FROM selected_race_bridge sb
+            INNER JOIN laptime_ref lp ON sb.raw_race_id = lp.raw_race_id
+            """
+        ).fetchone()
+        laptime_matched = int(lap_cnt_row[0]) if lap_cnt_row else 0
+
+        cor_cnt_row = conn.execute(
+            """
+            SELECT COUNT(DISTINCT sb.race_id)
+            FROM selected_race_bridge sb
+            INNER JOIN corner_race_ids_ref cr ON sb.raw_race_id = cr.raw_race_id
+            """
+        ).fetchone()
+        corner_matched = int(cor_cnt_row[0]) if cor_cnt_row else 0
 
         escaped_out = str(output_csv_path).replace("'", "''")
         conn.execute(f"COPY prepared_jra TO '{escaped_out}' (HEADER, DELIMITER ',')")
@@ -563,4 +923,6 @@ def prepare_kaggle_jra_dataset(
         imported_runners=runner_count,
         imported_payout_races=payout_races,
         imported_payout_rows=payout_rows,
+        laptime_matched_races=laptime_matched,
+        corner_matched_races=corner_matched,
     )
