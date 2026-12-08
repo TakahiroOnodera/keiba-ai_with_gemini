@@ -8,12 +8,15 @@ from pathlib import Path
 import pytest
 
 from keiba_ai.__main__ import run_cli
-from keiba_ai.backtest.simulator import compute_kelly_stake, run_backtest
+from keiba_ai.backtest.simulator import compute_kelly_stake, run_backtest, run_exotic_backtest
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.ml.predictor import QuantitativePredictor
 
 SAMPLE_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_entries.csv"
 HIST_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_historical_results.csv"
+PAYOUTS_CSV = (
+    Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_historical_payouts.csv"
+)
 
 
 def test_kelly_stake_calculation_rules() -> None:
@@ -110,3 +113,58 @@ def test_cli_train_backtest_and_predict_dry_run(
     pred_data = json.loads(pred_json)
     assert pred_data["race_id"] == "202612270611"
     assert len(pred_data["scored_horses"]) == 6
+
+
+def test_exotic_multi_ticket_backtest_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """公式確定払戻テーブルを用いた複合馬券バックテストおよび backtest-exotic CLI を検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(HIST_CSV)
+        ingested_payouts = repo.ingest_bulk_payouts_csv(PAYOUTS_CSV)
+        assert ingested_payouts > 0
+        completed = repo.get_completed_races()
+        payout_lookup = repo.get_payout_lookup()
+    finally:
+        repo.close()
+
+    predictor = QuantitativePredictor(stern_gamma=0.75)
+    report = run_exotic_backtest(
+        completed_races=completed,
+        payout_lookup=payout_lookup,
+        predictor=predictor,
+        bet_types=["単勝", "複勝", "ワイド", "馬連", "三連複"],
+        min_expected_value=1.02,
+        strategy="flat",
+        flat_stake=1_000,
+    )
+    assert report.total_races == 8
+    assert report.payout_matched_races == 8
+    assert report.stern_gamma == pytest.approx(0.75, abs=1e-4)
+    assert report.total_bets == sum(b.total_bets for b in report.breakdown_by_type)
+    assert report.total_staked == sum(b.total_staked for b in report.breakdown_by_type)
+    assert report.total_return == sum(b.total_return for b in report.breakdown_by_type)
+    assert report.net_profit == report.total_return - report.total_staked
+
+    temp_db = tmp_path / "exotic_cli.duckdb"
+    monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(temp_db))
+    cli_json = run_cli(
+        [
+            "backtest-exotic",
+            "--csv",
+            str(HIST_CSV),
+            "--payouts-csv",
+            str(PAYOUTS_CSV),
+            "--split",
+            "all",
+            "--strategy",
+            "kelly",
+            "--stern-gamma",
+            "0.80",
+        ]
+    )
+    cli_data = json.loads(cli_json)
+    assert cli_data["payout_matched_races"] == 8
+    assert cli_data["stern_gamma"] == pytest.approx(0.80, abs=1e-4)

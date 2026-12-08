@@ -205,3 +205,110 @@ def test_cli_import_kaggle_train_and_out_of_sample_backtest(
     fi_res = json.loads(run_cli(["feature-importance", "--model-file", str(model_path)]))
     assert fi_res["is_trained"] is True
     assert len(fi_res["features"]) == 19
+
+
+def test_kaggle_import_with_odds_payout_extraction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """レースID付きの Kaggle 生 CSV と odds CSV の自動突合・確定払戻正規化取込を検証する。"""
+    raw_csv = tmp_path / "19860105-20210731_race_result.csv"
+    odds_csv = tmp_path / "19860105-20210731_odds.csv"
+    out_csv = tmp_path / "prepared.csv"
+    out_payouts = tmp_path / "payouts.csv"
+    db_path = tmp_path / "payout_join.duckdb"
+
+    dates = [("202101010611", "2021-01-05"), ("202102010611", "2021-02-01")]
+    headers = ["レースID", *_RAW_HEADERS]
+    race_rows: list[list[str]] = []
+    odds_rows: list[list[str]] = []
+
+    for raw_rid, r_date in dates:
+        for h_num in range(1, 7):
+            race_rows.append(
+                [
+                    raw_rid,
+                    r_date,
+                    "06",
+                    "中山",
+                    "11",
+                    "オープン",
+                    "払戻検証S",
+                    "",
+                    "芝",
+                    "2000",
+                    "良",
+                    str(h_num),
+                    str(h_num),
+                    str(h_num),
+                    f"ホース{h_num}",
+                    "牡",
+                    "4",
+                    "57",
+                    f"騎手{h_num}",
+                    f"調教師{h_num}",
+                    "480",
+                    "0",
+                    f"2:00.{h_num}",
+                    str(h_num),
+                    str(h_num),
+                    str(h_num),
+                    f"34.{h_num}",
+                    f"{h_num * 2.5:.1f}",
+                ]
+            )
+        # 馬連は逆順 (2, 1) で格納し、正規化後に "1-2" になることを検証
+        odds_rows.append([raw_rid, "1", "250", "1", "1", "130", "2", "180", "2", "1", "620"])
+
+    with raw_csv.open("w", encoding="utf-8", newline="") as fp:
+        w = csv.writer(fp)
+        w.writerow(headers)
+        w.writerows(race_rows)
+
+    with odds_csv.open("w", encoding="utf-8", newline="") as fp:
+        w = csv.writer(fp)
+        w.writerow(
+            [
+                "レースID",
+                "単勝1_馬番",
+                "単勝1_オッズ",
+                "単勝1_人気",
+                "複勝1_馬番",
+                "複勝1_オッズ",
+                "複勝2_馬番",
+                "複勝2_オッズ",
+                "馬連1_組合せ1",
+                "馬連1_組合せ2",
+                "馬連1_オッズ",
+            ]
+        )
+        w.writerows(odds_rows)
+
+    monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(db_path))
+    imp_res = json.loads(
+        run_cli(
+            [
+                "import-kaggle",
+                "--raw-csv",
+                str(raw_csv),
+                "--out-csv",
+                str(out_csv),
+                "--out-payouts-csv",
+                str(out_payouts),
+                "--lookback-date",
+                "2021-01-01",
+                "--since-date",
+                "2021-01-01",
+                "--max-races",
+                "10",
+            ]
+        )
+    )
+    assert imp_res["imported_races"] == 2
+    assert imp_res["imported_payout_races"] == 2
+    assert imp_res["imported_payout_rows"] == 8  # 各R: 単勝1 + 複勝2 + 馬連1 = 4件 × 2R
+
+    bte_res = json.loads(
+        run_cli(["backtest-exotic", "--skip-ingest", "--split", "all", "--min-ev", "0.5"])
+    )
+    assert bte_res["payout_matched_races"] == 2

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import duckdb
 
-from keiba_ai.schemas import HorseEntry
+from keiba_ai.schemas import HorseEntry, RacePayoutRecord
 
 _REQUIRED_COLUMNS = (
     "race_id",
@@ -182,6 +182,18 @@ class RaceDataRepository:
             self._conn.execute(
                 f"ALTER TABLE race_entries ADD COLUMN IF NOT EXISTS {col_name} {col_def}"
             )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS race_payouts (
+                race_id VARCHAR NOT NULL,
+                bet_type VARCHAR NOT NULL,
+                combination VARCHAR NOT NULL,
+                payout_yen INTEGER NOT NULL,
+                popularity INTEGER,
+                PRIMARY KEY (race_id, bet_type, combination)
+            )
+            """
+        )
 
     def ingest_csv(self, csv_path: Path) -> int:
         """英語・日本語ヘッダーの CSV を Pydantic で検証し、DuckDB に冪等登録する。"""
@@ -413,6 +425,136 @@ class RaceDataRepository:
             finally:
                 cur.close()
         return count
+
+    def ingest_payouts(self, payouts: list[RacePayoutRecord]) -> int:
+        """検証済み確定払戻リストを DuckDB にレース単位で冪等保存する（スレッドセーフ）。"""
+        if not payouts:
+            return 0
+
+        race_ids = sorted({p.race_id for p in payouts})
+        deduped: dict[tuple[str, str, str], RacePayoutRecord] = {}
+        for p in payouts:
+            deduped[(p.race_id, p.bet_type, p.combination)] = p
+
+        params = [
+            (p.race_id, p.bet_type, p.combination, p.payout_yen, p.popularity)
+            for p in deduped.values()
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                for rid in race_ids:
+                    cur.execute("DELETE FROM race_payouts WHERE race_id = ?", [rid])
+                cur.executemany(
+                    """
+                    INSERT INTO race_payouts
+                        (race_id, bet_type, combination, payout_yen, popularity)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+            finally:
+                cur.close()
+        return len(params)
+
+    def ingest_bulk_payouts_csv(self, csv_path: Path) -> int:
+        """正規化済み確定払戻 CSV を DuckDB ネイティブローダーで高速一括取込する。"""
+        if not csv_path.exists():
+            return 0
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    CREATE TEMP TABLE tmp_payouts AS
+                    SELECT
+                        CAST(race_id AS VARCHAR) AS race_id,
+                        CAST(bet_type AS VARCHAR) AS bet_type,
+                        CAST(combination AS VARCHAR) AS combination,
+                        CAST(payout_yen AS INTEGER) AS payout_yen,
+                        TRY_CAST(popularity AS INTEGER) AS popularity
+                    FROM read_csv_auto(?, header=true, all_varchar=true)
+                    WHERE TRY_CAST(payout_yen AS INTEGER) >= 100
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY race_id, bet_type, combination
+                        ORDER BY TRY_CAST(payout_yen AS INTEGER) DESC
+                    ) = 1
+                    """,
+                    [str(csv_path)],
+                )
+                cur.execute(
+                    """
+                    DELETE FROM race_payouts
+                    WHERE race_id IN (SELECT DISTINCT race_id FROM tmp_payouts)
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO race_payouts
+                        (race_id, bet_type, combination, payout_yen, popularity)
+                    SELECT race_id, bet_type, combination, payout_yen, popularity
+                    FROM tmp_payouts
+                    """
+                )
+                row = cur.execute("SELECT COUNT(*) FROM tmp_payouts").fetchone()
+                count = int(row[0]) if row else 0
+                cur.execute("DROP TABLE tmp_payouts")
+            finally:
+                cur.close()
+        return count
+
+    def get_race_payouts(self, race_id: str) -> list[RacePayoutRecord]:
+        """指定レースの確定払戻金一覧を取得する（スレッドセーフ）。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT race_id, bet_type, combination, payout_yen, popularity
+                    FROM race_payouts
+                    WHERE race_id = ?
+                    ORDER BY bet_type ASC, combination ASC
+                    """,
+                    [race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        return [
+            RacePayoutRecord(
+                race_id=str(r[0]),
+                bet_type=str(r[1]),
+                combination=str(r[2]),
+                payout_yen=int(r[3]),
+                popularity=int(r[4]) if r[4] is not None else None,
+            )
+            for r in rows
+        ]
+
+    def get_payout_lookup(
+        self,
+        race_ids: set[str] | list[str] | None = None,
+    ) -> dict[str, dict[tuple[str, str], int]]:
+        """バックテスト高速精算用の {race_id: {(bet_type, combination): payout_yen}} 辞書を返す。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT race_id, bet_type, combination, payout_yen
+                    FROM race_payouts
+                    """
+                ).fetchall()
+            finally:
+                cur.close()
+
+        allowed = set(race_ids) if race_ids is not None else None
+        lookup: dict[str, dict[tuple[str, str], int]] = defaultdict(dict)
+        for rid, btype, combo, yen in rows:
+            rid_str = str(rid)
+            if allowed is not None and rid_str not in allowed:
+                continue
+            lookup[rid_str][(str(btype), str(combo))] = int(yen)
+        return dict(lookup)
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""
