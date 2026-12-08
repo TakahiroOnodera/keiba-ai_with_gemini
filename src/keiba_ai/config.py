@@ -76,7 +76,10 @@ class Settings(BaseModel):
         raw_model = os.getenv("KEIBA_GEMINI_MODEL", _DEFAULT_GEMINI_MODEL)
         decision_model = os.getenv("KEIBA_DECISION_MODEL", _DEFAULT_DECISION_MODEL).strip()
         default_db = str(PROJECT_ROOT / "data" / "keiba.duckdb")
-        duckdb_path = Path(os.getenv("KEIBA_DUCKDB_PATH", default_db))
+        raw_db = os.getenv("KEIBA_DUCKDB_PATH", default_db).strip()
+        duckdb_path = Path(raw_db)
+        if raw_db != ":memory:" and not duckdb_path.is_absolute():
+            duckdb_path = PROJECT_ROOT / duckdb_path
         min_ev = float(os.getenv("KEIBA_MIN_EXPECTED_VALUE", "1.05"))
         min_prob = float(os.getenv("KEIBA_MIN_DECISION_PROB", "0.55"))
 
