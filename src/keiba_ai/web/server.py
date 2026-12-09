@@ -18,8 +18,9 @@ from keiba_ai.backtest.simulator import (
     run_exotic_backtest,
 )
 from keiba_ai.config import PROJECT_ROOT, Settings
+from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.data.scraper import parse_shutuba_html_file
+from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
@@ -94,6 +95,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <div class="card controls">
     <label>対象レース: <select id="raceSelect"></select></label>
     <button onclick="runPredict(true)" class="secondary">高速定量分析 (Dry-Run)</button>
+    <button onclick="runEnrich()" class="secondary">DB履歴26特徴量自動補完</button>
     <button onclick="runPredict(false)">Gemini フル推論実行</button>
     <span id="statusText" style="color:var(--muted);font-size:0.85rem;"></span>
   </div>
@@ -275,6 +277,26 @@ async function runPredict(dryRun) {
     st.textContent = 'エラー: ' + err.message;
   }
 }
+
+async function runEnrich() {
+  const raceId = document.getElementById('raceSelect').value;
+  const st = document.getElementById('statusText');
+  st.textContent = 'DuckDB過去走から26特徴量を自動補完中...';
+  try {
+    const res = await fetch('/api/enrich', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({race_id: raceId, overwrite: false})
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || 'Enrich Error');
+    await runPredict(true);
+    st.textContent = `補完完了 (馬履歴一致: ${out.matched_horses}/${out.total_runners}頭, ` +
+      `騎手一致: ${out.matched_jockeys}名)`;
+  } catch (err) {
+    st.textContent = 'エラー: ' + err.message;
+  }
+}
 init();
 </script>
 </body>
@@ -295,6 +317,8 @@ class DashboardApp:
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.repository = repository or RaceDataRepository(db_path=self.settings.duckdb_path)
+        self.feature_store = DuckDBFeatureStore(self.repository)
+        self.html_fetcher = RateLimitedHtmlFetcher()
         self.predictor = predictor or QuantitativePredictor(
             model_path=PROJECT_ROOT / "models" / "lgbm_win.txt"
         )
@@ -421,6 +445,41 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     plan.model_dump_json(),
+                )
+
+            if path == "/api/enrich":
+                race_id = str(payload.get("race_id", "")).strip()
+                overwrite = bool(payload.get("overwrite", False))
+                summary = self.feature_store.enrich_race_in_db(
+                    race_id=race_id,
+                    overwrite_core_stats=overwrite,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    summary.model_dump_json(),
+                )
+
+            if path == "/api/import-url":
+                url = str(payload.get("url", "")).strip()
+                race_id = str(payload.get("race_id", "")).strip()
+                if not race_id:
+                    raise ValueError("race_id を指定してください。")
+                entries = self.html_fetcher.fetch_and_parse(url=url, race_id=race_id)
+                enriched, summary = self.feature_store.enrich_entries(entries)
+                self.repository.ingest_entries(enriched)
+                out_payload = {
+                    "race_id": race_id,
+                    "race_name": enriched[0].race_name,
+                    "course": enriched[0].course,
+                    "ingested_horses": len(enriched),
+                    "matched_horses": summary.matched_horses,
+                    "matched_jockeys": summary.matched_jockeys,
+                }
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    json.dumps(out_payload, ensure_ascii=False),
                 )
 
             err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
