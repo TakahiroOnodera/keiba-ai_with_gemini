@@ -88,7 +88,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
   <h1>Keiba AI with Gemini — Quant Dashboard</h1>
   <div class="sub">
-    LightGBM 26次元展開統合EV × Stern/Harville 連勝式確率 × Gemini Decisions / Interactions API
+    LightGBM Binary × LambdaMART 26次元アンサンブル × Stern連勝式確率 × Gemini API
   </div>
 
   <div class="card controls">
@@ -203,8 +203,10 @@ async function init() {
   } else {
     const maxG = Math.max(...fi.features.map(x => x.gain_pct), 1.0);
     const gammaVal = fi.calibration.stern_gamma ?? 1.0;
-    const calib = `Benter α=${fi.calibration.fund_alpha} / ` +
-      `β=${fi.calibration.market_beta} / Stern γ=${gammaVal}`;
+    const wb = fi.calibration.ensemble_binary_weight ?? 1.0;
+    const wr = fi.calibration.ensemble_rank_weight ?? 0.0;
+    const calib = `Ensemble(Bin=${wb}/Rank=${wr}) | ` +
+      `Benter α=${fi.calibration.fund_alpha}/β=${fi.calibration.market_beta} | Stern γ=${gammaVal}`;
     const bars = fi.features.slice(0, 15).map(f => {
       const w = Math.min(100, (f.gain_pct / maxG) * 100).toFixed(1);
       return `<div class="fi-row"><div class="fi-head">` +

@@ -1,8 +1,9 @@
-"""レース単位の時系列分割（データリーク防止）を用いた LightGBM 学習・評価パイプライン。"""
+"""時系列分割を用いた LightGBM 二値分類 × LambdaMART ランキングアンサンブル学習パイプライン。"""
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 import lightgbm as lgb
@@ -12,11 +13,15 @@ from scipy.optimize import minimize, minimize_scalar
 from keiba_ai.ml.predictor import (
     QuantitativePredictor,
     build_feature_matrix,
-    extract_feature_importances,
+    extract_ensemble_feature_importances,
+    finish_position_to_relevance,
     softmax_probabilities,
     train_lightgbm_binary_model,
+    train_lightgbm_lambdarank_model,
 )
 from keiba_ai.schemas import HorseEntry, TrainingMetrics
+
+_RELEVANCE_GAINS: tuple[float, ...] = (0.0, 1.0, 2.5, 5.0, 8.0, 14.0)
 
 
 def _compute_binary_logloss(labels: np.ndarray, probs: np.ndarray) -> float:
@@ -24,6 +29,22 @@ def _compute_binary_logloss(labels: np.ndarray, probs: np.ndarray) -> float:
     clipped = np.clip(probs, 1e-6, 1.0 - 1e-6)
     loss = -(labels * np.log(clipped) + (1.0 - labels) * np.log(1.0 - clipped))
     return float(np.mean(loss))
+
+
+def _compute_race_ndcg_at_3(entries: list[HorseEntry], scores: np.ndarray) -> float | None:
+    """1レースにおける予測スコア順の NDCG@3 を算出する。"""
+    gains = [_RELEVANCE_GAINS[finish_position_to_relevance(e.finish_position)] for e in entries]
+    k = min(3, len(entries))
+    ideal_sorted = sorted(gains, reverse=True)[:k]
+    idcg = sum(g / math.log2(idx + 2) for idx, g in enumerate(ideal_sorted))
+    if idcg <= 0.0:
+        return None
+
+    pred_order = np.argsort(-scores)[:k]
+    dcg = sum(
+        gains[int(pos_idx)] / math.log2(rank_idx + 2) for rank_idx, pos_idx in enumerate(pred_order)
+    )
+    return min(max(dcg / idcg, 0.0), 1.0)
 
 
 def split_train_val_race_ids(
@@ -50,13 +71,65 @@ def select_validation_races(
     return {rid: completed_races[rid] for rid in val_ids}
 
 
-def _fit_benter_calibration(
-    booster: lgb.Booster,
+def _fit_fundamental_ensemble(
+    binary_booster: lgb.Booster,
+    rank_booster: lgb.Booster,
     calib_races: list[list[HorseEntry]],
 ) -> tuple[float, float]:
-    """学習末尾の較正分割上で Benter 条件付きロジット係数 (alpha, beta) を最尤推定する。"""
+    """純粋ML段階にて Plackett-Luce 上位3着順序尤度でアンサンブル重みを最尤推定する。"""
+    if len(calib_races) < 10:
+        return 0.55, 0.45
+
+    eps = 1e-6
+    samples: list[tuple[np.ndarray, np.ndarray, int, int, int]] = []
+    for entries in calib_races:
+        if len(entries) < 4:
+            continue
+        feats = build_feature_matrix(entries)
+        raw_b = np.clip(np.asarray(binary_booster.predict(feats), dtype=np.float64), eps, 1.0 - eps)
+        b_log = np.log(raw_b / np.sum(raw_b) + eps)
+        raw_r = np.asarray(rank_booster.predict(feats), dtype=np.float64)
+        r_z = (raw_r - np.mean(raw_r)) / (np.std(raw_r) + 1e-6)
+
+        idx_by_pos: dict[int, int] = {}
+        for idx, entry in enumerate(entries):
+            if entry.finish_position in (1, 2, 3) and entry.finish_position not in idx_by_pos:
+                idx_by_pos[entry.finish_position] = idx
+        if len(idx_by_pos) == 3:
+            samples.append((b_log, r_z, idx_by_pos[1], idx_by_pos[2], idx_by_pos[3]))
+
+    if len(samples) < 10:
+        return 0.55, 0.45
+
+    def _plackett_luce_nll(params: np.ndarray) -> float:
+        wb, wr = float(params[0]), float(params[1])
+        nll = 0.0
+        for b_log, r_z, i1, i2, i3 in samples:
+            p = softmax_probabilities(wb * b_log + wr * r_z)
+            p1 = float(p[i1])
+            p2 = float(p[i2]) / max(1.0 - p1, 1e-12)
+            p3 = float(p[i3]) / max(1.0 - p1 - float(p[i2]), 1e-12)
+            nll -= float(np.log(max(p1, 1e-12)) + np.log(max(p2, 1e-12)) + np.log(max(p3, 1e-12)))
+        return nll / len(samples)
+
+    res = minimize(
+        _plackett_luce_nll,
+        x0=np.array([0.55, 0.45]),
+        bounds=[(0.05, 2.50), (0.05, 2.50)],
+        method="L-BFGS-B",
+    )
+    if res.success:
+        return float(res.x[0]), float(res.x[1])
+    return 0.55, 0.45
+
+
+def _fit_benter_calibration(
+    pure_predictor: QuantitativePredictor,
+    calib_races: list[list[HorseEntry]],
+) -> tuple[float, float]:
+    """較正分割上でアンサンブル勝率と市場確率の Benter 係数 (alpha, beta) を最尤推定する。"""
     if len(calib_races) < 5:
-        return 0.20, 1.05
+        return 0.20, 1.00
 
     eps = 1e-6
     race_fund_logs: list[np.ndarray] = []
@@ -64,9 +137,7 @@ def _fit_benter_calibration(
     race_winners: list[np.ndarray] = []
 
     for entries in calib_races:
-        feats = build_feature_matrix(entries)
-        raw_p = np.clip(np.asarray(booster.predict(feats), dtype=np.float64), eps, 1.0 - eps)
-        fund_p = raw_p / np.sum(raw_p)
+        fund_p, _ = pure_predictor.score_fundamental_probs(entries)
         inv_o = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
         mkt_p = inv_o / np.sum(inv_o)
         win_mask = np.array([1.0 if e.finish_position == 1 else 0.0 for e in entries])
@@ -76,7 +147,7 @@ def _fit_benter_calibration(
             race_winners.append(win_mask)
 
     if not race_winners:
-        return 0.20, 1.05
+        return 0.20, 1.00
 
     def _neg_log_likelihood(params: np.ndarray) -> float:
         alpha, beta = float(params[0]), float(params[1])
@@ -94,7 +165,7 @@ def _fit_benter_calibration(
     )
     if res.success:
         return float(res.x[0]), float(res.x[1])
-    return 0.20, 1.05
+    return 0.20, 1.00
 
 
 def _fit_stern_gamma(
@@ -143,13 +214,13 @@ def _fit_stern_gamma(
 def train_and_evaluate_from_races(
     completed_races: dict[str, list[HorseEntry]],
     val_ratio: float = 0.25,
-    num_boost_round: int = 60,
+    num_boost_round: int = 80,
     model_out_path: Path | None = None,
 ) -> tuple[lgb.Booster, TrainingMetrics]:
-    """確定済みレース辞書を時系列順（race_id 昇順）に学習・検証分割し、モデルを学習・評価する。"""
+    """確定済みレース辞書を時系列分割し、Binary × LambdaMART アンサンブルを3段階較正で学習する。"""
     train_ids, val_ids = split_train_val_race_ids(completed_races, val_ratio=val_ratio)
 
-    # 学習セット末尾 20% を Benter 確率較正用に分離（検証セットは完全非接触）
+    # 学習セット末尾 20% をアンサンブル・Benter・Stern 確率較正用に分離（検証セット完全非接触）
     if len(train_ids) >= 25:
         calib_cut = int(len(train_ids) * 0.80)
         subtrain_ids = train_ids[:calib_cut]
@@ -159,64 +230,114 @@ def train_and_evaluate_from_races(
         calib_ids = []
 
     train_x_list: list[np.ndarray] = []
-    train_y_list: list[np.ndarray] = []
+    train_y_bin_list: list[np.ndarray] = []
+    train_y_rank_list: list[np.ndarray] = []
+    group_sizes: list[int] = []
 
     for rid in subtrain_ids:
         entries = completed_races[rid]
         train_x_list.append(build_feature_matrix(entries))
-        labels = np.array(
+        bin_labels = np.array(
             [1.0 if e.finish_position == 1 else 0.0 for e in entries],
             dtype=np.float64,
         )
-        train_y_list.append(labels)
+        rank_labels = np.array(
+            [finish_position_to_relevance(e.finish_position) for e in entries],
+            dtype=np.int32,
+        )
+        train_y_bin_list.append(bin_labels)
+        train_y_rank_list.append(rank_labels)
+        group_sizes.append(len(entries))
 
     train_x = np.vstack(train_x_list)
-    train_y = np.concatenate(train_y_list)
+    train_y_bin = np.concatenate(train_y_bin_list)
+    train_y_rank = np.concatenate(train_y_rank_list)
 
-    booster = train_lightgbm_binary_model(
+    binary_booster = train_lightgbm_binary_model(
         features=train_x,
-        labels=train_y,
+        labels=train_y_bin,
+        num_boost_round=num_boost_round,
+    )
+    rank_booster = train_lightgbm_lambdarank_model(
+        features=train_x,
+        relevance_labels=train_y_rank,
+        group_sizes=group_sizes,
         num_boost_round=num_boost_round,
     )
 
     calib_entries_list = [completed_races[rid] for rid in calib_ids]
-    fund_alpha, market_beta = _fit_benter_calibration(
-        booster,
-        calib_entries_list,
-    )
-
-    raw_train_preds = np.asarray(booster.predict(train_x), dtype=np.float64)
-    train_logloss = _compute_binary_logloss(train_y, raw_train_preds)
-
-    base_predictor = QuantitativePredictor(
-        booster=booster,
-        fund_alpha=fund_alpha,
-        market_beta=market_beta,
-    )
-    stern_sources = (
+    calib_sources = (
         calib_entries_list
         if len(calib_entries_list) >= 10
         else [completed_races[rid] for rid in train_ids]
     )
-    stern_gamma = _fit_stern_gamma(base_predictor, stern_sources)
+
+    # 第1段階: 純粋MLアンサンブル重み (Binary vs LambdaMART) の Plackett-Luce 最尤推定
+    bin_weight, rnk_weight = _fit_fundamental_ensemble(
+        binary_booster=binary_booster,
+        rank_booster=rank_booster,
+        calib_races=calib_sources,
+    )
+    pure_ens_predictor = QuantitativePredictor(
+        booster=binary_booster,
+        rank_booster=rank_booster,
+        binary_weight=bin_weight,
+        rank_weight=rnk_weight,
+    )
+
+    # 第2段階: Benter 条件付きロジット係数 (alpha, beta) の最尤推定
+    fund_alpha, market_beta = _fit_benter_calibration(
+        pure_predictor=pure_ens_predictor,
+        calib_races=calib_entries_list,
+    )
+    benter_predictor = QuantitativePredictor(
+        booster=binary_booster,
+        rank_booster=rank_booster,
+        binary_weight=bin_weight,
+        rank_weight=rnk_weight,
+        fund_alpha=fund_alpha,
+        market_beta=market_beta,
+    )
+
+    # 第3段階: Stern 2・3着減衰係数 (gamma) の最尤推定
+    stern_gamma = _fit_stern_gamma(benter_predictor, calib_sources)
 
     predictor = QuantitativePredictor(
-        booster=booster,
+        booster=binary_booster,
+        rank_booster=rank_booster,
+        binary_weight=bin_weight,
+        rank_weight=rnk_weight,
         fund_alpha=fund_alpha,
         market_beta=market_beta,
         stern_gamma=stern_gamma,
     )
+
+    raw_train_preds = np.asarray(binary_booster.predict(train_x), dtype=np.float64)
+    train_logloss = _compute_binary_logloss(train_y_bin, raw_train_preds)
+
     val_probs_all: list[float] = []
     val_labels_all: list[float] = []
     top1_hits = 0
+    pure_ml_top1_hits = 0
+    ndcg_scores: list[float] = []
 
     for rid in val_ids:
         entries = completed_races[rid]
+        winner_nums = {e.horse_number for e in entries if e.finish_position == 1}
+
+        fund_probs, _ = predictor.score_fundamental_probs(entries)
+        pure_top_idx = int(np.argmax(fund_probs))
+        if entries[pure_top_idx].horse_number in winner_nums:
+            pure_ml_top1_hits += 1
+
+        race_ndcg = _compute_race_ndcg_at_3(entries, fund_probs)
+        if race_ndcg is not None:
+            ndcg_scores.append(race_ndcg)
+
         scored = predictor.score_race(entries)
         prob_by_num = {s.horse_number: s.win_prob for s in scored}
 
         top_prob_horse = max(scored, key=lambda s: s.win_prob)
-        winner_nums = {e.horse_number for e in entries if e.finish_position == 1}
         if top_prob_horse.horse_number in winner_nums:
             top1_hits += 1
 
@@ -229,16 +350,27 @@ def train_and_evaluate_from_races(
     val_logloss = _compute_binary_logloss(val_y_arr, val_p_arr)
     val_brier = float(np.mean((val_p_arr - val_y_arr) ** 2))
     val_top1_acc = top1_hits / len(val_ids)
+    val_pure_top1_acc = pure_ml_top1_hits / len(val_ids)
+    val_ndcg3 = float(np.mean(ndcg_scores)) if ndcg_scores else 0.0
 
-    importances = extract_feature_importances(booster)
+    importances = extract_ensemble_feature_importances(
+        binary_booster=binary_booster,
+        rank_booster=rank_booster,
+        binary_weight=bin_weight,
+        rank_weight=rnk_weight,
+    )
     saved_path_str: str | None = None
     if model_out_path is not None:
         model_out_path.parent.mkdir(parents=True, exist_ok=True)
-        booster.save_model(str(model_out_path))
+        binary_booster.save_model(str(model_out_path))
+        rank_path = Path(f"{model_out_path}.rank.txt")
+        rank_booster.save_model(str(rank_path))
         calib_path = Path(f"{model_out_path}.calib.json")
         calib_path.write_text(
             json.dumps(
                 {
+                    "ensemble_binary_weight": round(bin_weight, 5),
+                    "ensemble_rank_weight": round(rnk_weight, 5),
                     "fund_alpha": round(fund_alpha, 5),
                     "market_beta": round(market_beta, 5),
                     "stern_gamma": round(stern_gamma, 5),
@@ -258,10 +390,14 @@ def train_and_evaluate_from_races(
         val_logloss=round(val_logloss, 4),
         val_brier_score=round(val_brier, 4),
         val_top1_accuracy=round(val_top1_acc, 4),
+        val_pure_ml_top1_accuracy=round(val_pure_top1_acc, 4),
+        val_ndcg_at_3=round(val_ndcg3, 4),
+        ensemble_binary_weight=round(bin_weight, 4),
+        ensemble_rank_weight=round(rnk_weight, 4),
         benter_alpha=round(fund_alpha, 4),
         benter_beta=round(market_beta, 4),
         stern_gamma=round(stern_gamma, 4),
         feature_importances=importances,
         model_path=saved_path_str,
     )
-    return booster, metrics
+    return binary_booster, metrics
