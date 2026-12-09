@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-26次元ドメイン特徴量（展開ペース・コーナー隊列バイアス統合）LightGBM・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 実払戻マルチ券種バックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.6.0`）。
+26次元ドメイン特徴量（展開ペース・コーナー隊列バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 実払戻マルチ券種バックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.7.0`）。
 
 ## アーキテクチャ概要
 
@@ -11,7 +11,7 @@
    - **日本語・英語 CSV 自動正規化 & スレッドセーフ DuckDB (`repository.py`)**: 出走表（`race_entries`）および公式確定払戻（`race_payouts`）を **Pydantic v2** で検証し、`RLock` + カーソル分離によりマルチスレッド環境でも安全に **DuckDB** へ冪等格納
    - **出馬表 HTML パーサー & レート制限フェッチャー (`scraper.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定に対応し、保存済み HTML または URL から出走表を抽出
 2. **定量予測・Stern 補正連勝式確率層 (`src/keiba_ai/ml/`)**
-   - **26次元展開統合 LightGBM + Benter & Stern 最尤較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外した **26次元特徴量**（相対スピード指数Z、相対上がり3F Z、対レース上がり3F優位指数・相対Z、前傾ハイペース耐性、後傾スロー瞬発戦適性、想定ペース×適性シナジー、3角〜直線ポジション進出度、前走コーナー外回しロス補正、斤量対馬体重比、枠順、馬体重増減、休養日数、芝/ダ適性、距離帯適性、騎手/調教師直近勝率）で勝率を推定。学習末尾の較正分割（検証データ完全非接触）にて Benter (1994) ロジット重み $(\alpha, \beta)$ と2・3着条件付き確率の **Stern (1990) 減衰係数 $\gamma$** を最尤推定
+   - **26次元 LightGBM Binary × LambdaMART アンサンブル + 3段階最尤較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外した **26次元特徴量** を用い、①1着特化の二値分類モデルと ②全着順序列（1着〜掲示板〜下位）から学習する **LambdaMART (`lambdarank`) モデル** を並列学習。検証データ非接触の較正分割にて、(1) Plackett-Luce 上位3着順序尤度による純粋MLアンサンブル重み $(w_{\text{bin}}, w_{\text{rank}})$、(2) Benter (1994) ロジット重み $(\alpha, \beta)$、(3) 2・3着条件付き確率の **Stern (1990) 減衰係数 $\gamma$** を3段階最尤推定
    - **Stern / Harville 連勝式テンソルエンジン & ダッチング配分 (`exotic.py`)**: NumPy 3次元テンソル演算により複勝（JRA 出走頭数別 2/3着払い準拠）・馬単・馬連・ワイド・三連複・三連単の理論的中確率および単勝オッズ由来の推定市場オッズ・合成期待値（Estimated EV）を一括算出し、100円単位の均等払戻配分を計算
 3. **単勝・複合馬券バックテスト・資金管理層 (`src/keiba_ai/backtest/`)**
    - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）および複合馬券（単勝・複勝・ワイド・馬連・馬単・三連複・三連単）マルチチケット・バックテスト（`run_exotic_backtest`：券種別プレイアビリティ境界・定額 `flat` ／上限キャップ付きフラクショナル・ケリー基準 `kelly`・券種別 ROI 内訳出力）
@@ -49,7 +49,7 @@ keiba-ai_with_gemini/
 │   ├── backtest/simulator.py             # 単勝 & 公式払戻マルチ券種 ROI バックテスター
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (25 tests)
+└── tests/                                # ユニット・統合テストスイート (26 tests)
 ```
 
 ## セットアップ手順

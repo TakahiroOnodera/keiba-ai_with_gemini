@@ -1,7 +1,7 @@
-"""LightGBM による26次元ドメイン特徴量（展開ペース・コーナー隊列バイアス統合）勝率予測エンジン。
+"""LightGBM 二値分類 × LambdaMART 着順ランキング学習の26次元アンサンブル予測エンジン。
 
-オッズ（市場確率）を特徴量から除外し、スピード指数・上がり3F・対レース上がり優位・ハイ/スローペース適性・
-3〜4角進出度・前走外回し距離ロス・斤量馬体重比・枠順・休養・芝ダ/距離適性・騎手/調教師勝率の26次元特徴量で推定する。
+市場オッズを特徴量から除外した26次元ドメイン特徴量を用い、1着特化の Binary モデルと
+全着順序列（1着〜掲示板〜下位）を学習する LambdaMART (lambdarank) モデルをアンサンブル統合する。
 """
 
 from __future__ import annotations
@@ -153,21 +153,72 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
     return np.asarray(rows, dtype=np.float64)
 
 
-def extract_feature_importances(booster: lgb.Booster) -> list[FeatureImportanceItem]:
-    """学習済み LightGBM Booster から Gain 寄与率（%）降順の特徴量重要度リストを生成する。"""
-    gains = np.asarray(booster.feature_importance(importance_type="gain"), dtype=np.float64)
-    splits = np.asarray(booster.feature_importance(importance_type="split"), dtype=np.int64)
-    names = booster.feature_name()
+def finish_position_to_relevance(finish_position: int | None) -> int:
+    """確定着順を LambdaMART (lambdarank) 用の非負整数関連度グレード (0..5) に変換する。"""
+    if finish_position is None or finish_position <= 0:
+        return 0
+    if finish_position == 1:
+        return 5
+    if finish_position == 2:
+        return 4
+    if finish_position == 3:
+        return 3
+    if finish_position in (4, 5):
+        return 2
+    if finish_position in (6, 7, 8):
+        return 1
+    return 0
 
-    total_gain = float(np.sum(gains))
+
+def extract_feature_importances(booster: lgb.Booster) -> list[FeatureImportanceItem]:
+    """学習済み単一 LightGBM Booster から Gain 寄与率（%）降順の特徴量重要度リストを生成する。"""
+    return extract_ensemble_feature_importances(booster)
+
+
+def extract_ensemble_feature_importances(
+    binary_booster: lgb.Booster,
+    rank_booster: lgb.Booster | None = None,
+    binary_weight: float = 1.0,
+    rank_weight: float = 0.0,
+) -> list[FeatureImportanceItem]:
+    """二値分類および LambdaMART 両モデルの重み付き統合 Gain 寄与率（%）リストを生成する。"""
+    b_gains = np.asarray(
+        binary_booster.feature_importance(importance_type="gain"), dtype=np.float64
+    )
+    b_splits = np.asarray(
+        binary_booster.feature_importance(importance_type="split"), dtype=np.int64
+    )
+    names = binary_booster.feature_name()
+
+    b_total = float(np.sum(b_gains))
+    b_pct = (b_gains / b_total * 100.0) if b_total > 0.0 else np.zeros_like(b_gains)
+
+    if rank_booster is not None and rank_booster.num_feature() == len(names) and rank_weight > 0.0:
+        r_gains = np.asarray(
+            rank_booster.feature_importance(importance_type="gain"), dtype=np.float64
+        )
+        r_splits = np.asarray(
+            rank_booster.feature_importance(importance_type="split"), dtype=np.int64
+        )
+        r_total = float(np.sum(r_gains))
+        r_pct = (r_gains / r_total * 100.0) if r_total > 0.0 else np.zeros_like(r_gains)
+
+        w_sum = max(binary_weight + rank_weight, 1e-9)
+        wb = binary_weight / w_sum
+        wr = rank_weight / w_sum
+        blended_pct = wb * b_pct + wr * r_pct
+        total_splits = b_splits + r_splits
+    else:
+        blended_pct = b_pct
+        total_splits = b_splits
+
     items: list[FeatureImportanceItem] = []
-    for name, gain_val, split_val in zip(names, gains, splits, strict=True):
-        pct = (float(gain_val) / total_gain * 100.0) if total_gain > 0.0 else 0.0
+    for name, pct_val, split_val in zip(names, blended_pct, total_splits, strict=True):
         items.append(
             FeatureImportanceItem(
                 feature_name=name,
                 label_ja=FEATURE_LABELS_JA.get(name, name),
-                gain_pct=round(pct, 2),
+                gain_pct=round(float(pct_val), 2),
                 split_count=int(split_val),
             )
         )
@@ -203,6 +254,39 @@ def train_lightgbm_binary_model(
     return lgb.train(params, train_set, num_boost_round=num_boost_round)
 
 
+def train_lightgbm_lambdarank_model(
+    features: np.ndarray,
+    relevance_labels: np.ndarray,
+    group_sizes: list[int],
+    num_boost_round: int = 80,
+) -> lgb.Booster:
+    """レース単位のグループ化と着順関連度 (0..5) を用いて LambdaMART ランキングモデルを学習する。"""
+    n_samples = int(features.shape[0])
+    adaptive_min_leaf = max(2, min(200, n_samples // 150))
+    rank_set = lgb.Dataset(
+        features,
+        label=np.asarray(relevance_labels, dtype=np.int32),
+        group=group_sizes,
+        feature_name=list(FEATURE_NAMES),
+    )
+    params: dict[str, object] = {
+        "objective": "lambdarank",
+        "metric": "ndcg",
+        "ndcg_eval_at": [1, 3],
+        "label_gain": [0.0, 1.0, 2.5, 5.0, 8.0, 14.0],
+        "learning_rate": 0.03,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": adaptive_min_leaf,
+        "lambda_l2": 10.0 if n_samples >= 500 else 0.0,
+        "feature_fraction": 0.85 if n_samples >= 500 else 1.0,
+        "num_threads": 1,
+        "verbosity": -1,
+        "seed": 142,
+    }
+    return lgb.train(params, rank_set, num_boost_round=num_boost_round)
+
+
 def softmax_probabilities(logits: np.ndarray) -> np.ndarray:
     """数値安定性を確保したソフトマックス関数でレース内勝率合計を 1.0 に正規化する。"""
     shifted = logits - np.max(logits)
@@ -211,7 +295,7 @@ def softmax_probabilities(logits: np.ndarray) -> np.ndarray:
 
 
 class QuantitativePredictor:
-    """定量スコア・単勝期待値（EV）・特徴量重要度を管理する予測器。"""
+    """二値分類 × LambdaMART アンサンブルスコア・単勝期待値・特徴量重要度を管理する予測器。"""
 
     def __init__(
         self,
@@ -220,32 +304,60 @@ class QuantitativePredictor:
         fund_alpha: float = 0.20,
         market_beta: float = 1.00,
         stern_gamma: float = 1.00,
+        rank_booster: lgb.Booster | None = None,
+        binary_weight: float = 1.0,
+        rank_weight: float = 0.0,
     ) -> None:
         self._fund_alpha = fund_alpha
         self._market_beta = market_beta
         self._stern_gamma = stern_gamma
+        self._binary_weight = binary_weight
+        self._rank_weight = rank_weight
+        self._rank_booster: lgb.Booster | None = rank_booster
 
         if booster is not None:
             self._booster: lgb.Booster | None = booster
+            if self._rank_booster is not None and self._rank_weight <= 0.0:
+                self._binary_weight = 0.55
+                self._rank_weight = 0.45
         elif model_path is not None and model_path.exists():
             loaded = lgb.Booster(model_file=str(model_path))
             if loaded.num_feature() == len(FEATURE_NAMES):
                 self._booster = loaded
+                rank_path = Path(f"{model_path}.rank.txt")
+                if rank_path.exists():
+                    loaded_rank = lgb.Booster(model_file=str(rank_path))
+                    if loaded_rank.num_feature() == len(FEATURE_NAMES):
+                        self._rank_booster = loaded_rank
+                        self._binary_weight = 0.55
+                        self._rank_weight = 0.45
+
                 calib_path = Path(f"{model_path}.calib.json")
                 if calib_path.exists():
                     calib_data = json.loads(calib_path.read_text(encoding="utf-8"))
                     self._fund_alpha = float(calib_data.get("fund_alpha", fund_alpha))
                     self._market_beta = float(calib_data.get("market_beta", market_beta))
                     self._stern_gamma = float(calib_data.get("stern_gamma", stern_gamma))
+                    if "ensemble_binary_weight" in calib_data:
+                        self._binary_weight = float(calib_data["ensemble_binary_weight"])
+                    if "ensemble_rank_weight" in calib_data:
+                        self._rank_weight = float(calib_data["ensemble_rank_weight"])
             else:
                 self._booster = None
+                self._rank_booster = None
         else:
             self._booster = None
+            self._rank_booster = None
 
     @property
     def is_trained(self) -> bool:
         """学習済み LightGBM モデルがロードされているかを返す。"""
         return self._booster is not None
+
+    @property
+    def has_rank_model(self) -> bool:
+        """LambdaMART ランキング学習モデルがアンサンブル有効かを返す。"""
+        return self._rank_booster is not None and self._rank_weight > 0.0
 
     @property
     def stern_gamma(self) -> float:
@@ -254,30 +366,57 @@ class QuantitativePredictor:
 
     @property
     def calibration_params(self) -> dict[str, float]:
-        """現在適用されている Benter ロジット統合係数および Stern 減衰係数を返す。"""
+        """現在適用されているアンサンブル重み・Benter 係数・Stern 減衰係数を返す。"""
         return {
+            "ensemble_binary_weight": round(self._binary_weight, 4),
+            "ensemble_rank_weight": round(self._rank_weight if self._rank_booster else 0.0, 4),
             "fund_alpha": round(self._fund_alpha, 4),
             "market_beta": round(self._market_beta, 4),
             "stern_gamma": round(self._stern_gamma, 4),
         }
 
     def get_feature_importances(self) -> list[FeatureImportanceItem]:
-        """ロード済みモデルの特徴量重要度一覧を返す（未学習時は空リスト）。"""
+        """ロード済みアンサンブルモデルの特徴量重要度一覧を返す（未学習時は空リスト）。"""
         if self._booster is None:
             return []
-        return extract_feature_importances(self._booster)
+        return extract_ensemble_feature_importances(
+            binary_booster=self._booster,
+            rank_booster=self._rank_booster,
+            binary_weight=self._binary_weight,
+            rank_weight=self._rank_weight,
+        )
+
+    def score_fundamental_probs(self, entries: list[HorseEntry]) -> tuple[np.ndarray, np.ndarray]:
+        """市場オッズを一切使用しない純粋MLアンサンブルの勝率ベクトルと生ロジットを返す。"""
+        features = build_feature_matrix(entries)
+        if self._booster is None:
+            speed_z = features[:, 1]
+            last3f_z = features[:, 3]
+            weight_diff = features[:, 5]
+            raw_logits = 0.60 * speed_z + 0.30 * last3f_z + 0.10 * weight_diff
+            return softmax_probabilities(raw_logits), raw_logits
+
+        eps = 1e-6
+        raw_bin = np.asarray(self._booster.predict(features), dtype=np.float64)
+        clipped = np.clip(raw_bin, eps, 1.0 - eps)
+        bin_probs = clipped / np.sum(clipped)
+        bin_log = np.log(bin_probs + eps)
+
+        if self._rank_booster is not None and self._rank_weight > 0.0:
+            raw_rank = np.asarray(self._rank_booster.predict(features), dtype=np.float64)
+            rank_z = (raw_rank - np.mean(raw_rank)) / (np.std(raw_rank) + 1e-6)
+            fund_logits = self._binary_weight * bin_log + self._rank_weight * rank_z
+            return softmax_probabilities(fund_logits), fund_logits
+
+        raw_logits = np.log(clipped / (1.0 - clipped))
+        return bin_probs, raw_logits
 
     def score_race(self, entries: list[HorseEntry]) -> list[ScoredHorse]:
         """出走馬の推定勝率と期待値を算出し、期待値の降順で返却する。"""
-        features = build_feature_matrix(entries)
+        fund_probs, raw_logits = self.score_fundamental_probs(entries)
 
         if self._booster is not None:
-            raw_preds = np.asarray(self._booster.predict(features), dtype=np.float64)
             eps = 1e-6
-            clipped = np.clip(raw_preds, eps, 1.0 - eps)
-            raw_logits = np.log(clipped / (1.0 - clipped))
-            fund_probs = clipped / np.sum(clipped)
-
             inv_odds = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
             market_probs = inv_odds / np.sum(inv_odds)
             blended_log = self._fund_alpha * np.log(fund_probs + eps) + self._market_beta * np.log(
@@ -285,11 +424,7 @@ class QuantitativePredictor:
             )
             win_probs = softmax_probabilities(blended_log)
         else:
-            speed_z = features[:, 1]
-            last3f_z = features[:, 3]
-            weight_diff = features[:, 5]
-            raw_logits = 0.60 * speed_z + 0.30 * last3f_z + 0.10 * weight_diff
-            win_probs = softmax_probabilities(raw_logits)
+            win_probs = fund_probs
 
         scored: list[ScoredHorse] = []
         for entry, raw_val, prob in zip(entries, raw_logits, win_probs, strict=True):

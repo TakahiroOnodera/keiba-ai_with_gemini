@@ -219,6 +219,28 @@ class TrainingMetrics(BaseModel):
         le=1.0,
         description="検証レースにおけるモデル勝率1位馬の実際の勝率（的中率）",
     )
+    val_pure_ml_top1_accuracy: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="市場オッズ非使用の純粋MLアンサンブル単独での勝率1位馬的中率",
+    )
+    val_ndcg_at_3: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="検証レースにおける純粋MLアンサンブルの平均 NDCG@3 ランキング精度",
+    )
+    ensemble_binary_weight: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="1着二値分類 LightGBM モデルの Plackett-Luce 最尤アンサンブル重み",
+    )
+    ensemble_rank_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="LambdaMART 着順ランキング学習モデルの Plackett-Luce 最尤アンサンブル重み",
+    )
     benter_alpha: float = Field(
         default=0.20,
         description="最尤推定された独自ファンダメンタルモデルのロジット重み",
