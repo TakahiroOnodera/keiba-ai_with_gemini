@@ -7,7 +7,12 @@ from pathlib import Path
 import pytest
 
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.ml.predictor import FEATURE_NAMES, QuantitativePredictor, build_feature_matrix
+from keiba_ai.ml.predictor import (
+    FEATURE_NAMES,
+    QuantitativePredictor,
+    build_feature_matrix,
+    finish_position_to_relevance,
+)
 from keiba_ai.ml.trainer import train_and_evaluate_from_races
 
 SAMPLE_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_entries.csv"
@@ -68,6 +73,27 @@ def test_time_split_trainer_and_model_persistence(tmp_path: Path) -> None:
 
     reloaded_predictor = QuantitativePredictor(model_path=model_file)
     assert reloaded_predictor.is_trained is True
+    assert reloaded_predictor.has_rank_model is True
+    assert Path(f"{model_file}.rank.txt").exists()
+    assert 0.0 <= metrics.val_ndcg_at_3 <= 1.0
+    assert 0.0 <= metrics.val_pure_ml_top1_accuracy <= 1.0
+    assert metrics.ensemble_rank_weight > 0.0
     assert len(reloaded_predictor.get_feature_importances()) == len(FEATURE_NAMES)
+    fund_probs, _ = reloaded_predictor.score_fundamental_probs(sample_entries)
+    assert float(fund_probs.sum()) == pytest.approx(1.0, abs=1e-5)
     scored = reloaded_predictor.score_race(sample_entries)
     assert sum(item.win_prob for item in scored) == pytest.approx(1.0, abs=1e-3)
+
+
+def test_relevance_grade_monotonicity() -> None:
+    """LambdaMART 着順関連度ラベルの単調減少特性を検証する。"""
+    assert (
+        finish_position_to_relevance(1)
+        > finish_position_to_relevance(2)
+        > finish_position_to_relevance(3)
+        > finish_position_to_relevance(4)
+        > finish_position_to_relevance(7)
+        > finish_position_to_relevance(12)
+        == 0
+    )
+    assert finish_position_to_relevance(None) == 0
