@@ -38,6 +38,7 @@ from keiba_ai.ml.exotic import compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races, train_and_evaluate_from_races
 from keiba_ai.pipeline import HybridKeibaPipeline
+from keiba_ai.schemas import ScoreMode
 from keiba_ai.web.server import DashboardApp, serve_dashboard
 
 _SUBCOMMANDS = {
@@ -106,7 +107,13 @@ def build_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument(
         "--enrich",
         action="store_true",
-        help="最小CSV取込・DuckDB過去走履歴による26特徴量の自動補完を実行してから推論する",
+        help="最小CSV取込・DuckDB過去走履歴による30特徴量の自動補完を実行してから推論する",
+    )
+    predict_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照・純粋ML単独）",
     )
 
     # train サブコマンド
@@ -178,6 +185,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="投資対象とする最小期待値（未指定時は設定値 KEIBA_MIN_EXPECTED_VALUE）",
     )
+    bt_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照・純粋ML単独）",
+    )
 
     # backtest-exotic サブコマンド
     bte_parser = subparsers.add_parser(
@@ -242,6 +255,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="1レースあたりの最大購入点数",
+    )
+    bte_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照・純粋ML単独）",
     )
 
     # walk-forward サブコマンド
@@ -621,7 +640,12 @@ def run_cli(argv: list[str] | None = None) -> str:
                 repo.ingest_csv(args.csv, allow_minimal=bool(args.enrich))
             if args.enrich:
                 DuckDBFeatureStore(repo).enrich_race_in_db(race_id=args.race_id)
-            pred_result = pipeline.run_race(race_id=args.race_id, dry_run=args.dry_run)
+            pred_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            pred_result = pipeline.run_race(
+                race_id=args.race_id,
+                dry_run=args.dry_run,
+                score_mode=pred_mode,
+            )
             return pred_result.model_dump_json(indent=2)
 
         if args.command == "train":
@@ -644,11 +668,13 @@ def run_cli(argv: list[str] | None = None) -> str:
             predictor = QuantitativePredictor(model_path=args.model_file)
             min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
             strategy_mode: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
+            bt_score_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
             report = run_backtest(
                 completed_races=completed,
                 predictor=predictor,
                 min_expected_value=min_ev,
                 strategy=strategy_mode,
+                score_mode=bt_score_mode,
             )
             return report.model_dump_json(indent=2)
 
@@ -663,6 +689,7 @@ def run_cli(argv: list[str] | None = None) -> str:
             predictor = QuantitativePredictor(model_path=args.model_file)
             min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
             exotic_strat: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
+            bte_score_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
             bet_types = [s.strip() for s in str(args.bet_types).split(",") if s.strip()]
             exotic_report = run_exotic_backtest(
                 completed_races=completed,
@@ -673,6 +700,7 @@ def run_cli(argv: list[str] | None = None) -> str:
                 strategy=exotic_strat,
                 max_bets_per_race=args.max_bets_per_race,
                 stern_gamma=args.stern_gamma,
+                score_mode=bte_score_mode,
             )
             return exotic_report.model_dump_json(indent=2)
 
