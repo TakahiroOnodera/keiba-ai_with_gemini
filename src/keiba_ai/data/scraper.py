@@ -8,20 +8,155 @@ from __future__ import annotations
 
 import re
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 
+from keiba_ai.data.kaggle_importer import parse_corner_outside_depths
 from keiba_ai.data.repository import normalize_column_name, normalize_running_style
-from keiba_ai.schemas import HorseEntry, RunningStyle
+from keiba_ai.ml.exotic import format_combination_key
+from keiba_ai.schemas import HorseEntry, RacePayoutRecord, RaceTelemetryRecord, RunningStyle
 
-_COURSE_PATTERN = re.compile(
-    r"((?:東京|中山|京都|阪神|中京|新潟|福島|小倉|札幌|函館)?[芝ダ障]\d{3,4}m)"
-)
-_COND_PATTERN = re.compile(r"馬場[:：]?\s*(良|稍重|稍|重|不良)")
+JRA_VENUE_MAP: dict[str, str] = {
+    "01": "札幌",
+    "02": "函館",
+    "03": "福島",
+    "04": "新潟",
+    "05": "東京",
+    "06": "中山",
+    "07": "中京",
+    "08": "京都",
+    "09": "阪神",
+    "10": "小倉",
+}
+
+_VENUE_NAME_PATTERN = re.compile(r"(東京|中山|京都|阪神|中京|新潟|福島|小倉|札幌|函館)")
+_FLEX_COURSE_PATTERN = re.compile(r"([芝ダ障])(?:芝|ダート|ダ|[右左直内外線襷\s・])*?(\d{3,4})\s*m")
+_COND_PATTERN = re.compile(r"(?:馬場|芝|ダート|ダ)\s*[:：]?\s*(良|稍重|稍|重|不良)")
 _BODY_WEIGHT_PATTERN = re.compile(r"(\d{3})\s*(?:\(([+-]?\d+)\))?")
 _RACE_TIME_PATTERN = re.compile(r"^(?:(\d+):)?(\d{1,2}(?:\.\d+)?)$")
+_LAP_SEQ_PATTERN = re.compile(r"\d{1,2}\.\d(?:\s*-\s*\d{1,2}\.\d){4,}")
+
+# 競走格コード (0..7) ごとのスピード指数クラス補正オフセット
+CLASS_SPEED_OFFSETS: dict[int, float] = {
+    0: -4.0,  # 新馬・未勝利
+    1: -2.0,  # 1勝クラス (500万下)
+    2: 0.0,  # 2勝クラス (1000万下・基準)
+    3: 1.5,  # 3勝クラス (1600万下)
+    4: 3.0,  # オープン・リステッド
+    5: 4.5,  # G3・重賞
+    6: 6.0,  # G2
+    7: 8.0,  # G1
+}
+
+_BET_TYPE_HORSES_COUNT: dict[str, int] = {
+    "単勝": 1,
+    "複勝": 1,
+    "枠連": 2,
+    "馬連": 2,
+    "ワイド": 2,
+    "馬単": 2,
+    "三連複": 3,
+    "三連単": 3,
+}
+
+
+class CrawlCircuitBreakerError(RuntimeError):
+    """対象サイトのレート制限 (429)・アクセス拒否 (403)・CAPTCHA 検知時に即座に停止する例外。"""
+
+
+def infer_race_class_code(meta_and_title: str) -> int:
+    """レース名・条件テキストから競走格コード (0:新馬/未勝利 〜 7:G1) を推定する。"""
+    txt = meta_and_title.upper()
+    if any(tok in txt for tok in ("(G1)", "（G1）", "(GI)", "（GI）", "GⅠ")):
+        return 7
+    if any(tok in txt for tok in ("(G2)", "（G2）", "(GII)", "（GII）", "GⅡ")):
+        return 6
+    if any(tok in txt for tok in ("(G3)", "（G3）", "(GIII)", "（GIII）", "GⅢ", "重賞")):
+        return 5
+    if any(tok in txt for tok in ("オープン", "OP", "リステッド", "(L)", "（L）")):
+        return 4
+    if "3勝" in txt or "1600万" in txt:
+        return 3
+    if "2勝" in txt or "1000万" in txt:
+        return 2
+    if "1勝" in txt or "500万" in txt:
+        return 1
+    if "未勝利" in txt or "新馬" in txt:
+        return 0
+    return 2
+
+
+def extract_normalized_course(
+    meta_text: str,
+    default_course: str = "芝2000m",
+    venue_hint: str = "",
+) -> tuple[str, int, bool]:
+    """条件テキストから正規化コース名（例: '東京芝1800m'）・距離(m)・障害フラグを抽出する。"""
+    is_obstacle = "障害" in meta_text or bool(re.search(r"障[芝ダ\d\s]", meta_text))
+    venue_match = _VENUE_NAME_PATTERN.search(meta_text)
+    venue = venue_hint or (venue_match.group(1) if venue_match else "")
+
+    c_match = _FLEX_COURSE_PATTERN.search(meta_text)
+    if c_match:
+        surf = c_match.group(1)
+        dist = int(c_match.group(2))
+        if surf == "障":
+            is_obstacle = True
+        return f"{venue}{surf}{dist}m", dist, is_obstacle
+
+    d_match = re.search(r"(\d{3,4})\s*m", default_course)
+    fallback_dist = int(d_match.group(1)) if d_match else 2000
+    course_str = (
+        f"{venue}{default_course}"
+        if (venue and not _VENUE_NAME_PATTERN.search(default_course))
+        else default_course
+    )
+    return course_str, fallback_dist, is_obstacle
+
+
+def parse_kaisai_dates_from_calendar_html(html_text: str) -> list[str]:
+    """月間カレンダー HTML から JRA 開催日 (YYYYMMDD) の昇順ユニーク一覧を抽出する。"""
+    dates: set[str] = set()
+    for m in re.finditer(r"kaisai_date=(\d{8})", html_text):
+        dates.add(m.group(1))
+    for m in re.finditer(r"/race/list/(\d{8})/?", html_text):
+        dates.add(m.group(1))
+    return sorted(dates)
+
+
+def normalize_jra_site_race_id(site_race_id: str, kaisai_date: str) -> str | None:
+    """サイト固有12桁ID (YYYY+場2+回2+日2+R2) を時系列正規化ID (YYYYMMDD+場2+R2) へ変換する。
+
+    地方競馬・海外競馬（場コード 01..10 以外）は自動的に None として除外する。
+    """
+    sid = site_race_id.strip()
+    kdt = kaisai_date.strip().replace("-", "")
+    if len(sid) != 12 or not sid.isdigit() or len(kdt) != 8 or not kdt.isdigit():
+        return None
+    venue_code = sid[4:6]
+    race_no = sid[10:12]
+    if venue_code not in JRA_VENUE_MAP:
+        return None
+    if not (1 <= int(race_no) <= 12):
+        return None
+    return f"{kdt}{venue_code}{race_no}"
+
+
+def parse_race_ids_from_list_html(html_text: str, kaisai_date: str) -> list[tuple[str, str]]:
+    """開催日レース一覧 HTML から JRA の (site_race_id, norm_race_id) ペア一覧を抽出する。"""
+    found: dict[str, str] = {}
+    candidates = [
+        *(m.group(1) for m in re.finditer(r"race_id=(\d{12})", html_text)),
+        *(m.group(1) for m in re.finditer(r"/race/(\d{12})/?", html_text)),
+    ]
+    for sid in candidates:
+        norm_id = normalize_jra_site_race_id(sid, kaisai_date)
+        if norm_id is not None and sid not in found:
+            found[sid] = norm_id
+    return sorted(found.items(), key=lambda pair: pair[1])
 
 
 def decode_race_html(raw_bytes: bytes) -> str:
@@ -42,53 +177,80 @@ class _ShutubaTableHTMLParser(HTMLParser):
         self.race_name: str = ""
         self.race_meta_texts: list[str] = []
         self.tables: list[list[list[str]]] = []
+        self.multiline_tables: list[list[list[str]]] = []
 
         self._in_race_name = False
+        self._in_data_intro = False
         self._in_race_meta = False
         self._in_table = False
         self._in_row = False
         self._in_cell = False
 
         self._current_table: list[list[str]] = []
+        self._current_ml_table: list[list[str]] = []
         self._current_row: list[str] = []
+        self._current_ml_row: list[str] = []
         self._current_cell_parts: list[str] = []
+        self._current_ml_cell_parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         cls_tokens = set(attr_map.get("class", "").split())
 
-        if tag in ("h1", "div", "span") and ("RaceName" in cls_tokens or "racename" in cls_tokens):
+        if tag == "div" and ("data_intro" in cls_tokens or "RaceList_Item02" in cls_tokens):
+            self._in_data_intro = True
+        if (
+            tag in ("h1", "div", "span") and ("RaceName" in cls_tokens or "racename" in cls_tokens)
+        ) or (tag == "h1" and self._in_data_intro):
             self._in_race_name = True
-        elif tag in ("div", "p", "span") and (
-            "RaceData01" in cls_tokens or "racedata" in cls_tokens
+        elif tag in ("div", "p", "span", "dd") and (
+            "RaceData01" in cls_tokens
+            or "RaceData02" in cls_tokens
+            or "racedata" in cls_tokens
+            or self._in_data_intro
         ):
             self._in_race_meta = True
         elif tag == "table":
             self._in_table = True
             self._current_table = []
+            self._current_ml_table = []
         elif tag == "tr" and self._in_table:
             self._in_row = True
             self._current_row = []
+            self._current_ml_row = []
         elif tag in ("th", "td") and self._in_row:
             self._in_cell = True
             self._current_cell_parts = []
+            self._current_ml_cell_parts = []
+        elif tag in ("br", "li", "div", "p", "ul") and self._in_cell:
+            self._current_ml_cell_parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
+        if tag == "div" and self._in_data_intro:
+            self._in_data_intro = False
         if tag in ("h1", "div", "span") and self._in_race_name:
             self._in_race_name = False
-        elif tag in ("div", "p", "span") and self._in_race_meta:
+        elif tag in ("div", "p", "span", "dd") and self._in_race_meta:
             self._in_race_meta = False
+        elif tag in ("li", "div", "p", "ul") and self._in_cell:
+            self._current_ml_cell_parts.append("\n")
         elif tag in ("th", "td") and self._in_cell:
             cell_text = re.sub(r"\s+", " ", "".join(self._current_cell_parts)).strip()
+            raw_ml = "".join(self._current_ml_cell_parts)
+            ml_lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in raw_ml.split("\n")]
+            ml_text = "\n".join(ln for ln in ml_lines if ln)
             self._current_row.append(cell_text)
+            self._current_ml_row.append(ml_text)
             self._in_cell = False
         elif tag == "tr" and self._in_row:
             if any(self._current_row):
                 self._current_table.append(self._current_row)
+                self._current_ml_table.append(self._current_ml_row)
             self._in_row = False
         elif tag == "table" and self._in_table:
             if self._current_table:
                 self.tables.append(self._current_table)
+                self.multiline_tables.append(self._current_ml_table)
             self._in_table = False
 
     def handle_data(self, data: str) -> None:
@@ -102,6 +264,7 @@ class _ShutubaTableHTMLParser(HTMLParser):
                 self.race_meta_texts.append(cleaned)
         if self._in_cell:
             self._current_cell_parts.append(data)
+            self._current_ml_cell_parts.append(data)
 
 
 def _extract_float(text: str, default: float) -> float:
@@ -122,9 +285,12 @@ def parse_shutuba_html(
 
     race_name = parser.race_name or default_race_name
     meta_joined = " ".join(parser.race_meta_texts) or html_text
-
-    course_match = _COURSE_PATTERN.search(meta_joined)
-    course = course_match.group(1) if course_match else default_course
+    venue_hint = JRA_VENUE_MAP.get(race_id[8:10], "") if len(race_id) == 12 else ""
+    course, _, _ = extract_normalized_course(
+        meta_joined,
+        default_course=default_course,
+        venue_hint=venue_hint,
+    )
 
     cond_match = _COND_PATTERN.search(meta_joined)
     raw_cond = cond_match.group(1) if cond_match else default_condition
@@ -269,8 +435,12 @@ def parse_race_result_html(
 
     race_name = parser.race_name or default_race_name
     meta_joined = " ".join(parser.race_meta_texts) or html_text
-    course_match = _COURSE_PATTERN.search(meta_joined)
-    course = course_match.group(1) if course_match else default_course
+    venue_hint = JRA_VENUE_MAP.get(race_id[8:10], "") if len(race_id) == 12 else ""
+    course, _, _ = extract_normalized_course(
+        meta_joined,
+        default_course=default_course,
+        venue_hint=venue_hint,
+    )
     cond_match = _COND_PATTERN.search(meta_joined)
     raw_cond = cond_match.group(1) if cond_match else default_condition
     track_condition = "稍重" if raw_cond == "稍" else raw_cond
@@ -441,6 +611,238 @@ def parse_race_result_html_file(html_path: Path, race_id: str) -> list[HorseEntr
     return parse_race_result_html(html_text=html_text, race_id=race_id)
 
 
+@dataclass(frozen=True)
+class ParsedFullRaceResult:
+    """クローラー用のゼロリーク分離済み確定結果（事前シェル出走表・事後テレメトリ・全7券種払戻）。"""
+
+    race_id: str
+    race_name: str
+    course: str
+    track_condition: str
+    is_obstacle: bool
+    race_class_code: int
+    distance_m: int
+    race_pace_diff: float | None
+    pre_race_entries: list[HorseEntry]
+    telemetry: list[RaceTelemetryRecord]
+    payouts: list[RacePayoutRecord]
+
+
+def _extract_lap_pace_and_outside_depths(
+    tables: list[list[list[str]]],
+) -> tuple[float | None, float | None, dict[int, int]]:
+    """ラップタイム表・コーナー通過順表から (後半3F, ペース差, 外回し深度) を抽出する。"""
+    race_last3f: float | None = None
+    race_pace_diff: float | None = None
+    outside_depths: dict[int, int] = {}
+
+    for table in tables:
+        for row in table:
+            joined = " ".join(row)
+            if race_pace_diff is None and (
+                "ラップ" in joined or "ペース" in joined or "-" in joined
+            ):
+                lap_match = _LAP_SEQ_PATTERN.search(joined)
+                if lap_match:
+                    laps = [float(x.strip()) for x in lap_match.group(0).split("-")]
+                    if len(laps) >= 5 and all(4.0 <= v <= 18.0 for v in laps):
+                        last3f = sum(laps[-3:])
+                        # 奇数100m距離（初手100m ≒ 7.0秒）は先頭3区間=500mのため 1.2倍で600m換算
+                        first3f = sum(laps[:3]) * 1.2 if (4.0 < laps[0] < 9.5) else sum(laps[:3])
+                        race_last3f = round(last3f, 2)
+                        race_pace_diff = round(first3f - last3f, 3)
+
+            if len(row) >= 2 and any(k in row[0] for k in ("3コーナー", "4コーナー", "3角", "4角")):
+                parsed_d = parse_corner_outside_depths(row[1])
+                for h_num, depth in parsed_d.items():
+                    outside_depths[h_num] = max(outside_depths.get(h_num, 0), depth)
+
+    return race_last3f, race_pace_diff, outside_depths
+
+
+def parse_race_payouts_from_multiline_tables(
+    multiline_tables: list[list[list[str]]],
+    race_id: str,
+) -> list[RacePayoutRecord]:
+    """複数行セル保持テーブル群から JRA 全券種（複勝・ワイド複数行対応）払戻を抽出する。"""
+    deduped: dict[tuple[str, str], RacePayoutRecord] = {}
+    for table in multiline_tables:
+        for row in table:
+            if len(row) < 3:
+                continue
+            bet_label = row[0].replace(" ", "").strip()
+            if bet_label == "3連複":
+                bet_label = "三連複"
+            elif bet_label == "3連単":
+                bet_label = "三連単"
+            if bet_label not in _BET_TYPE_HORSES_COUNT:
+                continue
+
+            k_horses = _BET_TYPE_HORSES_COUNT[bet_label]
+            combo_cell = row[1]
+            payout_cell = row[2]
+            pop_cell = row[3] if len(row) >= 4 else ""
+
+            payout_vals: list[int] = []
+            for line in payout_cell.split("\n"):
+                m_yen = re.search(r"(\d[\d,]*)", line)
+                if m_yen:
+                    val = int(m_yen.group(1).replace(",", ""))
+                    if val >= 100:
+                        payout_vals.append(val)
+            if not payout_vals:
+                continue
+
+            pop_vals: list[int | None] = []
+            for line in pop_cell.split("\n"):
+                m_pop = re.search(r"(\d+)", line)
+                pop_vals.append(int(m_pop.group(1)) if m_pop else None)
+            while len(pop_vals) < len(payout_vals):
+                pop_vals.append(None)
+
+            combo_lines = [ln.strip() for ln in combo_cell.split("\n") if ln.strip()]
+            line_num_lists = [
+                [int(x) for x in re.findall(r"\d+", ln) if 1 <= int(x) <= 18] for ln in combo_lines
+            ]
+
+            slot_combos: list[list[int]] = []
+            if len(line_num_lists) == len(payout_vals) and all(
+                len(nums) == k_horses for nums in line_num_lists
+            ):
+                slot_combos = line_num_lists
+            else:
+                flat_nums = [int(x) for x in re.findall(r"\d+", combo_cell) if 1 <= int(x) <= 18]
+                if len(flat_nums) == len(payout_vals) * k_horses:
+                    slot_combos = [
+                        flat_nums[i * k_horses : (i + 1) * k_horses]
+                        for i in range(len(payout_vals))
+                    ]
+
+            for nums, yen_val, pop_val in zip(slot_combos, payout_vals, pop_vals, strict=False):
+                if bet_label != "枠連" and len(set(nums)) != k_horses:
+                    continue
+                combo_key = format_combination_key(bet_label, nums)
+                deduped[(bet_label, combo_key)] = RacePayoutRecord(
+                    race_id=race_id,
+                    bet_type=bet_label,
+                    combination=combo_key,
+                    payout_yen=yen_val,
+                    popularity=pop_val if (pop_val is not None and pop_val >= 1) else None,
+                )
+    return sorted(deduped.values(), key=lambda r: (r.bet_type, r.combination))
+
+
+def parse_full_race_result_html(
+    html_text: str,
+    race_id: str,
+    site_race_id: str | None = None,
+) -> ParsedFullRaceResult:
+    """確定結果 HTML から事前特徴量シェル・クラス補正テレメトリ・全券種払戻を抽出する。"""
+    parser = _ShutubaTableHTMLParser()
+    parser.feed(html_text)
+
+    race_name = parser.race_name or "取得確定レース"
+    meta_joined = " ".join([race_name, *parser.race_meta_texts]) or html_text
+    venue_code = (
+        site_race_id[4:6]
+        if (site_race_id and len(site_race_id) == 12)
+        else (race_id[8:10] if len(race_id) == 12 else "")
+    )
+    venue_hint = JRA_VENUE_MAP.get(venue_code, "")
+    course, distance_m, is_obstacle = extract_normalized_course(
+        meta_joined,
+        default_course="芝2000m",
+        venue_hint=venue_hint,
+    )
+    cond_match = _COND_PATTERN.search(meta_joined)
+    raw_cond = cond_match.group(1) if cond_match else "良"
+    track_condition = "稍重" if raw_cond == "稍" else raw_cond
+    class_code = infer_race_class_code(meta_joined)
+    class_offset = CLASS_SPEED_OFFSETS.get(class_code, 0.0)
+
+    if is_obstacle:
+        return ParsedFullRaceResult(
+            race_id=race_id,
+            race_name=race_name,
+            course=course,
+            track_condition=track_condition,
+            is_obstacle=True,
+            race_class_code=class_code,
+            distance_m=distance_m,
+            race_pace_diff=None,
+            pre_race_entries=[],
+            telemetry=[],
+            payouts=[],
+        )
+
+    realized_entries = parse_race_result_html(
+        html_text=html_text,
+        race_id=race_id,
+        default_race_name=race_name,
+        default_course=course,
+        default_condition=track_condition,
+    )
+    lap_last3f, race_pace_diff, outside_depths = _extract_lap_pace_and_outside_depths(parser.tables)
+    payouts = parse_race_payouts_from_multiline_tables(parser.multiline_tables, race_id=race_id)
+
+    pre_race_shells: list[HorseEntry] = []
+    telemetry_rows: list[RaceTelemetryRecord] = []
+
+    for real_e in realized_entries:
+        # 学習リーク防止のため race_entries 用シェルには当該走のタイム・上がりを入れず初期値とする
+        pre_race_shells.append(
+            real_e.model_copy(
+                update={
+                    "course": course,
+                    "track_condition": track_condition,
+                    "speed_index": 88.0,
+                    "last_3f_avg": 35.5,
+                    "running_style": RunningStyle.STALK,
+                    "closing_kick_index": 0.0,
+                    "corner_gain_index": 0.0,
+                    "prev_outside_loss": 0.0,
+                }
+            )
+        )
+        adj_speed = round(min(max(real_e.speed_index + class_offset, 50.0), 135.0), 2)
+        closing_kick = (
+            round(min(max(lap_last3f - real_e.last_3f_avg, -5.0), 5.0), 3)
+            if lap_last3f is not None
+            else real_e.closing_kick_index
+        )
+        out_loss = float(outside_depths.get(real_e.horse_number, 0))
+        telemetry_rows.append(
+            RaceTelemetryRecord(
+                race_id=race_id,
+                horse_number=real_e.horse_number,
+                horse_name=real_e.horse_name,
+                realized_speed_fig=adj_speed,
+                realized_last3f=real_e.last_3f_avg,
+                realized_closing_kick=closing_kick,
+                realized_corner_gain=real_e.corner_gain_index,
+                realized_outside_loss=out_loss,
+                realized_style=real_e.running_style,
+                race_pace_diff=race_pace_diff,
+                race_class_code=class_code,
+                distance_m=distance_m,
+            )
+        )
+
+    return ParsedFullRaceResult(
+        race_id=race_id,
+        race_name=race_name,
+        course=course,
+        track_condition=track_condition,
+        is_obstacle=False,
+        race_class_code=class_code,
+        distance_m=distance_m,
+        race_pace_diff=race_pace_diff,
+        pre_race_entries=pre_race_shells,
+        telemetry=telemetry_rows,
+        payouts=payouts,
+    )
+
+
 class RateLimitedHtmlFetcher:
     """対象サーバーへの負荷を抑える最小リクエスト間隔保証付きの HTML フェッチャー。"""
 
@@ -459,8 +861,8 @@ class RateLimitedHtmlFetcher:
         self._user_agent = user_agent
         self._last_request_ts: float = 0.0
 
-    def fetch_and_parse(self, url: str, race_id: str) -> list[HorseEntry]:
-        """レート制限を遵守して URL から出馬表 HTML を取得・パースする。"""
+    def fetch_html_text(self, url: str) -> str:
+        """レート制限とサーキットブレーカー（403/429即時停止）を遵守して HTML を取得する。"""
         if not url.startswith(("https://", "http://")):
             raise ValueError("URL は http:// または https:// スキームのみ許可されています。")
 
@@ -469,26 +871,40 @@ class RateLimitedHtmlFetcher:
             time.sleep(self._min_interval_sec - elapsed)
 
         req = urllib.request.Request(url, headers={"User-Agent": self._user_agent})  # noqa: S310
-        with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:  # noqa: S310
-            raw_bytes = resp.read()
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:  # noqa: S310
+                status_code = getattr(resp, "status", 200)
+                raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            self._last_request_ts = time.monotonic()
+            if exc.code in (403, 429, 451, 503):
+                msg = f"HTTP {exc.code} を検知したため取得を安全停止しました ({url})"
+                raise CrawlCircuitBreakerError(msg) from exc
+            raise
         self._last_request_ts = time.monotonic()
 
+        if status_code in (403, 429, 451):
+            raise CrawlCircuitBreakerError(
+                f"HTTP {status_code} を検知したため取得を安全停止しました ({url})"
+            )
+
         html_text = decode_race_html(raw_bytes)
+        lowered = html_text.lower()
+        if any(
+            tok in lowered
+            for tok in ("cf-turnstile", "g-recaptcha", "hcaptcha", "verify you are human")
+        ):
+            raise CrawlCircuitBreakerError(
+                f"ボット検証・アクセス制限画面を検知したため即時安全停止しました ({url})"
+            )
+        return html_text
+
+    def fetch_and_parse(self, url: str, race_id: str) -> list[HorseEntry]:
+        """レート制限を遵守して URL から出馬表 HTML を取得・パースする。"""
+        html_text = self.fetch_html_text(url)
         return parse_shutuba_html(html_text=html_text, race_id=race_id)
 
     def fetch_and_parse_result(self, url: str, race_id: str) -> list[HorseEntry]:
         """レート制限を遵守して URL から確定レース結果 HTML を取得・パースする。"""
-        if not url.startswith(("https://", "http://")):
-            raise ValueError("URL は http:// または https:// スキームのみ許可されています。")
-
-        elapsed = time.monotonic() - self._last_request_ts
-        if self._last_request_ts > 0.0 and elapsed < self._min_interval_sec:
-            time.sleep(self._min_interval_sec - elapsed)
-
-        req = urllib.request.Request(url, headers={"User-Agent": self._user_agent})  # noqa: S310
-        with urllib.request.urlopen(req, timeout=self._timeout_sec) as resp:  # noqa: S310
-            raw_bytes = resp.read()
-        self._last_request_ts = time.monotonic()
-
-        html_text = decode_race_html(raw_bytes)
+        html_text = self.fetch_html_text(url)
         return parse_race_result_html(html_text=html_text, race_id=race_id)

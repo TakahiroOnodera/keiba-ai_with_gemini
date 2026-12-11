@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**DuckDB ローカル特徴量ストア（過去走特徴量・自動補完 & 確定結果HTML還流）**・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.1.0`）。
+30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.2.0`）。
 
 ## アーキテクチャ概要
 
@@ -9,7 +9,7 @@
 1. **データ基盤・Kaggle 4テーブル統合 / HTML 取得層 (`src/keiba_ai/data/`)**
    - **Kaggle JRA 4テーブル統合 & ゼロリーク特徴量 ETL (`kaggle_importer.py`)**: `kagglehub` を用いて公開 JRA データセット（`takamotoki/jra-horse-racing-dataset`）の **①レース結果 (`race_result.csv`)・②公式確定払戻 (`odds.csv`)・③ラップタイム (`laptime.csv`)・④コーナー通過順隊列 (`corner_passing_order.csv`)** を時系列正規化 `race_id` で自動突合。奇数100m距離（1700m/2500m等）の初手1F補正による600m換算ペース差や JRA 隊列記号 `(*a,b,c)` からの外回し並走ロス深度を抽出し、DuckDB ウィンドウ関数（`PRECEDING` / `LAG`）により当該レース情報を一切リークさせず26次元相当の過去走特徴量を高速生成
    - **日本語・英語 CSV 自動正規化 & スレッドセーフ DuckDB (`repository.py`)**: 出走表（`race_entries`）および公式確定払戻（`race_payouts`）を **Pydantic v2** で検証し、`RLock` + カーソル分離によりマルチスレッド環境でも安全に **DuckDB** へ冪等格納
-   - **出馬表・確定レース結果 HTML パーサー & DuckDB 過去走特徴量ストア自動補完 (`scraper.py`, `feature_store.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および枠番・馬体重増減 `492(+2)` 抽出に加え、**レース後の確定着順・単勝オッズ・全7券種払戻金 HTML 取込（`import-result-html`）** に対応。指数列を持たない生出馬表 HTML や最小4列 CSV（`race_id,馬番,馬名,オッズ`）を取り込む際、当該レースより前（`race_id < target`）の DuckDB 過去走・騎手履歴から **30次元特徴量（実績指数・休養日数・芝ダ/距離/開催場適性・展開耐性・外回しロス・経験ベイズ騎手勝率）を手作業ゼロで自動ルックアップ補完**
+   - **2021年8月以降の JRA 過去全レース再開対応クローラー & ゼロリーク特徴量ストア (`crawler.py`, `scraper.py`, `feature_store.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および `<br>` / `<ul><li>` 複数行払戻（複勝・ワイド・同着を含む全7券種）・ラップ・コーナー外回し深度抽出に対応。3階層チェックポイント（月・開催日・レース単位）とサーキットブレーカーを備えた `crawl-history` により、2021年8月〜現在までの確定レースをサーバー負荷を抑えて段階収集し、事後実績テレメトリ（`race_telemetry`）と事前特徴量（`race_entries`）を分離保存することでターゲットリークなしで現役馬の30次元特徴量と再学習用DBを自動更新
 2. **定量予測・デュアル推論（Pure ML / Benter）・Stern 補正連勝式確率層 (`src/keiba_ai/ml/`)**
    - **30次元 LightGBM Binary × LambdaMART アンサンブル + デュアル確率較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から完全除外した **30次元特徴量**（スピード・上がり・対レース上がり優位・ハイ/スローペース耐性・3角進出度・前走外回しロス・芝/ダ区分・馬場含水悪化度・小回り/大箱コース形状・小回り内枠×先行バイアス）を用い、①1着特化の二値分類モデルと ②全着順序列から学習する **LambdaMART (`lambdarank`) モデル** を並列学習。検証データ非接触の較正分割にて、(1) Plackett-Luce 上位3着順序尤度重み $(w_{\text{bin}}, w_{\text{rank}})$、(2) **オッズ完全非参照の Pure ML 単独温度係数 `pure_logit_scale` & `pure_stern_gamma`**、(3) Benter (1994) 市場統合重み $(\alpha, \beta)$ & **Stern (1990) 減衰係数 $\gamma$** を最尤推定。前日オッズ未確定時や穴馬発掘に強い **Pure ML モード (`--score-mode pure`)** と確定オッズ統合 **Benter モード (`--score-mode benter`)** を自在に切替でき、`市場人気順 - 純粋ML順位`（`rank_divergence`）から大衆過小評価の穴馬シグナルを自動抽出
    - **Stern / Harville 連勝式テンソルエンジン & ダッチング配分 (`exotic.py`)**: NumPy 3次元テンソル演算により複勝（JRA 出走頭数別 2/3着払い準拠）・馬単・馬連・ワイド・三連複・三連単の理論的中確率および単勝オッズ由来の推定市場オッズ・合成期待値（Estimated EV）を一括算出し、100円単位の均等払戻配分を計算
@@ -52,10 +52,11 @@ keiba-ai_with_gemini/
 │   ├── schemas.py                        # Pydantic v2 ドメインモデル定義（配分比率100%自動正規化）
 │   ├── pipeline.py                       # ハイブリッド推論オーケストレーター
 │   ├── data/
+│   │   ├── crawler.py                    # 2021年8月〜現在 JRA過去全レース再開対応・レート制限クローラー
 │   │   ├── feature_store.py              # DuckDB ポイント・イン・タイム特徴量自動補完ストア
 │   │   ├── kaggle_importer.py            # Kaggle JRA 4テーブル統合（結果・払戻・ラップ・通過順）ETL
-│   │   ├── repository.py                 # DuckDB 出走表・確定払戻スレッドセーフリポジトリ
-│   │   └── scraper.py                    # 出馬表 & 確定結果・払戻金 HTML パーサー & レート制限フェッチャー
+│   │   ├── repository.py                 # DuckDB 出走表・払戻・テレメトリ・チェックポイントリポジトリ
+│   │   └── scraper.py                    # 出馬表 & 全券種払戻・ラップ・隊列 HTML パーサー
 │   ├── ml/
 │   │   ├── predictor.py                  # 30次元展開・開催場統合特徴量生成・アンサンブル推論器
 │   │   ├── trainer.py                    # 時系列分割 + Plackett-Luce / Benter / Stern 3段階最尤較正トレーナー
@@ -65,7 +66,7 @@ keiba-ai_with_gemini/
 │   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (32 tests)
+└── tests/                                # ユニット・統合テストスイート (35 tests)
 ```
 
 ## セットアップ手順
@@ -113,7 +114,11 @@ python -m venv .venv
 # 生出馬表 HTML（または --url）を DuckDB 過去走履歴で30特徴量自動補完しながら取込
 .\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
 
-# レース確定後の結果・払戻金 HTML（または --url）を DuckDB へ還流し、次回以降の過去走特徴量ストアを更新
+# 2021年8月以降の JRA 過去全レースをレート制限・チェックポイント再開対応で段階取得（何度でも中断箇所から再開可能）
+.\.venv\Scripts\python.exe -m keiba_ai crawl-history --start-date 2021-08-01 --max-races 100 --interval 2.5
+.\.venv\Scripts\python.exe -m keiba_ai crawl-status
+
+# レース確定後の結果・払戻金 HTML（または --url）を単発で DuckDB へ還流
 .\.venv\Scripts\python.exe -m keiba_ai import-result-html --html data/sample/sample_race_result.html --race-id 202612280611
 
 # 馬番・馬名・騎手・オッズのみの最小 CSV でも過去走30特徴量を自動補完して即推論（--score-mode pure でオッズ完全非参照推論）

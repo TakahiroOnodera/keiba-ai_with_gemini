@@ -15,7 +15,13 @@ from typing import Any
 
 import duckdb
 
-from keiba_ai.schemas import HorseEntry, RacePayoutRecord, RunningStyle
+from keiba_ai.schemas import (
+    CrawlProgressSummary,
+    HorseEntry,
+    RacePayoutRecord,
+    RaceTelemetryRecord,
+    RunningStyle,
+)
 
 _MINIMAL_REQUIRED_COLUMNS = (
     "race_id",
@@ -226,6 +232,37 @@ class RaceDataRepository:
                 payout_yen INTEGER NOT NULL,
                 popularity INTEGER,
                 PRIMARY KEY (race_id, bet_type, combination)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS race_telemetry (
+                race_id VARCHAR NOT NULL,
+                horse_number INTEGER NOT NULL,
+                horse_name VARCHAR NOT NULL,
+                realized_speed_fig DOUBLE NOT NULL,
+                realized_last3f DOUBLE NOT NULL,
+                realized_closing_kick DOUBLE DEFAULT 0.0,
+                realized_corner_gain DOUBLE DEFAULT 0.0,
+                realized_outside_loss DOUBLE DEFAULT 0.0,
+                realized_style VARCHAR NOT NULL,
+                race_pace_diff DOUBLE,
+                race_class_code INTEGER DEFAULT 2,
+                distance_m INTEGER DEFAULT 1800,
+                PRIMARY KEY (race_id, horse_number)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS crawl_checkpoints (
+                site_race_id VARCHAR PRIMARY KEY,
+                norm_race_id VARCHAR NOT NULL,
+                kaisai_date VARCHAR NOT NULL,
+                status VARCHAR NOT NULL,
+                error_message VARCHAR DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
@@ -703,6 +740,7 @@ class RaceDataRepository:
                             re.horse_name,
                             re.race_id,
                             re.course,
+                            re.jockey_name,
                             re.speed_index,
                             re.last_3f_avg,
                             re.running_style,
@@ -715,6 +753,15 @@ class RaceDataRepository:
                             re.slow_pace_aptitude,
                             re.corner_gain_index,
                             re.prev_outside_loss,
+                            rt.realized_speed_fig,
+                            rt.realized_last3f,
+                            rt.realized_closing_kick,
+                            rt.realized_corner_gain,
+                            rt.realized_outside_loss,
+                            rt.realized_style,
+                            rt.race_pace_diff,
+                            rt.race_class_code,
+                            rt.distance_m,
                             rs.head_count,
                             ROW_NUMBER() OVER (
                                 PARTITION BY re.horse_name
@@ -722,6 +769,8 @@ class RaceDataRepository:
                             ) AS rn
                         FROM race_entries re
                         INNER JOIN race_sizes rs ON re.race_id = rs.race_id
+                        LEFT JOIN race_telemetry rt
+                            ON re.race_id = rt.race_id AND re.horse_number = rt.horse_number
                         WHERE re.race_id < ?
                           AND re.finish_position IS NOT NULL
                           AND re.horse_name IN ({placeholders})
@@ -789,6 +838,172 @@ class RaceDataRepository:
                 cur.close()
 
         return {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+
+    def ingest_telemetry(self, records: list[RaceTelemetryRecord]) -> int:
+        """確定レースの実績テレメトリを事前特徴量とは分離して冪等保存する（スレッドセーフ）。"""
+        if not records:
+            return 0
+        race_ids = sorted({r.race_id for r in records})
+        deduped = {(r.race_id, r.horse_number): r for r in records}
+        params = [
+            (
+                r.race_id,
+                r.horse_number,
+                r.horse_name,
+                r.realized_speed_fig,
+                r.realized_last3f,
+                r.realized_closing_kick,
+                r.realized_corner_gain,
+                r.realized_outside_loss,
+                r.realized_style.value,
+                r.race_pace_diff,
+                r.race_class_code,
+                r.distance_m,
+            )
+            for r in deduped.values()
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                for rid in race_ids:
+                    cur.execute("DELETE FROM race_telemetry WHERE race_id = ?", [rid])
+                cur.executemany(
+                    """
+                    INSERT INTO race_telemetry (
+                        race_id, horse_number, horse_name,
+                        realized_speed_fig, realized_last3f, realized_closing_kick,
+                        realized_corner_gain, realized_outside_loss, realized_style,
+                        race_pace_diff, race_class_code, distance_m
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+            finally:
+                cur.close()
+        return len(params)
+
+    def record_crawl_checkpoint(
+        self,
+        site_race_id: str,
+        norm_race_id: str,
+        kaisai_date: str,
+        status: str,
+        error_message: str = "",
+    ) -> None:
+        """過去レースクローラーの取得チェックポイントを冪等記録する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO crawl_checkpoints
+                        (site_race_id, norm_race_id, kaisai_date, status, error_message, updated_at)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    """,
+                    [site_race_id, norm_race_id, kaisai_date, status, error_message[:500]],
+                )
+            finally:
+                cur.close()
+
+    def get_completed_checkpoint_ids(self) -> set[str]:
+        """取得完了または障害除外済みの site_race_id 集合を返す。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT site_race_id
+                    FROM crawl_checkpoints
+                    WHERE status IN ('done', 'skipped_obstacle')
+                    """
+                ).fetchall()
+            finally:
+                cur.close()
+        return {str(r[0]) for r in rows}
+
+    def get_existing_completed_norm_race_ids(self) -> set[str]:
+        """すでに DB 内に確定結果が存在する正規化 race_id 集合を返す。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT DISTINCT race_id
+                    FROM race_entries
+                    WHERE finish_position IS NOT NULL
+                    """
+                ).fetchall()
+            finally:
+                cur.close()
+        return {str(r[0]) for r in rows}
+
+    def get_crawl_progress_summary(self) -> CrawlProgressSummary:
+        """DB 内の確定レース年別カバレッジおよびクローラー進捗を集計する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                agg = cur.execute(
+                    """
+                    SELECT
+                        COUNT(DISTINCT race_id),
+                        MIN(race_id),
+                        MAX(race_id)
+                    FROM race_entries
+                    WHERE finish_position IS NOT NULL
+                    """
+                ).fetchone()
+                year_rows = cur.execute(
+                    """
+                    SELECT SUBSTR(race_id, 1, 4) AS yr, COUNT(DISTINCT race_id)
+                    FROM race_entries
+                    WHERE finish_position IS NOT NULL
+                      AND LENGTH(race_id) >= 8
+                    GROUP BY yr
+                    ORDER BY yr ASC
+                    """
+                ).fetchall()
+                cp_rows = cur.execute(
+                    """
+                    SELECT status, COUNT(*), MAX(kaisai_date)
+                    FROM crawl_checkpoints
+                    WHERE site_race_id NOT LIKE 'DAY:%'
+                      AND site_race_id NOT LIKE 'MONTH:%'
+                    GROUP BY status
+                    """
+                ).fetchall()
+            finally:
+                cur.close()
+
+        total_completed = int(agg[0]) if agg and agg[0] is not None else 0
+        min_rid = str(agg[1]) if agg and agg[1] is not None else None
+        max_rid = str(agg[2]) if agg and agg[2] is not None else None
+        by_year = {str(r[0]): int(r[1]) for r in year_rows if str(r[0]).isdigit()}
+
+        done_cnt = 0
+        skip_obs_cnt = 0
+        fail_cnt = 0
+        latest_dt: str | None = None
+        for status_val, cnt_val, max_dt in cp_rows:
+            st = str(status_val)
+            if st == "done":
+                done_cnt = int(cnt_val)
+                if max_dt is not None:
+                    latest_dt = str(max_dt)
+            elif st == "skipped_obstacle":
+                skip_obs_cnt = int(cnt_val)
+            elif st == "failed":
+                fail_cnt = int(cnt_val)
+
+        return CrawlProgressSummary(
+            db_total_completed_races=total_completed,
+            db_min_race_id=min_rid,
+            db_max_race_id=max_rid,
+            crawled_done_count=done_cnt,
+            crawled_skipped_obstacle_count=skip_obs_cnt,
+            crawled_failed_count=fail_cnt,
+            latest_crawled_date=latest_dt,
+            by_year=by_year,
+        )
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""

@@ -62,7 +62,10 @@ def _as_int(val: object, default: int) -> int:
 
 
 def _estimate_realized_speed(history_row: dict[str, object]) -> float:
-    """過去走の事前指数と確定着順パーセンタイルから当該走の実績スピード指数を事後更新推定する。"""
+    """テレメトリ実績指数があれば優先使用し、無ければ事前指数と確定着順から事後更新推定する。"""
+    exact_fig = history_row.get("realized_speed_fig")
+    if exact_fig is not None and exact_fig != "":
+        return min(max(_as_float(exact_fig, 88.0), 50.0), 135.0)
     pre_speed = _as_float(history_row.get("speed_index"), 88.0)
     pos = _as_int(history_row.get("finish_position"), 8)
     head_count = max(_as_int(history_row.get("head_count"), 14), pos, 2)
@@ -154,13 +157,24 @@ class DuckDBFeatureStore:
                 if overwrite_core_stats or is_placeholder_speed:
                     updates["speed_index"] = round(_weighted_recent_mean(realized_figs), 2)
 
-                    raw_3fs = [_as_float(r.get("last_3f_avg"), 35.5) for r in recent_5]
+                    raw_3fs = [
+                        _as_float(
+                            r.get("realized_last3f")
+                            if r.get("realized_last3f") is not None
+                            else r.get("last_3f_avg"),
+                            35.5,
+                        )
+                        for r in recent_5
+                    ]
                     updates["last_3f_avg"] = round(
                         min(max(_weighted_recent_mean(raw_3fs), 31.0), 44.5),
                         2,
                     )
 
-                    styles = [str(r.get("running_style") or "stalk") for r in recent_5]
+                    styles = [
+                        str(r.get("realized_style") or r.get("running_style") or "stalk")
+                        for r in recent_5
+                    ]
                     top_style_str = Counter(styles).most_common(1)[0][0]
                     if top_style_str in ("escape", "lead", "stalk", "closer"):
                         updates["running_style"] = RunningStyle(top_style_str)
@@ -207,22 +221,63 @@ class DuckDBFeatureStore:
                         _weighted_recent_mean(same_dist_figs), 3
                     )
 
-                # 展開・ラップ・コーナー隊列特徴量の自動引き継ぎ
-                carry_fields = (
-                    "closing_kick_index",
-                    "high_pace_aptitude",
-                    "slow_pace_aptitude",
-                    "corner_gain_index",
-                )
-                for field_name in carry_fields:
-                    curr_val = float(getattr(entry, field_name))
-                    if overwrite_core_stats or abs(curr_val) < 1e-6:
-                        hist_vals = [_as_float(r.get(field_name), 0.0) for r in recent_5]
-                        updates[field_name] = round(_weighted_recent_mean(hist_vals), 4)
+                # 展開・ラップ・コーナー隊列特徴量の自動引き継ぎ（実績テレメトリ優先）
+                if overwrite_core_stats or abs(entry.closing_kick_index) < 1e-6:
+                    kick_vals = [
+                        _as_float(
+                            r.get("realized_closing_kick")
+                            if r.get("realized_closing_kick") is not None
+                            else r.get("closing_kick_index"),
+                            0.0,
+                        )
+                        for r in recent_5
+                    ]
+                    updates["closing_kick_index"] = round(_weighted_recent_mean(kick_vals), 4)
+
+                if overwrite_core_stats or abs(entry.corner_gain_index) < 1e-6:
+                    gain_vals = [
+                        _as_float(
+                            r.get("realized_corner_gain")
+                            if r.get("realized_corner_gain") is not None
+                            else r.get("corner_gain_index"),
+                            0.0,
+                        )
+                        for r in recent_5
+                    ]
+                    updates["corner_gain_index"] = round(_weighted_recent_mean(gain_vals), 4)
+
+                if overwrite_core_stats or abs(entry.high_pace_aptitude) < 1e-6:
+                    hp_vals = [
+                        _estimate_realized_speed(r) - 90.0
+                        if (
+                            r.get("race_pace_diff") is not None
+                            and _as_float(r.get("race_pace_diff"), 0.0) <= -0.8
+                        )
+                        else _as_float(r.get("high_pace_aptitude"), 0.0)
+                        for r in recent_5
+                    ]
+                    updates["high_pace_aptitude"] = round(_weighted_recent_mean(hp_vals), 4)
+
+                if overwrite_core_stats or abs(entry.slow_pace_aptitude) < 1e-6:
+                    sp_vals = [
+                        _estimate_realized_speed(r) - 90.0
+                        if (
+                            r.get("race_pace_diff") is not None
+                            and _as_float(r.get("race_pace_diff"), 0.0) >= 0.8
+                        )
+                        else _as_float(r.get("slow_pace_aptitude"), 0.0)
+                        for r in recent_5
+                    ]
+                    updates["slow_pace_aptitude"] = round(_weighted_recent_mean(sp_vals), 4)
 
                 if overwrite_core_stats or abs(entry.prev_outside_loss) < 1e-6:
+                    raw_out_loss = (
+                        latest.get("realized_outside_loss")
+                        if latest.get("realized_outside_loss") is not None
+                        else latest.get("prev_outside_loss")
+                    )
                     updates["prev_outside_loss"] = round(
-                        max(_as_float(latest.get("prev_outside_loss"), 0.0), 0.0),
+                        max(_as_float(raw_out_loss, 0.0), 0.0),
                         2,
                     )
 
