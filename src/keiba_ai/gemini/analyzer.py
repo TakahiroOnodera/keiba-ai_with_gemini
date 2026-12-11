@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import time
-from typing import Protocol
+from typing import Any, Protocol
 
 from google import genai
 
@@ -17,6 +17,7 @@ from keiba_ai.schemas import (
     HorseEntry,
     InvestmentDecision,
     RaceStrategyReport,
+    RecommendedTicket,
     ScoredHorse,
 )
 
@@ -40,37 +41,111 @@ class DecisionsResourceProtocol(Protocol):
     def create(self, **kwargs: object) -> object: ...
 
 
+def compute_playable_max_ev(
+    scored_horses: list[ScoredHorse],
+    exotic_candidates: list[ExoticTicketCandidate] | None = None,
+    max_odds: float = 40.0,
+    min_win_prob: float = 0.04,
+) -> float:
+    """流動性・的中率境界を満たす現実的な買い目候補の中から最大期待値（EV）を算出する。"""
+    playable_win_evs = [
+        s.expected_value for s in scored_horses if s.odds <= max_odds and s.win_prob >= min_win_prob
+    ]
+    exotic_evs = [
+        float(c.expected_value if c.expected_value is not None else (c.estimated_ev or 0.0))
+        for c in (exotic_candidates or [])
+        if c.hit_prob >= 0.018
+    ]
+    return max([*playable_win_evs, *exotic_evs], default=0.0)
+
+
+def sanitize_strategy_report(
+    report: RaceStrategyReport,
+    entries: list[HorseEntry],
+    scored_horses: list[ScoredHorse],
+) -> RaceStrategyReport:
+    """実在馬番との整合性を保証し、万一の幻覚馬番を除外した上で配分合計 100% に再正規化する。"""
+    valid_nums = {e.horse_number for e in entries}
+    if not valid_nums:
+        return report
+
+    top_pick = report.top_pick_horse_number
+    if top_pick not in valid_nums:
+        top_pick = scored_horses[0].horse_number if scored_horses else min(valid_nums)
+
+    clean_value_picks = [n for n in report.value_pick_horse_numbers if n in valid_nums]
+    clean_tickets: list[RecommendedTicket] = [
+        t
+        for t in report.tickets
+        if t.horse_numbers and all(num in valid_nums for num in t.horse_numbers)
+    ]
+    if not clean_tickets and report.tickets:
+        clean_tickets = [
+            RecommendedTicket(
+                bet_type="単勝",
+                horse_numbers=[top_pick],
+                allocation_pct=100,
+                rationale="定量期待値最上位馬へのフォールバック配分",
+            )
+        ]
+
+    return RaceStrategyReport.model_validate(
+        {
+            "race_id": report.race_id,
+            "pace_analysis": report.pace_analysis,
+            "top_pick_horse_number": top_pick,
+            "value_pick_horse_numbers": clean_value_picks,
+            "risk_factors": report.risk_factors,
+            "tickets": [t.model_dump() for t in clean_tickets],
+        }
+    )
+
+
 def format_race_context(
     entries: list[HorseEntry],
     scored_horses: list[ScoredHorse],
     exotic_candidates: list[ExoticTicketCandidate] | None = None,
 ) -> str:
-    """Gemini への入力用にレース条件・定量スコア・連勝式理論確率・定性メモを整形する。"""
+    """Gemini への入力用に30次元相当の展開・適性・Stern連勝式合成EVコンテキストを整形する。"""
     score_by_num = {s.horse_number: s for s in scored_horses}
     first = entries[0]
     lines = [
         f"レースID: {first.race_id}",
         f"レース名: {first.race_name}",
         f"コース・馬場: {first.course} ({first.track_condition})",
-        "--- 出走馬・定量MLスコア・定性情報 ---",
+        "--- 出走馬・定量MLアンサンブルスコア・展開/隊列プロファイル ---",
     ]
     for entry in sorted(entries, key=lambda e: e.horse_number):
         sc = score_by_num[entry.horse_number]
+        jwr_str = f"{entry.jockey_win_rate:.1%}"
+        hw_str = f"{entry.horse_weight:.0f}kg[{entry.horse_weight_diff:+.0f}]"
+        kick_str = f"{entry.last_3f_avg:.1f}s(対R差:{entry.closing_kick_index:+.2f}s)"
+        pace_str = f"{entry.high_pace_aptitude:+.1f}/{entry.slow_pace_aptitude:+.1f}"
         lines.append(
-            f"{entry.horse_number}番 {entry.horse_name} (騎手:{entry.jockey_name}, "
-            f"斤量:{entry.weight_carried}kg, 脚質:{entry.running_style.value}) | "
-            f"単勝オッズ:{entry.odds}倍, 推定勝率:{sc.win_prob:.1%}, "
-            f"期待値EV:{sc.expected_value:.2f} | "
+            f"{entry.horse_number}番 {entry.horse_name} "
+            f"(枠:{entry.bracket_number}, 騎手:{entry.jockey_name}[勝率{jwr_str}], "
+            f"斤量:{entry.weight_carried}kg, 馬体重:{hw_str}, "
+            f"脚質:{entry.running_style.value}, 休養:{entry.days_since_last_race}日) | "
+            f"指数:{entry.speed_index:.1f}, 上3F:{kick_str}, "
+            f"ハイ/スロー適性:{pace_str}, "
+            f"進出度:{entry.corner_gain_index:+.2f}, 前走外ロス:{entry.prev_outside_loss:.1f} | "
+            f"単勝:{entry.odds}倍, 推定勝率:{sc.win_prob:.1%}, 単勝EV:{sc.expected_value:.2f} | "
             f"メモ:{entry.qualitative_note}"
         )
 
     if exotic_candidates:
-        lines.append("--- Harville 連勝式理論的中確率・損益分岐オッズ上位 ---")
+        lines.append("--- Stern/Harville 連勝式理論的中確率・推定市場オッズ・合成EV上位 ---")
         for cand in exotic_candidates:
             nums_str = "-".join(str(n) for n in cand.horse_numbers)
+            est_o = (
+                f"{cand.estimated_market_odds:.1f}倍"
+                if cand.estimated_market_odds is not None
+                else "未算出"
+            )
+            est_ev = f"{cand.estimated_ev:.2f}" if cand.estimated_ev is not None else "-"
             lines.append(
                 f"{cand.bet_type} {nums_str}: 理論的中率 {cand.hit_prob:.1%} "
-                f"(適正 {cand.fair_odds:.1f}倍 / "
+                f"(推定オッズ {est_o} / 合成EV {est_ev} / "
                 f"目標EV達成 {cand.min_profitable_odds:.1f}倍以上)"
             )
     return "\n".join(lines)
@@ -151,9 +226,10 @@ class GeminiRaceAnalyzer:
         self,
         entries: list[HorseEntry],
         scored_horses: list[ScoredHorse],
+        exotic_candidates: list[ExoticTicketCandidate] | None = None,
     ) -> InvestmentDecision:
-        """定量EV閾値および Gemini Decision 1 を用いてレース参戦可否とペース区分を判定する。"""
-        max_ev = max((s.expected_value for s in scored_horses), default=0.0)
+        """プレイアビリティ考慮済みEV閾値および Gemini Decision 1 で参戦可否とペースを判定する。"""
+        max_ev = compute_playable_max_ev(scored_horses, exotic_candidates)
         if max_ev < self._settings.min_expected_value:
             return InvestmentDecision(
                 should_invest=False,
@@ -161,46 +237,46 @@ class GeminiRaceAnalyzer:
                 confidence=1.0,
                 pace_scenario="unknown",
                 skip_reason=(
-                    f"最大期待値 ({max_ev:.2f}) が閾値 "
+                    f"プレイアブル最大期待値 ({max_ev:.2f}) が閾値 "
                     f"({self._settings.min_expected_value:.2f}) 未満のため見送り"
                 ),
             )
 
-        context_text = format_race_context(entries, scored_horses)
+        context_text = format_race_context(entries, scored_horses, exotic_candidates)
         client = self._ensure_v1beta_client()
 
+        questions_spec: Any = {
+            "should_invest": {
+                "type": "noul",
+                "instructions": (
+                    "定量期待値（EV >= 1.05）を持つ馬が存在し、かつ展開・定性面からも"
+                    "十分な優位性があり投資対象とすべきレースですか？"
+                ),
+            },
+            "pace_scenario": {
+                "type": "choice",
+                "instructions": (
+                    "出走メンバーの脚質構成から最も可能性の高いペース展開を選んでください。"
+                ),
+                "criteria": {
+                    "high_pace": ("逃げ・先行馬が競り合い前傾ラップ（差し・追込有利）になる展開。"),
+                    "middle_pace": "淀みのない平均ペースで実力・立ち回りが問われる展開。",
+                    "slow_pace": "単騎逃げまたは先行勢が手薄でスローの瞬発力勝負になる展開。",
+                },
+            },
+        }
         result = client.decisions.create(
             model=self._settings.decision_model,
             input=context_text,
-            questions={
-                "should_invest": {
-                    "type": "noul",
-                    "instructions": (
-                        "定量期待値（EV >= 1.05）を持つ馬が存在し、かつ展開・定性面からも"
-                        "十分な優位性があり投資対象とすべきレースですか？"
-                    ),
-                },
-                "pace_scenario": {
-                    "type": "choice",
-                    "instructions": (
-                        "出走メンバーの脚質構成から最も可能性の高いペース展開を選んでください。"
-                    ),
-                    "criteria": {
-                        "high_pace": (
-                            "逃げ・先行馬が競り合い前傾ラップ（差し・追込有利）になる展開。"
-                        ),
-                        "middle_pace": "淀みのない平均ペースで実力・立ち回りが問われる展開。",
-                        "slow_pace": "単騎逃げまたは先行勢が手薄でスローの瞬発力勝負になる展開。",
-                    },
-                },
-            },
+            questions=questions_spec,
         )
 
-        invest_ans = result.answers["should_invest"]
-        pace_ans = result.answers["pace_scenario"]
-        prob = float(invest_ans.noul)
+        answers = result.answers or {}
+        invest_ans = answers["should_invest"]
+        pace_ans = answers["pace_scenario"]
+        prob = float(getattr(invest_ans, "noul", 0.0))
         conf = float(getattr(invest_ans, "confidence", 0.0))
-        pace = str(pace_ans.choice)
+        pace = str(getattr(pace_ans, "choice", "middle_pace"))
 
         should_bet = prob >= self._settings.min_decision_prob
         skip_reason = (
@@ -276,9 +352,11 @@ class GeminiRaceAnalyzer:
         if interaction is None and last_error is not None:
             raise last_error
 
-        if interaction is None or not interaction.output_text:
+        output_text = str(getattr(interaction, "output_text", "") or "") if interaction else ""
+        if not output_text:
             if last_error is not None:
                 raise last_error
             raise RuntimeError("Gemini Interactions API から空の応答が返却されました。")
 
-        return RaceStrategyReport.model_validate_json(interaction.output_text)
+        raw_report = RaceStrategyReport.model_validate_json(output_text)
+        return sanitize_strategy_report(raw_report, entries, scored_horses)

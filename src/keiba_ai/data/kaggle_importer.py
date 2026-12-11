@@ -210,10 +210,10 @@ def _populate_laptime_and_corner_tables(
         batch_size = 5000
         for start in range(0, len(valid_race_ids), batch_size):
             chunk = ", ".join(valid_race_ids[start : start + batch_size])
-            conn.execute(f"INSERT INTO corner_race_ids_ref VALUES {chunk}")
+            conn.execute(f"INSERT INTO corner_race_ids_ref VALUES {chunk}")  # noqa: S608
         for start in range(0, len(depth_tuples), batch_size):
             chunk = ", ".join(depth_tuples[start : start + batch_size])
-            conn.execute(f"INSERT INTO corner_outside_ref VALUES {chunk}")
+            conn.execute(f"INSERT INTO corner_outside_ref VALUES {chunk}")  # noqa: S608
 
 
 def _parse_clean_int(raw_val: object) -> int | None:
@@ -784,7 +784,7 @@ def prepare_kaggle_jra_dataset(
                 FROM per_race_perf
             )
             SELECT * FROM causal_window
-            """,
+            """,  # noqa: S608
             [str(raw_csv_path), lookback_date],
         )
 

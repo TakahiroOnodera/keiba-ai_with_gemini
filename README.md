@@ -1,58 +1,59 @@
 # keiba-ai_with_gemini
 
-30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**DuckDB ローカル特徴量ストア（過去走特徴量・自動補完）**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.9.0`）。
+30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**DuckDB ローカル特徴量ストア（過去走特徴量・自動補完 & 確定結果HTML還流）**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.9.5`）。
 
 ## アーキテクチャ概要
 
-本プロジェクトは「市場オッズから独立した26次元ファンダメンタル勝率・期待値（EV）算出」「Stern (1990) ガンマ減衰補正付き連勝式確率・合成市場オッズ評価・ダッチング配分」と「Gemini による定性展開推論および投資可否ゲート」を統合するハイブリッド構成を採用しています。
+本プロジェクトは「市場オッズから独立した30次元ファンダメンタル勝率・期待値（EV）算出」「Stern (1990) ガンマ減衰補正付き連勝式確率・合成市場オッズ評価・ダッチング配分」と「Gemini による定性展開推論・投資可否ゲート・買えるオッズ帯（Playable EV）ガードレール」を統合するハイブリッド構成を採用しています。
 
 1. **データ基盤・Kaggle 4テーブル統合 / HTML 取得層 (`src/keiba_ai/data/`)**
    - **Kaggle JRA 4テーブル統合 & ゼロリーク特徴量 ETL (`kaggle_importer.py`)**: `kagglehub` を用いて公開 JRA データセット（`takamotoki/jra-horse-racing-dataset`）の **①レース結果 (`race_result.csv`)・②公式確定払戻 (`odds.csv`)・③ラップタイム (`laptime.csv`)・④コーナー通過順隊列 (`corner_passing_order.csv`)** を時系列正規化 `race_id` で自動突合。奇数100m距離（1700m/2500m等）の初手1F補正による600m換算ペース差や JRA 隊列記号 `(*a,b,c)` からの外回し並走ロス深度を抽出し、DuckDB ウィンドウ関数（`PRECEDING` / `LAG`）により当該レース情報を一切リークさせず26次元相当の過去走特徴量を高速生成
    - **日本語・英語 CSV 自動正規化 & スレッドセーフ DuckDB (`repository.py`)**: 出走表（`race_entries`）および公式確定払戻（`race_payouts`）を **Pydantic v2** で検証し、`RLock` + カーソル分離によりマルチスレッド環境でも安全に **DuckDB** へ冪等格納
-   - **出馬表 HTML パーサー & DuckDB 過去走特徴量ストア自動補完 (`scraper.py`, `feature_store.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および枠番・馬体重増減 `492(+2)` 抽出に対応。指数列を持たない生出馬表 HTML や最小4列 CSV（`race_id,馬番,馬名,オッズ`）を取り込む際、当該レースより前（`race_id < target`）の DuckDB 過去走・騎手履歴から **26次元特徴量（実績指数・休養日数・芝ダ/距離適性・展開耐性・外回しロス・経験ベイズ騎手勝率）を手作業ゼロで自動ルックアップ補完**
+   - **出馬表・確定レース結果 HTML パーサー & DuckDB 過去走特徴量ストア自動補完 (`scraper.py`, `feature_store.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および枠番・馬体重増減 `492(+2)` 抽出に加え、**レース後の確定着順・単勝オッズ・全7券種払戻金 HTML 取込（`import-result-html`）** に対応。指数列を持たない生出馬表 HTML や最小4列 CSV（`race_id,馬番,馬名,オッズ`）を取り込む際、当該レースより前（`race_id < target`）の DuckDB 過去走・騎手履歴から **30次元特徴量（実績指数・休養日数・芝ダ/距離/開催場適性・展開耐性・外回しロス・経験ベイズ騎手勝率）を手作業ゼロで自動ルックアップ補完**
 2. **定量予測・Stern 補正連勝式確率層 (`src/keiba_ai/ml/`)**
    - **30次元 LightGBM Binary × LambdaMART アンサンブル + 3段階最尤較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外した **30次元特徴量**（スピード・上がり・対レース上がり優位・ハイ/スローペース耐性・3角進出度・前走外回しロスに加え、**芝/ダ区分・馬場含水悪化度・小回り/大箱コース形状・小回り内枠×先行バイアス** を統合）を用い、①1着特化の二値分類モデルと ②全着順序列から学習する **LambdaMART (`lambdarank`) モデル** を並列学習。検証データ非接触の較正分割にて、(1) Plackett-Luce 上位3着順序尤度によるアンサンブル重み $(w_{\text{bin}}, w_{\text{rank}})$、(2) Benter (1994) ロジット重み $(\alpha, \beta)$、(3) **Stern (1990) 減衰係数 $\gamma$** を3段階最尤推定
    - **Stern / Harville 連勝式テンソルエンジン & ダッチング配分 (`exotic.py`)**: NumPy 3次元テンソル演算により複勝（JRA 出走頭数別 2/3着払い準拠）・馬単・馬連・ワイド・三連複・三連単の理論的中確率および単勝オッズ由来の推定市場オッズ・合成期待値（Estimated EV）を一括算出し、100円単位の均等払戻配分を計算
 3. **単勝・複合馬券・ウォークフォワード時系列バックテスト層 (`src/keiba_ai/backtest/`)**
    - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）、複合馬券マルチチケット・バックテスト（`run_exotic_backtest`）、および複数期間にわたり学習ウィンドウを段階拡大して未知期間の安定性を検証する **Expanding-Window ウォークフォワード検証（`run_walk_forward_backtest`）** を実装
 4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
-   - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定し、期待値の薄いレースを自動見送り（「ケン」判定）
-   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: 単勝EVおよび Stern/Harville 連勝式評価を入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替して推奨買い目を生成
+   - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定。超人気薄外れ値の単勝ノイズを除外する **Playable EV フィルタ（`odds <= 40.0` かつ `win_prob >= 4%`）** と組み合わせ、期待値の薄いレースを自動見送り（「ケン」判定）
+   - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動サニタイズ & フェイルオーバー)**: 30次元特徴量・単勝EV・Stern 補正合成EVを入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替。幻覚馬番の自動サニタイズと配分比率100%正規化バリデータを備えた推奨買い目を生成
 5. **ローカル Web クオンツダッシュボード (`src/keiba_ai/web/`)**
-   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/dutching`, `/api/backtest`, `/api/backtest-exotic`, `/api/feature-importance`）により、単勝EV・Stern連勝式合成EV・Gemini推論・単勝/複合馬券バックテスト・26次元特徴量重要度をブラウザ上で可視化
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/import-url`, `/api/import-result-url`, `/api/enrich`, `/api/dutching`, `/api/backtest`, `/api/backtest-exotic`, `/api/feature-importance`）により、単勝EV・Stern連勝式合成EV・Gemini推論・単勝/複合馬券バックテスト・30次元特徴量重要度をブラウザ上で可視化
 
 ## ディレクトリ構成
 
 ```text
 keiba-ai_with_gemini/
 ├── .env.example                          # 環境変数テンプレート
-├── .github/workflows/ci.yml              # GitHub Actions CI (uv + ruff + pytest)
+├── .github/workflows/ci.yml              # GitHub Actions CI (uv + ruff + mypy + pytest)
 ├── data/sample/
 │   ├── sample_entries.csv                # 予想用サンプル出馬表 CSV
 │   ├── sample_historical_results.csv     # 学習・バックテスト用サンプル過去確定結果 CSV
 │   ├── sample_historical_payouts.csv     # 複合馬券精算検証用サンプル確定払戻 CSV
-│   └── sample_shutuba.html               # HTML インポート検証用サンプル出馬表
-├── pyproject.toml                        # パッケージ依存関係・Ruff・Pytest 設定
+│   ├── sample_shutuba.html               # HTML インポート検証用サンプル出馬表
+│   └── sample_race_result.html           # 確定レース結果・払戻金 HTML インポート検証用サンプル
+├── pyproject.toml                        # パッケージ依存関係・CLI エントリ・Ruff(S)・Mypy・Pytest 設定
 ├── src/keiba_ai/
-│   ├── __main__.py                       # 統合 CLI (predict / train / backtest / backtest-exotic / walk-forward / import-kaggle / import-html / enrich / dutching / feature-importance / serve)
+│   ├── __main__.py                       # 統合 CLI (keiba-ai: predict / train / backtest / backtest-exotic / walk-forward / import-kaggle / import-html / import-result-html / enrich / dutching / feature-importance / serve)
 │   ├── config.py                         # 環境変数ローダー（SecretStr による API キー保護）
-│   ├── schemas.py                        # Pydantic v2 ドメインモデル定義
+│   ├── schemas.py                        # Pydantic v2 ドメインモデル定義（配分比率100%自動正規化）
 │   ├── pipeline.py                       # ハイブリッド推論オーケストレーター
 │   ├── data/
-│   │   ├── feature_store.py              # DuckDB ポイント・イン・タイム 26特徴量自動補完ストア
+│   │   ├── feature_store.py              # DuckDB ポイント・イン・タイム特徴量自動補完ストア
 │   │   ├── kaggle_importer.py            # Kaggle JRA 4テーブル統合（結果・払戻・ラップ・通過順）ETL
 │   │   ├── repository.py                 # DuckDB 出走表・確定払戻スレッドセーフリポジトリ
-│   │   └── scraper.py                    # EUC-JP/UTF-8 対応 HTML パーサー & レート制限フェッチャー
+│   │   └── scraper.py                    # 出馬表 & 確定結果・払戻金 HTML パーサー & レート制限フェッチャー
 │   ├── ml/
-│   │   ├── predictor.py                  # 26次元展開統合特徴量生成・LightGBM 推論器
-│   │   ├── trainer.py                    # 時系列分割 + Benter (α, β) & Stern (γ) 最尤較正トレーナー
+│   │   ├── predictor.py                  # 30次元展開・開催場統合特徴量生成・アンサンブル推論器
+│   │   ├── trainer.py                    # 時系列分割 + Plackett-Luce / Benter / Stern 3段階最尤較正トレーナー
 │   │   └── exotic.py                     # Stern/Harville 連勝式確率テンソル・合成EV・ダッチング計算
 │   ├── backtest/
 │   │   ├── simulator.py                  # 単勝 & 公式払戻マルチ券種 ROI バックテスター
 │   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
-│   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー
+│   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (30 tests)
+└── tests/                                # ユニット・統合テストスイート (31 tests)
 ```
 
 ## セットアップ手順
@@ -94,23 +95,27 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m keiba_ai feature-importance
 ```
 
-### 3. 出馬表 HTML / 最小 CSV の自動特徴量補完 (`import-html` / `enrich`)・レース推論 (`predict`)・ダッチング配分 (`dutching`)
+### 3. 出馬表・確定結果 HTML / 最小 CSV の取込 (`import-html` / `import-result-html` / `enrich`)・レース推論 (`predict`)
 
 ```powershell
-# 生出馬表 HTML（または --url）を DuckDB 過去走履歴で26特徴量自動補完しながら取込
+# 生出馬表 HTML（または --url）を DuckDB 過去走履歴で30特徴量自動補完しながら取込
 .\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
 
-# 馬番・馬名・騎手・オッズのみの最小 CSV でも --enrich 指定で過去走26特徴量を自動補完して即推論
+# レース確定後の結果・払戻金 HTML（または --url）を DuckDB へ還流し、次回以降の過去走特徴量ストアを更新
+.\.venv\Scripts\python.exe -m keiba_ai import-result-html --html data/sample/sample_race_result.html --race-id 202612280611
+
+# 馬番・馬名・騎手・オッズのみの最小 CSV でも過去走30特徴量を自動補完して即推論
 .\.venv\Scripts\python.exe -m keiba_ai predict --race-id 202612280611 --skip-ingest --dry-run
 .\.venv\Scripts\python.exe -m keiba_ai enrich --race-id 202612280611
 .\.venv\Scripts\python.exe -m keiba_ai dutching --budget 10000 --odds "単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8"
 ```
 
-## 品質検証（Lint / Test）
+## 品質検証（Lint / Type Check / Test）
 
 ```powershell
 .\.venv\Scripts\python.exe -m ruff check .
 .\.venv\Scripts\python.exe -m ruff format --check .
+.\.venv\Scripts\python.exe -m mypy src tests
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 

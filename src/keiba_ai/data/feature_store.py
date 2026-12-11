@@ -49,11 +49,23 @@ def _parse_race_id_date(race_id: str) -> date | None:
         return None
 
 
+def _as_float(val: object, default: float) -> float:
+    if val is None or val == "":
+        return default
+    return float(str(val))
+
+
+def _as_int(val: object, default: int) -> int:
+    if val is None or val == "":
+        return default
+    return int(str(val))
+
+
 def _estimate_realized_speed(history_row: dict[str, object]) -> float:
     """過去走の事前指数と確定着順パーセンタイルから当該走の実績スピード指数を事後更新推定する。"""
-    pre_speed = float(history_row.get("speed_index") or 88.0)
-    pos = int(history_row.get("finish_position") or 8)
-    head_count = max(int(history_row.get("head_count") or 14), pos, 2)
+    pre_speed = _as_float(history_row.get("speed_index"), 88.0)
+    pos = _as_int(history_row.get("finish_position"), 8)
+    head_count = max(_as_int(history_row.get("head_count"), 14), pos, 2)
     percentile = (head_count - pos) / max(head_count - 1, 1)
     realized = 0.65 * pre_speed + 0.35 * (78.0 + 32.0 * percentile)
     return min(max(realized, 50.0), 130.0)
@@ -142,7 +154,7 @@ class DuckDBFeatureStore:
                 if overwrite_core_stats or is_placeholder_speed:
                     updates["speed_index"] = round(_weighted_recent_mean(realized_figs), 2)
 
-                    raw_3fs = [float(r.get("last_3f_avg") or 35.5) for r in recent_5]
+                    raw_3fs = [_as_float(r.get("last_3f_avg"), 35.5) for r in recent_5]
                     updates["last_3f_avg"] = round(
                         min(max(_weighted_recent_mean(raw_3fs), 31.0), 44.5),
                         2,
@@ -164,7 +176,7 @@ class DuckDBFeatureStore:
 
                 # 当日馬体重未発表時の前走馬体重フォールバック
                 if abs(entry.horse_weight - 470.0) < 1e-6 and abs(entry.horse_weight_diff) < 1e-6:
-                    prev_hw = float(latest.get("horse_weight") or 470.0)
+                    prev_hw = _as_float(latest.get("horse_weight"), 470.0)
                     if 330.0 <= prev_hw <= 660.0:
                         updates["horse_weight"] = prev_hw
 
@@ -205,12 +217,12 @@ class DuckDBFeatureStore:
                 for field_name in carry_fields:
                     curr_val = float(getattr(entry, field_name))
                     if overwrite_core_stats or abs(curr_val) < 1e-6:
-                        hist_vals = [float(r.get(field_name) or 0.0) for r in recent_5]
+                        hist_vals = [_as_float(r.get(field_name), 0.0) for r in recent_5]
                         updates[field_name] = round(_weighted_recent_mean(hist_vals), 4)
 
                 if overwrite_core_stats or abs(entry.prev_outside_loss) < 1e-6:
                     updates["prev_outside_loss"] = round(
-                        max(float(latest.get("prev_outside_loss") or 0.0), 0.0),
+                        max(_as_float(latest.get("prev_outside_loss"), 0.0), 0.0),
                         2,
                     )
 

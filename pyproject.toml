@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "keiba-ai-with-gemini"
-version = "0.9.0"
+version = "0.9.5"
 description = "LightGBM等の定量予測モデルとGemini Interactions/Decisions APIを統合したハイブリッド競馬AI基盤"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,16 +19,21 @@ dependencies = [
     "kagglehub>=1.0.0",
 ]
 
+[project.scripts]
+keiba-ai = "keiba_ai.__main__:main"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.3.0",
     "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3.0",
     "ruff>=0.8.0",
+    "mypy>=1.13.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -45,4 +50,13 @@ line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["E", "F", "I", "B", "UP", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S105", "S106"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = false

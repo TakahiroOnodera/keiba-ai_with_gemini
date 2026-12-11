@@ -9,7 +9,9 @@ from __future__ import annotations
 import csv
 import threading
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import duckdb
 
@@ -333,7 +335,7 @@ class RaceDataRepository:
                 for rid in race_ids:
                     cur.execute("DELETE FROM race_entries WHERE race_id = ?", [rid])
                 cur.executemany(
-                    f"INSERT INTO race_entries ({col_list}) VALUES ({placeholders})",
+                    f"INSERT INTO race_entries ({col_list}) VALUES ({placeholders})",  # noqa: S608
                     params,
                 )
             finally:
@@ -352,7 +354,7 @@ class RaceDataRepository:
                     FROM race_entries
                     WHERE race_id = ?
                     ORDER BY horse_number ASC
-                    """,
+                    """,  # noqa: S608
                     [race_id],
                 )
                 columns = [desc[0] for desc in rel.description]
@@ -362,36 +364,36 @@ class RaceDataRepository:
         return [HorseEntry.model_validate(dict(zip(columns, row, strict=True))) for row in rows]
 
     @staticmethod
-    def _fast_row_to_entry(row: tuple[object, ...]) -> HorseEntry:
+    def _fast_row_to_entry(row: tuple[Any, ...]) -> HorseEntry:
         """検証済み DuckDB 行タプル (_ALL_DB_COLUMNS 順) から高速に HorseEntry を復元する。"""
         return HorseEntry.model_construct(
             race_id=str(row[0]),
             race_name=str(row[1]),
             course=str(row[2]),
             track_condition=str(row[3]),
-            horse_number=int(row[4]),  # type: ignore[arg-type]
+            horse_number=int(row[4]),
             horse_name=str(row[5]),
             jockey_name=str(row[6]),
-            weight_carried=float(row[7]),  # type: ignore[arg-type]
-            odds=float(row[8]),  # type: ignore[arg-type]
-            last_3f_avg=float(row[9]),  # type: ignore[arg-type]
-            speed_index=float(row[10]),  # type: ignore[arg-type]
+            weight_carried=float(row[7]),
+            odds=float(row[8]),
+            last_3f_avg=float(row[9]),
+            speed_index=float(row[10]),
             running_style=RunningStyle(str(row[11])),
             qualitative_note=str(row[12] or ""),
-            finish_position=int(row[13]) if row[13] is not None else None,  # type: ignore[arg-type]
-            bracket_number=int(row[14] or 0),  # type: ignore[arg-type]
-            horse_weight=float(row[15] or 470.0),  # type: ignore[arg-type]
-            horse_weight_diff=float(row[16] or 0.0),  # type: ignore[arg-type]
-            days_since_last_race=int(row[17] if row[17] is not None else 35),  # type: ignore[arg-type]
-            surface_aptitude_index=float(row[18] or 0.0),  # type: ignore[arg-type]
-            distance_aptitude_index=float(row[19] or 0.0),  # type: ignore[arg-type]
-            jockey_win_rate=float(row[20] if row[20] is not None else 0.07),  # type: ignore[arg-type]
-            trainer_win_rate=float(row[21] if row[21] is not None else 0.07),  # type: ignore[arg-type]
-            closing_kick_index=float(row[22] or 0.0),  # type: ignore[arg-type]
-            high_pace_aptitude=float(row[23] or 0.0),  # type: ignore[arg-type]
-            slow_pace_aptitude=float(row[24] or 0.0),  # type: ignore[arg-type]
-            corner_gain_index=float(row[25] or 0.0),  # type: ignore[arg-type]
-            prev_outside_loss=float(row[26] or 0.0),  # type: ignore[arg-type]
+            finish_position=int(row[13]) if row[13] is not None else None,
+            bracket_number=int(row[14] or 0),
+            horse_weight=float(row[15] or 470.0),
+            horse_weight_diff=float(row[16] or 0.0),
+            days_since_last_race=int(row[17] if row[17] is not None else 35),
+            surface_aptitude_index=float(row[18] or 0.0),
+            distance_aptitude_index=float(row[19] or 0.0),
+            jockey_win_rate=float(row[20] if row[20] is not None else 0.07),
+            trainer_win_rate=float(row[21] if row[21] is not None else 0.07),
+            closing_kick_index=float(row[22] or 0.0),
+            high_pace_aptitude=float(row[23] or 0.0),
+            slow_pace_aptitude=float(row[24] or 0.0),
+            corner_gain_index=float(row[25] or 0.0),
+            prev_outside_loss=float(row[26] or 0.0),
         )
 
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
@@ -406,7 +408,7 @@ class RaceDataRepository:
                     FROM race_entries
                     WHERE finish_position IS NOT NULL
                     ORDER BY race_id ASC, horse_number ASC
-                    """
+                    """  # noqa: S608
                 ).fetchall()
             finally:
                 cur.close()
@@ -509,7 +511,7 @@ class RaceDataRepository:
                         {cg_expr} AS corner_gain_index,
                         {pol_expr} AS prev_outside_loss
                     FROM tmp_raw_csv
-                    """
+                    """  # noqa: S608
                 )
                 cur.execute(
                     """
@@ -518,7 +520,7 @@ class RaceDataRepository:
                     """
                 )
                 cur.execute(
-                    f"INSERT INTO race_entries ({col_list}) SELECT {col_list} FROM tmp_bulk"
+                    f"INSERT INTO race_entries ({col_list}) SELECT {col_list} FROM tmp_bulk"  # noqa: S608
                 )
                 row = cur.execute("SELECT COUNT(*) FROM tmp_bulk").fetchone()
                 count = int(row[0]) if row else 0
@@ -634,7 +636,7 @@ class RaceDataRepository:
 
     def get_payout_lookup(
         self,
-        race_ids: set[str] | list[str] | None = None,
+        race_ids: Iterable[str] | None = None,
     ) -> dict[str, dict[tuple[str, str], int]]:
         """バックテスト高速精算用の {race_id: {(bet_type, combination): payout_yen}} 辞書を返す。"""
         with self._lock:
@@ -728,7 +730,7 @@ class RaceDataRepository:
                     FROM ranked
                     WHERE rn <= ?
                     ORDER BY horse_name ASC, race_id DESC
-                    """,
+                    """,  # noqa: S608
                     query_params,
                 )
                 cols = [d[0] for d in rel.description]
@@ -780,7 +782,7 @@ class RaceDataRepository:
                     FROM ranked_rides
                     WHERE rn <= ?
                     GROUP BY jockey_name
-                    """,
+                    """,  # noqa: S608
                     params,
                 ).fetchall()
             finally:
