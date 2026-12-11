@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class RunningStyle(StrEnum):
@@ -409,6 +409,39 @@ class RaceStrategyReport(BaseModel):
     )
     risk_factors: list[str] = Field(description="想定外の展開や不安要素などのリスク要因")
     tickets: list[RecommendedTicket] = Field(description="資金配分付きの推奨買い目リスト")
+
+    @model_validator(mode="after")
+    def _normalize_ticket_allocations(self) -> RaceStrategyReport:
+        """買い目リストが存在する場合、配分比率の合計を厳密に 100% へ正規化する。"""
+        if not self.tickets or len(self.tickets) > 100:
+            return self
+        total = sum(t.allocation_pct for t in self.tickets)
+        if total == 100:
+            return self
+        n = len(self.tickets)
+        if total <= 0:
+            base, rem = divmod(100, n)
+            scaled = [base + (1 if i < rem else 0) for i in range(n)]
+        else:
+            scaled = [max(1, int(round(t.allocation_pct * 100.0 / total))) for t in self.tickets]
+            diff = 100 - sum(scaled)
+            while diff != 0:
+                if diff > 0:
+                    max_idx = max(range(n), key=lambda i: scaled[i])
+                    scaled[max_idx] += 1
+                    diff -= 1
+                else:
+                    elig = [i for i in range(n) if scaled[i] > 1]
+                    if not elig:
+                        break
+                    max_idx = max(elig, key=lambda i: scaled[i])
+                    scaled[max_idx] -= 1
+                    diff += 1
+        self.tickets = [
+            t.model_copy(update={"allocation_pct": pct})
+            for t, pct in zip(self.tickets, scaled, strict=True)
+        ]
+        return self
 
 
 class HybridPipelineResult(BaseModel):

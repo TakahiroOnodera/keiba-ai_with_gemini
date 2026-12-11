@@ -31,5 +31,8 @@ jobs:
       - name: Run Ruff formatter check
         run: uv run ruff format --check .
 
+      - name: Run mypy static type check
+        run: uv run mypy src tests
+
       - name: Run pytest
         run: uv run pytest

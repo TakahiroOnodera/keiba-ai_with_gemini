@@ -6,7 +6,7 @@ from pathlib import Path
 
 from keiba_ai.config import Settings
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
+from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer, compute_playable_max_ev
 from keiba_ai.ml.exotic import generate_top_exotic_candidates
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.schemas import HybridPipelineResult, InvestmentDecision
@@ -49,14 +49,14 @@ class HybridKeibaPipeline:
         race_name = entries[0].race_name
 
         if dry_run:
-            max_ev = max((s.expected_value for s in scored_horses), default=0.0)
+            max_ev = compute_playable_max_ev(scored_horses, exotic_candidates)
             passes_ev = max_ev >= self._settings.min_expected_value
             decision = InvestmentDecision(
                 should_invest=passes_ev,
                 invest_probability=1.0 if passes_ev else 0.0,
                 confidence=1.0,
                 pace_scenario="dry_run",
-                skip_reason=None if passes_ev else "ドライラン: 最大期待値が閾値未満",
+                skip_reason=None if passes_ev else "ドライラン: プレイアブル最大期待値が閾値未満",
             )
             return HybridPipelineResult(
                 race_id=race_id,
@@ -67,7 +67,11 @@ class HybridKeibaPipeline:
                 strategy=None,
             )
 
-        decision = self._analyzer.evaluate_investment_gate(entries, scored_horses)
+        decision = self._analyzer.evaluate_investment_gate(
+            entries,
+            scored_horses,
+            exotic_candidates=exotic_candidates,
+        )
         if not decision.should_invest:
             return HybridPipelineResult(
                 race_id=race_id,
