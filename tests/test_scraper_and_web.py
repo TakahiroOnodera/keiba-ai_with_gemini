@@ -83,7 +83,18 @@ def test_dashboard_app_routes_and_cli_extensions(
         assert p_status == 200
         pred_data = json.loads(pred_json)
         assert pred_data["race_name"] == "ホープフルSサンプル"
+        assert pred_data["score_mode"] == "benter"
         assert len(pred_data["top_exotic_candidates"]) > 0
+
+        pp_status, _, pred_pure_json = app.handle_post(
+            "/api/predict",
+            {"race_id": "202612280611", "dry_run": True, "score_mode": "pure"},
+        )
+        assert pp_status == 200
+        pred_pure_data = json.loads(pred_pure_json)
+        assert pred_pure_data["score_mode"] == "pure"
+        assert "pure_rank" in pred_pure_data["scored_horses"][0]
+        assert "rank_divergence" in pred_pure_data["scored_horses"][0]
 
         d_status, _, dutch_json = app.handle_post(
             "/api/dutching",
@@ -96,6 +107,10 @@ def test_dashboard_app_routes_and_cli_extensions(
         bt_status, _, bt_json = app.handle_get("/api/backtest?strategy=kelly")
         assert bt_status == 200
         assert json.loads(bt_json)["total_races"] == 8
+
+        btp_status, _, btp_json = app.handle_get("/api/backtest?strategy=kelly&score_mode=pure")
+        assert btp_status == 200
+        assert json.loads(btp_json)["score_mode"] == "pure"
 
         bte_status, _, bte_json = app.handle_get("/api/backtest-exotic?strategy=kelly")
         assert bte_status == 200
@@ -174,9 +189,20 @@ def test_dashboard_app_routes_and_cli_extensions(
     assert imp_out["ingested_horses"] == 4
 
     pred_out = json.loads(
-        run_cli(["predict", "--race-id", "202612289999", "--skip-ingest", "--dry-run"])
+        run_cli(
+            [
+                "predict",
+                "--race-id",
+                "202612289999",
+                "--skip-ingest",
+                "--dry-run",
+                "--score-mode",
+                "pure",
+            ]
+        )
     )
     assert pred_out["race_name"] == "ホープフルSサンプル"
+    assert pred_out["score_mode"] == "pure"
 
     dutch_cli_out = json.loads(
         run_cli(["dutching", "--budget", "6000", "--odds", "単勝4=18.6,ワイド1-4=4.5"])

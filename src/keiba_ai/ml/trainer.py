@@ -19,7 +19,7 @@ from keiba_ai.ml.predictor import (
     train_lightgbm_binary_model,
     train_lightgbm_lambdarank_model,
 )
-from keiba_ai.schemas import HorseEntry, TrainingMetrics
+from keiba_ai.schemas import HorseEntry, ScoreMode, TrainingMetrics
 
 _RELEVANCE_GAINS: tuple[float, ...] = (0.0, 1.0, 2.5, 5.0, 8.0, 14.0)
 
@@ -168,9 +168,44 @@ def _fit_benter_calibration(
     return 0.20, 1.00
 
 
+def _fit_pure_logit_scale(
+    pure_predictor: QuantitativePredictor,
+    calib_races: list[list[HorseEntry]],
+) -> float:
+    """市場オッズを一切使わず、純粋MLロジット単独での1着対数尤度を最大化する温度係数を推定する。"""
+    if len(calib_races) < 5:
+        return 1.0
+
+    eps = 1e-6
+    race_logits: list[np.ndarray] = []
+    race_winners: list[np.ndarray] = []
+    for entries in calib_races:
+        _, raw_logits = pure_predictor.score_fundamental_probs(entries)
+        win_mask = np.array([1.0 if e.finish_position == 1 else 0.0 for e in entries])
+        if np.sum(win_mask) > 0:
+            race_logits.append(raw_logits)
+            race_winners.append(win_mask)
+
+    if not race_winners:
+        return 1.0
+
+    def _pure_nll(scale: float) -> float:
+        nll = 0.0
+        for logits, w_mask in zip(race_logits, race_winners, strict=True):
+            probs = softmax_probabilities(scale * logits)
+            nll -= float(np.sum(w_mask * np.log(probs + eps)))
+        return nll / len(race_winners)
+
+    res = minimize_scalar(_pure_nll, bounds=(0.30, 2.50), method="bounded")
+    if res.success:
+        return float(res.x)
+    return 1.0
+
+
 def _fit_stern_gamma(
     predictor: QuantitativePredictor,
     calib_races: list[list[HorseEntry]],
+    score_mode: ScoreMode = "benter",
 ) -> float:
     """較正分割の2・3着確定着順に対する条件付き対数尤度から Stern 減衰係数 gamma を最尤推定する。"""
     top3_samples: list[tuple[np.ndarray, int, int, int]] = []
@@ -178,7 +213,10 @@ def _fit_stern_gamma(
         if len(entries) < 4:
             continue
         pos_by_num = {e.horse_number: e.finish_position for e in entries}
-        scored = sorted(predictor.score_race(entries), key=lambda s: s.horse_number)
+        scored = sorted(
+            predictor.score_race(entries, mode=score_mode),
+            key=lambda s: s.horse_number,
+        )
         probs = np.array([max(s.win_prob, 1e-9) for s in scored], dtype=np.float64)
         probs /= np.sum(probs)
 
@@ -285,6 +323,24 @@ def train_ensemble_predictor_from_races(
         rank_weight=rnk_weight,
     )
 
+    # 第1.5段階: 純粋ML単独モード用の温度スケーリング係数 (pure_logit_scale) の最尤推定
+    pure_logit_scale = _fit_pure_logit_scale(
+        pure_predictor=pure_ens_predictor,
+        calib_races=calib_sources,
+    )
+    calibrated_pure_predictor = QuantitativePredictor(
+        booster=binary_booster,
+        rank_booster=rank_booster,
+        binary_weight=bin_weight,
+        rank_weight=rnk_weight,
+        pure_logit_scale=pure_logit_scale,
+    )
+    pure_stern_gamma = _fit_stern_gamma(
+        calibrated_pure_predictor,
+        calib_sources,
+        score_mode="pure",
+    )
+
     # 第2段階: Benter 条件付きロジット係数 (alpha, beta) の最尤推定
     fund_alpha, market_beta = _fit_benter_calibration(
         pure_predictor=pure_ens_predictor,
@@ -297,10 +353,11 @@ def train_ensemble_predictor_from_races(
         rank_weight=rnk_weight,
         fund_alpha=fund_alpha,
         market_beta=market_beta,
+        pure_logit_scale=pure_logit_scale,
     )
 
     # 第3段階: Stern 2・3着減衰係数 (gamma) の最尤推定
-    stern_gamma = _fit_stern_gamma(benter_predictor, calib_sources)
+    stern_gamma = _fit_stern_gamma(benter_predictor, calib_sources, score_mode="benter")
 
     predictor = QuantitativePredictor(
         booster=binary_booster,
@@ -310,12 +367,15 @@ def train_ensemble_predictor_from_races(
         fund_alpha=fund_alpha,
         market_beta=market_beta,
         stern_gamma=stern_gamma,
+        pure_logit_scale=pure_logit_scale,
+        pure_stern_gamma=pure_stern_gamma,
     )
 
     raw_train_preds = np.asarray(binary_booster.predict(train_x), dtype=np.float64)
     train_logloss = _compute_binary_logloss(train_y_bin, raw_train_preds)
 
     val_probs_all: list[float] = []
+    val_pure_probs_all: list[float] = []
     val_labels_all: list[float] = []
     top1_hits = 0
     pure_ml_top1_hits = 0
@@ -325,17 +385,18 @@ def train_ensemble_predictor_from_races(
         entries = completed_races[rid]
         winner_nums = {e.horse_number for e in entries if e.finish_position == 1}
 
-        fund_probs, _ = predictor.score_fundamental_probs(entries)
-        pure_top_idx = int(np.argmax(fund_probs))
+        pure_probs, _ = predictor.score_pure_probs(entries)
+        pure_top_idx = int(np.argmax(pure_probs))
         if entries[pure_top_idx].horse_number in winner_nums:
             pure_ml_top1_hits += 1
 
-        race_ndcg = _compute_race_ndcg_at_3(entries, fund_probs)
+        race_ndcg = _compute_race_ndcg_at_3(entries, pure_probs)
         if race_ndcg is not None:
             ndcg_scores.append(race_ndcg)
 
-        scored = predictor.score_race(entries)
+        scored = predictor.score_race(entries, mode="benter")
         prob_by_num = {s.horse_number: s.win_prob for s in scored}
+        pure_by_num = {s.horse_number: s.pure_win_prob for s in scored}
 
         top_prob_horse = max(scored, key=lambda s: s.win_prob)
         if top_prob_horse.horse_number in winner_nums:
@@ -343,11 +404,14 @@ def train_ensemble_predictor_from_races(
 
         for entry in entries:
             val_probs_all.append(prob_by_num[entry.horse_number])
+            val_pure_probs_all.append(pure_by_num[entry.horse_number])
             val_labels_all.append(1.0 if entry.finish_position == 1 else 0.0)
 
     val_y_arr = np.asarray(val_labels_all, dtype=np.float64)
     val_p_arr = np.asarray(val_probs_all, dtype=np.float64)
+    val_pure_arr = np.asarray(val_pure_probs_all, dtype=np.float64)
     val_logloss = _compute_binary_logloss(val_y_arr, val_p_arr)
+    val_pure_logloss = _compute_binary_logloss(val_y_arr, val_pure_arr)
     val_brier = float(np.mean((val_p_arr - val_y_arr) ** 2))
     val_top1_acc = top1_hits / len(val_ids)
     val_pure_top1_acc = pure_ml_top1_hits / len(val_ids)
@@ -371,6 +435,8 @@ def train_ensemble_predictor_from_races(
                 {
                     "ensemble_binary_weight": round(bin_weight, 5),
                     "ensemble_rank_weight": round(rnk_weight, 5),
+                    "pure_logit_scale": round(pure_logit_scale, 5),
+                    "pure_stern_gamma": round(pure_stern_gamma, 5),
                     "fund_alpha": round(fund_alpha, 5),
                     "market_beta": round(market_beta, 5),
                     "stern_gamma": round(stern_gamma, 5),
@@ -391,9 +457,12 @@ def train_ensemble_predictor_from_races(
         val_brier_score=round(val_brier, 4),
         val_top1_accuracy=round(val_top1_acc, 4),
         val_pure_ml_top1_accuracy=round(val_pure_top1_acc, 4),
+        val_pure_ml_logloss=round(val_pure_logloss, 4),
         val_ndcg_at_3=round(val_ndcg3, 4),
         ensemble_binary_weight=round(bin_weight, 4),
         ensemble_rank_weight=round(rnk_weight, 4),
+        pure_logit_scale=round(pure_logit_scale, 4),
+        pure_stern_gamma=round(pure_stern_gamma, 4),
         benter_alpha=round(fund_alpha, 4),
         benter_beta=round(market_beta, 4),
         stern_gamma=round(stern_gamma, 4),
