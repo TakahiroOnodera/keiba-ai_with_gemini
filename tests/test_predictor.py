@@ -65,7 +65,7 @@ def test_time_split_trainer_and_model_persistence(tmp_path: Path) -> None:
     assert metrics.num_train_races == 6
     assert metrics.num_val_races == 2
     assert 0.0 <= metrics.val_top1_accuracy <= 1.0
-    assert len(FEATURE_NAMES) == 26
+    assert len(FEATURE_NAMES) == 30
     assert len(metrics.feature_importances) == len(FEATURE_NAMES)
     assert sum(item.gain_pct for item in metrics.feature_importances) == pytest.approx(
         100.0, abs=0.2
@@ -97,3 +97,34 @@ def test_relevance_grade_monotonicity() -> None:
         == 0
     )
     assert finish_position_to_relevance(None) == 0
+
+
+def test_venue_tightness_moisture_and_rail_bias_features() -> None:
+    """開催場形状（中山 vs 東京）・芝ダ・馬場含水悪化度・内枠先行バイアスの抽出を検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(SAMPLE_CSV)
+        中山_entries = repo.get_race_entries("202612270611")
+    finally:
+        repo.close()
+
+    mat_nakayama = build_feature_matrix(中山_entries)
+    idx_turf = FEATURE_NAMES.index("is_turf")
+    idx_moist = FEATURE_NAMES.index("track_moisture_code")
+    idx_tight = FEATURE_NAMES.index("course_tightness")
+    idx_rail = FEATURE_NAMES.index("inside_rail_advantage")
+
+    # 中山芝2500m (良): 芝=1.0, 良=0.0, 小回り度=1.0, 最内1番の方が大外6番より内枠バイアス大
+    assert float(mat_nakayama[0, idx_turf]) == 1.0
+    assert float(mat_nakayama[0, idx_moist]) == 0.0
+    assert float(mat_nakayama[0, idx_tight]) == 1.0
+    assert float(mat_nakayama[0, idx_rail]) > float(mat_nakayama[-1, idx_rail])
+
+    tokyo_mud = [
+        e.model_copy(update={"course": "東京ダ1600m", "track_condition": "不良"})
+        for e in 中山_entries
+    ]
+    mat_tokyo = build_feature_matrix(tokyo_mud)
+    assert float(mat_tokyo[0, idx_turf]) == 0.0
+    assert float(mat_tokyo[0, idx_moist]) == 3.0
+    assert float(mat_tokyo[0, idx_tight]) == 0.0

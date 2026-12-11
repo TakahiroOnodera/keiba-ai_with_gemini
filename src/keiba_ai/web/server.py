@@ -89,7 +89,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <body>
   <h1>Keiba AI with Gemini — Quant Dashboard</h1>
   <div class="sub">
-    LightGBM Binary × LambdaMART 26次元アンサンブル × Stern連勝式確率 × Gemini API
+    LightGBM Binary × LambdaMART 30次元アンサンブル × Stern連勝式確率 × Gemini API
   </div>
 
   <div class="card controls">
@@ -329,6 +329,7 @@ class DashboardApp:
             analyzer=self.analyzer,
             settings=self.settings,
         )
+        self._bt_cache: dict[str, str] = {}
         if auto_seed_samples and not self.repository.list_races():
             self._seed_sample_data()
 
@@ -375,17 +376,19 @@ class DashboardApp:
         if path == "/api/backtest":
             raw_strat = query.get("strategy", ["kelly"])[0]
             strat: BetSizingStrategy = "flat" if raw_strat == "flat" else "kelly"
-            completed = self.repository.get_completed_races()
-            # 学習済みモデル利用かつ十分なレース数がある場合は未知の検証期間のみで評価
-            if self.predictor.is_trained and len(completed) >= 20:
-                completed = select_validation_races(completed, val_ratio=0.25)
-            report = run_backtest(
-                completed_races=completed,
-                predictor=self.predictor,
-                min_expected_value=self.settings.min_expected_value,
-                strategy=strat,
-            )
-            return int(HTTPStatus.OK), "application/json; charset=utf-8", report.model_dump_json()
+            cache_key = f"bt:{strat}"
+            if cache_key not in self._bt_cache:
+                completed = self.repository.get_completed_races()
+                if self.predictor.is_trained and len(completed) >= 20:
+                    completed = select_validation_races(completed, val_ratio=0.25)
+                report = run_backtest(
+                    completed_races=completed,
+                    predictor=self.predictor,
+                    min_expected_value=self.settings.min_expected_value,
+                    strategy=strat,
+                )
+                self._bt_cache[cache_key] = report.model_dump_json()
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", self._bt_cache[cache_key]
 
         if path == "/api/backtest-exotic":
             raw_strat = query.get("strategy", ["kelly"])[0]
@@ -399,23 +402,26 @@ class DashboardApp:
             raw_types = query.get("bet_types", [",".join(DEFAULT_EXOTIC_BET_TYPES)])[0]
             bet_types = [s.strip() for s in raw_types.split(",") if s.strip()]
 
-            completed = self.repository.get_completed_races()
-            if self.predictor.is_trained and len(completed) >= 20:
-                completed = select_validation_races(completed, val_ratio=0.25)
-            payout_lookup = self.repository.get_payout_lookup(completed.keys())
-            exotic_report = run_exotic_backtest(
-                completed_races=completed,
-                payout_lookup=payout_lookup,
-                predictor=self.predictor,
-                bet_types=bet_types,
-                min_expected_value=min_ev,
-                strategy=exotic_strat,
-                stern_gamma=stern_gamma,
-            )
+            cache_key = f"bte:{exotic_strat}:{min_ev}:{stern_gamma}:{','.join(bet_types)}"
+            if cache_key not in self._bt_cache:
+                completed = self.repository.get_completed_races()
+                if self.predictor.is_trained and len(completed) >= 20:
+                    completed = select_validation_races(completed, val_ratio=0.25)
+                payout_lookup = self.repository.get_payout_lookup(completed.keys())
+                exotic_report = run_exotic_backtest(
+                    completed_races=completed,
+                    payout_lookup=payout_lookup,
+                    predictor=self.predictor,
+                    bet_types=bet_types,
+                    min_expected_value=min_ev,
+                    strategy=exotic_strat,
+                    stern_gamma=stern_gamma,
+                )
+                self._bt_cache[cache_key] = exotic_report.model_dump_json()
             return (
                 int(HTTPStatus.OK),
                 "application/json; charset=utf-8",
-                exotic_report.model_dump_json(),
+                self._bt_cache[cache_key],
             )
 
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)

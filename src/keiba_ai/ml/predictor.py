@@ -1,7 +1,7 @@
-"""LightGBM 二値分類 × LambdaMART 着順ランキング学習の26次元アンサンブル予測エンジン。
+"""LightGBM 二値分類 × LambdaMART 着順ランキング学習の30次元アンサンブル予測エンジン。
 
-市場オッズを特徴量から除外した26次元ドメイン特徴量を用い、1着特化の Binary モデルと
-全着順序列（1着〜掲示板〜下位）を学習する LambdaMART (lambdarank) モデルをアンサンブル統合する。
+市場オッズを特徴量から除外した30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）を用い、
+1着特化の Binary モデルと全着順序列を学習する LambdaMART (lambdarank) モデルをアンサンブル統合する。
 """
 
 from __future__ import annotations
@@ -20,6 +20,16 @@ _STYLE_ENCODING: dict[RunningStyle, float] = {
     RunningStyle.LEAD: 1.0,
     RunningStyle.STALK: 2.0,
     RunningStyle.CLOSER: 3.0,
+}
+
+_TIGHT_VENUES: tuple[str, ...] = ("中山", "福島", "小倉", "札幌", "函館")
+_WIDE_VENUES: tuple[str, ...] = ("東京", "新潟")
+_TRACK_MOISTURE_MAP: dict[str, float] = {
+    "良": 0.0,
+    "稍重": 1.0,
+    "稍": 1.0,
+    "重": 2.0,
+    "不良": 3.0,
 }
 
 FEATURE_NAMES: tuple[str, ...] = (
@@ -49,6 +59,10 @@ FEATURE_NAMES: tuple[str, ...] = (
     "pace_scenario_match",
     "corner_gain_index",
     "prev_outside_loss",
+    "is_turf",
+    "track_moisture_code",
+    "course_tightness",
+    "inside_rail_advantage",
 )
 
 FEATURE_LABELS_JA: dict[str, str] = {
@@ -78,11 +92,24 @@ FEATURE_LABELS_JA: dict[str, str] = {
     "pace_scenario_match": "想定ペース×適性シナジー",
     "corner_gain_index": "3角〜直線ポジション進出度",
     "prev_outside_loss": "前走コーナー外回しロス補正",
+    "is_turf": "芝コースフラグ",
+    "track_moisture_code": "馬場含水悪化度",
+    "course_tightness": "小回り・短直線コース度",
+    "inside_rail_advantage": "小回り内枠×先行バイアス",
 }
 
 
+def _infer_course_tightness(course: str) -> float:
+    """開催コース名から小回り・短直線度 (1.0=小回り急コーナー, 0.5=標準, 0.0=大箱長直線) を返す。"""
+    if any(v in course for v in _TIGHT_VENUES):
+        return 1.0
+    if any(v in course for v in _WIDE_VENUES):
+        return 0.0
+    return 0.5
+
+
 def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
-    """出走馬リストから26次元の競馬ドメイン特徴量行列 (N, 26) を生成する。"""
+    """出走馬リストから30次元の競馬ドメイン特徴量行列 (N, 30) を生成する。"""
     if not entries:
         raise ValueError("出走馬リストが空のため特徴量行列を生成できません。")
 
@@ -119,6 +146,15 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
             high_pace_weight * entry.high_pace_aptitude
             + (1.0 - high_pace_weight) * entry.slow_pace_aptitude
         )
+        is_turf = 1.0 if "芝" in entry.course else 0.0
+        moisture = _TRACK_MOISTURE_MAP.get(entry.track_condition.strip(), 0.0)
+        tightness = _infer_course_tightness(entry.course)
+        is_front_runner = (
+            1.0 if entry.running_style in (RunningStyle.ESCAPE, RunningStyle.LEAD) else 0.0
+        )
+        inside_adv = (tightness - 0.3) * (1.0 - 2.0 * bracket_norm) + (
+            0.5 * tightness * is_front_runner
+        )
 
         rows.append(
             [
@@ -148,6 +184,10 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
                 float(pace_match),
                 float(entry.corner_gain_index),
                 float(entry.prev_outside_loss),
+                float(is_turf),
+                float(moisture),
+                float(tightness),
+                float(inside_adv),
             ]
         )
     return np.asarray(rows, dtype=np.float64)
