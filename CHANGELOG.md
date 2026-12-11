@@ -4,6 +4,19 @@
 
 ---
 
+## [1.3.0] - 2026-12-11
+
+### 追加 (Added)
+- **施策 A: 競走格（クラス壁）補正スピード指数 & 34次元ショック特徴量への拡張 (`kaggle_importer.py`, `feature_store.py`, `predictor.py`)**
+  - レース格（新馬/未勝利 `-4.0` 〜 G1 `+8.0`）をスピード指数に織り込み、「未勝利楽勝の昇級馬」と「重賞・OP僅差負けの実力馬」の格逆転バイアスを解消
+  - **鞍上強化ショック (`jockey_win_rate_delta`)**・**距離延長/短縮ショック (`distance_change_km`)**・**前走競走格差 (`prev_class_diff`)**・**距離短縮×先行シナジー (`shortening_front_synergy`)** を追加し、30次元から **34次元特徴量** へ進化
+- **施策 B: 展開連動モンテカルロ連勝式確率エンジン (`compute_monte_carlo_exotic_tables`, `compute_blended_exotic_tables` in `exotic.py`)**
+  - 潜在ペース変動ショックを用いた 5,000 試行ベクトル化 Gumbel-Max / Stern 模擬レースにより、「ハイペース総崩れ時の差し・追込セット突入」や「スロー前残りワンツー」の展開共分散を捕捉
+- **施策 C: レース混戦度（シャノン・エントロピー）自動フォーメーション分岐 (`classify_race_structure` in `exotic.py`, Web Dashboard)**
+  - 勝率分布のエントロピーと市場乖離度から `axis_dominant`（1強・軸固定流し）・`sleeper_value`（穴妙味馬・複勝&ワイド狙撃）・`wide_open`（大混戦・ワイド&馬連BOX防衛）・`standard_balanced` を自動判定し、レース構造に適合した 100円単位購入シートを生成
+
+---
+
 ## [1.2.0] - 2026-12-11
 
 ### 追加 (Added)

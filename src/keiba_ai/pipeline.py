@@ -55,6 +55,7 @@ class HybridKeibaPipeline:
             scored_horses=scored_horses,
             min_expected_value=self._settings.min_expected_value,
             stern_gamma=self._predictor.stern_gamma_for_mode(score_mode),
+            entries=entries,
         )
         race_name = entries[0].race_name
 
