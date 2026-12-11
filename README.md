@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-**34次元ドメイン特徴量（競走格クラス補正指数・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**Stern × 展開連動モンテカルロ連勝式確率エンジン & 混戦度（エントロピー）別自動フォーメーション配分**・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.3.0`）。
+**34次元ドメイン特徴量（競走格クラス補正指数・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**連勝式実オッズ歪み検知 & 展開連動モンテカルロ & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.4.0`）。
 
 ## アーキテクチャ概要
 
@@ -18,8 +18,8 @@
 4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
    - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定。超人気薄外れ値の単勝ノイズを除外する **Playable EV フィルタ（`odds <= 40.0` かつ `win_prob >= 4%`）** と組み合わせ、期待値の薄いレースを自動見送り（「ケン」判定）
    - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動サニタイズ & フェイルオーバー)**: 30次元特徴量・単勝EV・Stern 補正合成EVを入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替。幻覚馬番の自動サニタイズと配分比率100%正規化バリデータを備えた推奨買い目を生成
-5. **ローカル Web クオンツダッシュボード (`src/keiba_ai/web/`)**
-   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/portfolio`, `/api/walk-forward`, `/api/import-url`, `/api/import-result-url`, `/api/enrich`, `/api/dutching`, `/api/backtest`, `/api/backtest-exotic`, `/api/feature-importance`）により、**総予算からの JRA 100円単位購入シート自動配分**・**ウォークフォワード期間別 ROI SVG チャート**・単勝EV・Stern連勝式合成EV・Gemini推論・30次元特徴量重要度をブラウザ上で一括可視化
+5. **ローカル Web クオンツダッシュボード & 実戦自動精算ベット台帳 (`src/keiba_ai/web/`, `bet_ledger`)**
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/portfolio`, `/api/market-odds`, `/api/ledger`, `/api/ledger/record`, `/api/walk-forward`, `/api/crawl-status`, `/api/crawl-batch` 等）により、**連勝式実オッズ入力による券種間歪み狙撃**・**総予算からの JRA 100円単位購入シート自動配分**・**ワンクリック台帳記録 & レース結果取込時の自動払戻精算（エクイティカーブ描画）** をブラウザ上で一括運用可能
 
 ## 大規模 JRA 実データ・ウォークフォワード検証実績 (`v1.0.0`)
 
@@ -66,7 +66,7 @@ keiba-ai_with_gemini/
 │   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (37 tests)
+└── tests/                                # ユニット・統合テストスイート (39 tests)
 ```
 
 ## セットアップ手順
@@ -125,7 +125,10 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m keiba_ai predict --race-id 202612280611 --skip-ingest --dry-run
 .\.venv\Scripts\python.exe -m keiba_ai predict --race-id 202612280611 --skip-ingest --dry-run --score-mode pure
 .\.venv\Scripts\python.exe -m keiba_ai enrich --race-id 202612280611
-.\.venv\Scripts\python.exe -m keiba_ai dutching --budget 10000 --odds "単勝5=11.2,馬連3-5=7.5,ワイド5-6=4.8"
+# 発走前の連勝式実オッズ登録 -> 100円単位購入シートの実戦台帳記録 -> 確定結果取込で自動精算
+.\.venv\Scripts\python.exe -m keiba_ai import-odds --race-id 202612280611 --odds "馬連1-4=9.8,ワイド1-4=3.9-4.5"
+.\.venv\Scripts\python.exe -m keiba_ai ledger-record --race-id 202612280611 --budget 5000 --mode formation
+.\.venv\Scripts\python.exe -m keiba_ai ledger-status
 ```
 
 ## 品質検証（Lint / Type Check / Test）
