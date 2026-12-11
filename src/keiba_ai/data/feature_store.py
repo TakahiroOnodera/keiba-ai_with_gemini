@@ -13,6 +13,7 @@ from datetime import date
 from typing import Final
 
 from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.data.scraper import infer_race_class_code
 from keiba_ai.schemas import FeatureEnrichmentSummary, HorseEntry, RunningStyle
 
 _DIST_PATTERN: Final[re.Pattern[str]] = re.compile(r"(\d{3,4})\s*m?")
@@ -22,11 +23,16 @@ _JOCKEY_PRIOR_MEAN: Final[float] = 0.07
 _JOCKEY_PRIOR_STRENGTH: Final[float] = 15.0
 
 
+def parse_course_distance_m(course: str, default_m: int = 1800) -> int:
+    """コース文字列から競走距離 (m) を抽出する。"""
+    match = _DIST_PATTERN.search(course)
+    return int(match.group(1)) if match else default_m
+
+
 def parse_course_surface_and_bucket(course: str) -> tuple[str, str]:
     """コース文字列（例: '中山芝2500m', '東京ダ1600m'）から馬場区分と距離帯バケットを抽出する。"""
     surface = "芝" if "芝" in course else "ダ"
-    match = _DIST_PATTERN.search(course)
-    dist_m = int(match.group(1)) if match else 1800
+    dist_m = parse_course_distance_m(course, default_m=1800)
     if dist_m <= 1400:
         bucket = "sprint"
     elif dist_m <= 1700:
@@ -120,8 +126,14 @@ class DuckDBFeatureStore:
             before_race_id=race_id,
             max_starts_per_horse=8,
         )
+        prev_jockey_names = [
+            str(starts[0].get("jockey_name") or "")
+            for starts in horse_hist_map.values()
+            if starts and starts[0].get("jockey_name")
+        ]
+        all_jockey_names = list({*jockey_names, *prev_jockey_names})
         jockey_stats_map = self._repository.fetch_prior_jockey_stats(
-            jockey_names=jockey_names,
+            jockey_names=all_jockey_names,
             before_race_id=race_id,
             max_rides=300,
         )
@@ -280,6 +292,41 @@ class DuckDBFeatureStore:
                         max(_as_float(raw_out_loss, 0.0), 0.0),
                         2,
                     )
+
+                # 鞍上強化ショック (今走騎手勝率 - 前走騎手勝率)
+                curr_jwr = float(updates.get("jockey_win_rate", entry.jockey_win_rate))  # type: ignore[arg-type]
+                prev_jname = str(latest.get("jockey_name") or "")
+                prev_j_stat = jockey_stats_map.get(prev_jname)
+                if prev_j_stat is not None:
+                    p_rides, p_wins = prev_j_stat
+                    prev_jwr = (p_wins + _JOCKEY_PRIOR_MEAN * _JOCKEY_PRIOR_STRENGTH) / (
+                        p_rides + _JOCKEY_PRIOR_STRENGTH
+                    )
+                else:
+                    prev_jwr = curr_jwr
+                if overwrite_core_stats or abs(entry.jockey_win_rate_delta) < 1e-6:
+                    updates["jockey_win_rate_delta"] = round(curr_jwr - prev_jwr, 4)
+
+                # 距離増減ショック (今走距離 - 前走距離)
+                today_dist = parse_course_distance_m(entry.course)
+                raw_prev_dist = latest.get("distance_m")
+                prev_dist = (
+                    _as_int(raw_prev_dist, today_dist)
+                    if raw_prev_dist is not None
+                    else parse_course_distance_m(str(latest.get("course") or ""), today_dist)
+                )
+                if overwrite_core_stats or abs(entry.distance_change_m) < 1e-6:
+                    updates["distance_change_m"] = float(
+                        min(max(today_dist - prev_dist, -2400), 2400)
+                    )
+
+                # 前走競走格差 (前走クラス - 今走クラス: 正値ほど相手緩和)
+                today_cls = infer_race_class_code(entry.race_name)
+                raw_prev_cls = latest.get("race_class_code")
+                if raw_prev_cls is not None and (
+                    overwrite_core_stats or abs(entry.prev_class_diff) < 1e-6
+                ):
+                    updates["prev_class_diff"] = float(_as_int(raw_prev_cls, today_cls) - today_cls)
 
                 if not entry.qualitative_note.strip():
                     prev_pos = latest.get("finish_position")

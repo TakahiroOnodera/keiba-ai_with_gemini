@@ -69,6 +69,10 @@ FEATURE_NAMES: tuple[str, ...] = (
     "track_moisture_code",
     "course_tightness",
     "inside_rail_advantage",
+    "jockey_win_rate_delta",
+    "distance_change_km",
+    "prev_class_diff",
+    "shortening_front_synergy",
 )
 
 FEATURE_LABELS_JA: dict[str, str] = {
@@ -102,6 +106,10 @@ FEATURE_LABELS_JA: dict[str, str] = {
     "track_moisture_code": "馬場含水悪化度",
     "course_tightness": "小回り・短直線コース度",
     "inside_rail_advantage": "小回り内枠×先行バイアス",
+    "jockey_win_rate_delta": "鞍上強化・乗り替わりショック (Δ勝率)",
+    "distance_change_km": "距離延長・短縮ショック (km)",
+    "prev_class_diff": "前走競走格差 (相手緩和/昇級壁)",
+    "shortening_front_synergy": "距離短縮×先行押し切りシナジー",
 }
 
 
@@ -161,6 +169,10 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
         inside_adv = (tightness - 0.3) * (1.0 - 2.0 * bracket_norm) + (
             0.5 * tightness * is_front_runner
         )
+        dist_km = entry.distance_change_m / 1000.0
+        shortening_synergy = max(0.0, -entry.distance_change_m / 400.0) * (
+            1.0 if is_front_runner > 0.5 else 0.3
+        )
 
         rows.append(
             [
@@ -194,6 +206,10 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
                 float(moisture),
                 float(tightness),
                 float(inside_adv),
+                float(entry.jockey_win_rate_delta),
+                float(dist_km),
+                float(entry.prev_class_diff),
+                float(shortening_synergy),
             ]
         )
     return np.asarray(rows, dtype=np.float64)

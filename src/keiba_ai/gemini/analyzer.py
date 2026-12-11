@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from google import genai
 
 from keiba_ai.config import Settings
+from keiba_ai.ml.exotic import classify_race_structure
 from keiba_ai.schemas import (
     ExoticTicketCandidate,
     HorseEntry,
@@ -125,12 +126,14 @@ def format_race_context(
         if score_mode == "pure"
         else "Benter (純粋ML × 市場オッズ統合モード)"
     )
+    entropy, race_structure, formation_label = classify_race_structure(scored_horses)
     lines = [
         f"レースID: {first.race_id}",
         f"レース名: {first.race_name}",
         f"コース・馬場: {first.course} ({first.track_condition})",
         f"推論モード: {mode_desc}",
-        "--- 出走馬・オッズ非参照純粋ML評価 vs 市場人気・展開/隊列プロファイル ---",
+        f"混戦度エントロピー: {entropy:.2f} (構造: {race_structure} / {formation_label})",
+        "--- 出走馬・オッズ非参照純粋ML評価 vs 市場人気・ショック特徴量・隊列 ---",
     ]
     for entry in sorted(entries, key=lambda e: e.horse_number):
         sc = score_by_num[entry.horse_number]
@@ -138,13 +141,18 @@ def format_race_context(
         hw_str = f"{entry.horse_weight:.0f}kg[{entry.horse_weight_diff:+.0f}]"
         kick_str = f"{entry.last_3f_avg:.1f}s(対R差:{entry.closing_kick_index:+.2f}s)"
         pace_str = f"{entry.high_pace_aptitude:+.1f}/{entry.slow_pace_aptitude:+.1f}"
+        shock_str = (
+            f"鞍上Δ:{entry.jockey_win_rate_delta:+.1%}, "
+            f"距離Δ:{entry.distance_change_m:+.0f}m, "
+            f"前走格差:{entry.prev_class_diff:+.0f}"
+        )
         lines.append(
             f"{entry.horse_number}番 {entry.horse_name} "
             f"(枠:{entry.bracket_number}, 騎手:{entry.jockey_name}[勝率{jwr_str}], "
             f"斤量:{entry.weight_carried}kg, 馬体重:{hw_str}, "
             f"脚質:{entry.running_style.value}, 休養:{entry.days_since_last_race}日) | "
-            f"指数:{entry.speed_index:.1f}, 上3F:{kick_str}, "
-            f"ハイ/スロー適性:{pace_str}, "
+            f"クラス補正指数:{entry.speed_index:.1f}, 上3F:{kick_str}, "
+            f"ハイ/スロー適性:{pace_str}, {shock_str}, "
             f"進出度:{entry.corner_gain_index:+.2f}, 前走外ロス:{entry.prev_outside_loss:.1f} | "
             f"純粋ML:{sc.pure_rank}位(勝率{sc.pure_win_prob:.1%}) vs "
             f"市場:{sc.market_rank}番人気(単勝{entry.odds}倍, 乖離:{sc.rank_divergence:+d}) | "

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from itertools import combinations, permutations
 
@@ -15,8 +16,10 @@ import numpy as np
 from keiba_ai.schemas import (
     DutchingPlan,
     ExoticTicketCandidate,
+    HorseEntry,
     HybridPipelineResult,
     PortfolioTicketItem,
+    RunningStyle,
     ScoredHorse,
     TicketPortfolioSheet,
 )
@@ -165,6 +168,170 @@ def compute_race_exotic_tables(
     )
 
 
+_PACE_STYLE_LOADING: dict[RunningStyle, float] = {
+    RunningStyle.ESCAPE: -0.35,
+    RunningStyle.LEAD: -0.18,
+    RunningStyle.STALK: 0.15,
+    RunningStyle.CLOSER: 0.32,
+}
+
+
+def compute_monte_carlo_exotic_tables(
+    probs: dict[int, float],
+    entries: list[HorseEntry] | None = None,
+    stern_gamma: float = 0.78,
+    n_sims: int = 5_000,
+    pace_sigma: float = 0.42,
+    seed: int = 42,
+) -> RaceExoticTables:
+    """展開ペース潜在ショックを用いたモンテカルロ模擬レースにより相関付き連勝式テンソルを算出する。
+
+    ハイペース崩壊時に差し・追込勢が『セットで台頭』する正の共分散や、
+    スロー前残り時の先行ワンツー相関を捕捉し、ヒモ荒れ連勝式の過小評価を補正する。
+    """
+    if len(probs) < 2 or n_sims < 100:
+        return compute_race_exotic_tables(probs, stern_gamma=stern_gamma)
+
+    horse_nums = sorted(probs.keys())
+    n = len(horse_nums)
+    index_map = {num: idx for idx, num in enumerate(horse_nums)}
+    raw_p = np.array([max(probs[num], 1e-9) for num in horse_nums], dtype=np.float64)
+    p1 = raw_p / np.sum(raw_p)
+
+    lam = np.zeros(n, dtype=np.float64)
+    if entries:
+        entry_by_num = {e.horse_number: e for e in entries}
+        for idx, num in enumerate(horse_nums):
+            ent = entry_by_num.get(num)
+            if ent is not None:
+                base_l = _PACE_STYLE_LOADING.get(ent.running_style, 0.0)
+                apt_l = 0.02 * (ent.high_pace_aptitude - ent.slow_pace_aptitude)
+                lam[idx] = min(max(base_l + apt_l, -0.65), 0.65)
+        lam = lam - float(np.sum(p1 * lam))
+
+    rng = np.random.default_rng(seed)
+    pace_shock = rng.standard_normal((n_sims, 1)) * pace_sigma
+    log_p = np.log(p1)
+    var_comp = 0.5 * ((pace_sigma * lam) ** 2)
+
+    u1 = (log_p - var_comp)[None, :] + pace_shock * lam[None, :] + rng.gumbel(size=(n_sims, n))
+    first_idx = np.argmax(u1, axis=1)
+
+    u23 = (stern_gamma * log_p)[None, :] + pace_shock * lam[None, :] + rng.gumbel(size=(n_sims, n))
+    sim_rows = np.arange(n_sims)
+    u23[sim_rows, first_idx] = -1e9
+
+    second_idx = np.argmax(u23, axis=1)
+    win_counts = np.bincount(first_idx, minlength=n).astype(np.float64)
+    exacta = np.zeros((n, n), dtype=np.float64)
+    np.add.at(exacta, (first_idx, second_idx), 1.0)
+    exacta /= float(n_sims)
+    quinella = exacta + exacta.T
+
+    wide = np.zeros((n, n), dtype=np.float64)
+    trifecta = np.zeros((n, n, n), dtype=np.float64)
+    trio = np.zeros((n, n, n), dtype=np.float64)
+
+    if n >= 3:
+        u23[sim_rows, second_idx] = -1e9
+        third_idx = np.argmax(u23, axis=1)
+        np.add.at(trifecta, (first_idx, second_idx, third_idx), 1.0)
+        trifecta /= float(n_sims)
+        trio = (
+            trifecta
+            + trifecta.transpose(0, 2, 1)
+            + trifecta.transpose(1, 0, 2)
+            + trifecta.transpose(1, 2, 0)
+            + trifecta.transpose(2, 0, 1)
+            + trifecta.transpose(2, 1, 0)
+        )
+        wide = np.sum(trio, axis=2)
+        np.fill_diagonal(wide, 0.0)
+
+    win_vec = win_counts / float(n_sims)
+    if n >= 8:
+        place = win_vec + np.sum(exacta, axis=0) + np.sum(trifecta, axis=(0, 1))
+    elif n >= 5:
+        place = win_vec + np.sum(exacta, axis=0)
+    else:
+        place = win_vec.copy()
+
+    return RaceExoticTables(
+        horse_numbers=horse_nums,
+        index_map=index_map,
+        win=win_vec,
+        place=np.clip(place, 0.0, 1.0),
+        exacta=exacta,
+        quinella=quinella,
+        wide=wide,
+        trifecta=trifecta,
+        trio=trio,
+    )
+
+
+def compute_blended_exotic_tables(
+    probs: dict[int, float],
+    entries: list[HorseEntry] | None = None,
+    stern_gamma: float = 0.78,
+    mc_weight: float = 0.50,
+) -> RaceExoticTables:
+    """Stern テンソルと展開モンテカルロテンソルを統合し周辺精度と展開共分散を両立する。"""
+    stern_tbl = compute_race_exotic_tables(probs, stern_gamma=stern_gamma)
+    if not entries or len(probs) < 3 or mc_weight <= 0.0:
+        return stern_tbl
+    mc_tbl = compute_monte_carlo_exotic_tables(
+        probs=probs,
+        entries=entries,
+        stern_gamma=stern_gamma,
+    )
+    w = min(max(mc_weight, 0.0), 1.0)
+    return RaceExoticTables(
+        horse_numbers=stern_tbl.horse_numbers,
+        index_map=stern_tbl.index_map,
+        win=(1.0 - w) * stern_tbl.win + w * mc_tbl.win,
+        place=np.clip((1.0 - w) * stern_tbl.place + w * mc_tbl.place, 0.0, 1.0),
+        exacta=(1.0 - w) * stern_tbl.exacta + w * mc_tbl.exacta,
+        quinella=(1.0 - w) * stern_tbl.quinella + w * mc_tbl.quinella,
+        wide=(1.0 - w) * stern_tbl.wide + w * mc_tbl.wide,
+        trifecta=(1.0 - w) * stern_tbl.trifecta + w * mc_tbl.trifecta,
+        trio=(1.0 - w) * stern_tbl.trio + w * mc_tbl.trio,
+    )
+
+
+def compute_race_entropy(scored_horses: list[ScoredHorse]) -> float:
+    """勝率分布の正規化シャノン・エントロピー (0.0=完全1強 〜 1.0=完全均等混戦) を算出する。"""
+    if len(scored_horses) <= 1:
+        return 0.0
+    raw = [max(h.win_prob, 1e-9) for h in scored_horses]
+    total = sum(raw)
+    probs = [p / total for p in raw]
+    entropy = -sum(p * math.log(p) for p in probs)
+    norm_ent = entropy / math.log(len(probs))
+    return round(min(max(norm_ent, 0.0), 1.0), 4)
+
+
+def classify_race_structure(
+    scored_horses: list[ScoredHorse],
+) -> tuple[float, str, str]:
+    """勝率エントロピーと市場乖離から (混戦度, 構造コード, フォーメーション名) を判定する。"""
+    if not scored_horses:
+        return 0.0, "standard_balanced", "標準期待値ポートフォリオ"
+    entropy = compute_race_entropy(scored_horses)
+    top_horse = max(scored_horses, key=lambda h: h.win_prob)
+    sleepers = [
+        h
+        for h in sorted(scored_horses, key=lambda x: (-x.rank_divergence, x.pure_rank))
+        if h.rank_divergence >= 2 and h.pure_rank <= 4 and h.odds <= 50.0
+    ]
+    if top_horse.win_prob >= 0.28 and entropy <= 0.86 and top_horse.rank_divergence >= -1:
+        return entropy, "axis_dominant", "1強・軸固定流しフォーメーション"
+    if sleepers and (entropy >= 0.80 or sleepers[0].rank_divergence >= 3):
+        return entropy, "sleeper_value", "穴妙味馬・複勝&ワイド狙撃フォーメーション"
+    if entropy >= 0.90 and top_horse.win_prob < 0.22:
+        return entropy, "wide_open", "大混戦・ワイド&馬連ボックス防衛フォーメーション"
+    return entropy, "standard_balanced", "標準期待値バランス・フォーメーション"
+
+
 def compute_exacta_prob(
     probs: dict[int, float],
     first: int,
@@ -307,6 +474,7 @@ def generate_top_exotic_candidates(
     top_k_per_type: int = 3,
     market_odds_map: dict[str, float] | None = None,
     stern_gamma: float = 1.0,
+    entries: list[HorseEntry] | None = None,
 ) -> list[ExoticTicketCandidate]:
     """馬連・ワイド・三連複の理論確率上位組み合わせ・推定市場オッズ・必要最低オッズを生成する。"""
     if len(scored_horses) < 2:
@@ -314,7 +482,11 @@ def generate_top_exotic_candidates(
 
     model_probs = _normalized_prob_map(scored_horses)
     mkt_probs = _market_implied_prob_map(scored_horses)
-    model_tbl = compute_race_exotic_tables(model_probs, stern_gamma=stern_gamma)
+    model_tbl = compute_blended_exotic_tables(
+        model_probs,
+        entries=entries,
+        stern_gamma=stern_gamma,
+    )
     mkt_tbl = compute_race_exotic_tables(mkt_probs, stern_gamma=stern_gamma)
 
     horse_nums = model_tbl.horse_numbers
@@ -458,20 +630,100 @@ def _lookup_ticket_metrics(
     return None
 
 
+def _build_structure_specific_candidates(
+    structure: str,
+    scored: list[ScoredHorse],
+    horse_map: dict[int, ScoredHorse],
+    model_tbl: RaceExoticTables,
+    mkt_tbl: RaceExoticTables,
+) -> list[tuple[str, list[int], float, float, float, str]]:
+    """レース構造（1強軸 / 穴妙味 / 大混戦）に特化したフォーメーション買い目候補を生成する。"""
+    by_prob = sorted(scored, key=lambda h: (-h.win_prob, h.pure_rank))
+    by_pure = sorted(scored, key=lambda h: (h.pure_rank, -h.win_prob))
+    pool: list[tuple[str, list[int], float, float, float, str]] = []
+
+    def _add(bt: str, nums: list[int], label: str) -> None:
+        m = _lookup_ticket_metrics(bt, nums, horse_map, model_tbl, mkt_tbl)
+        if m is None:
+            return
+        p_hit, est_o = m
+        if est_o <= 150.0 and p_hit >= 0.012:
+            pool.append((bt, nums, p_hit, max(est_o, 1.05), p_hit * est_o, label))
+
+    if structure == "axis_dominant" and len(by_prob) >= 2:
+        axis = by_prob[0]
+        partners = [h for h in by_pure if h.horse_number != axis.horse_number][:3]
+        if axis.odds >= 1.5:
+            _add("単勝", [axis.horse_number], f"1強不動軸 {axis.horse_name} 単勝")
+        for pt in partners:
+            _add("馬単", [axis.horse_number, pt.horse_number], f"1強1着固定→{pt.horse_name}")
+            _add("馬連", [axis.horse_number, pt.horse_number], f"1強軸流し({pt.horse_name})")
+        if len(partners) >= 2:
+            _add(
+                "三連複",
+                [axis.horse_number, partners[0].horse_number, partners[1].horse_number],
+                "1強軸・純粋ML上位本線三連複",
+            )
+
+    elif structure == "sleeper_value":
+        sleepers = [
+            h
+            for h in sorted(scored, key=lambda x: (-x.rank_divergence, x.pure_rank))
+            if h.rank_divergence >= 2 and h.pure_rank <= 4 and h.odds <= 50.0
+        ]
+        if sleepers:
+            sl = sleepers[0]
+            anchors = [h for h in by_prob if h.horse_number != sl.horse_number][:3]
+            _add(
+                "複勝",
+                [sl.horse_number],
+                f"穴妙味+{sl.rank_divergence} ({sl.horse_name}) 複勝押さえ",
+            )
+            if sl.odds <= 35.0:
+                _add("単勝", [sl.horse_number], f"穴妙味+{sl.rank_divergence} 単勝一撃")
+            for anc in anchors[:2]:
+                _add(
+                    "ワイド",
+                    [sl.horse_number, anc.horse_number],
+                    f"穴妙味×実力上位({anc.horse_name}) ワイド本線",
+                )
+                _add(
+                    "馬連",
+                    [sl.horse_number, anc.horse_number],
+                    f"穴妙味×実力上位({anc.horse_name}) 馬連ボーナス",
+                )
+
+    elif structure == "wide_open" and len(by_pure) >= 3:
+        box_horses = by_pure[:4]
+        for h1, h2 in combinations(box_horses[:3], 2):
+            _add("ワイド", [h1.horse_number, h2.horse_number], "混戦・純粋ML上位ワイドBOX")
+            _add("馬連", [h1.horse_number, h2.horse_number], "混戦・純粋ML上位馬連BOX")
+        _add(
+            "三連複",
+            [box_horses[0].horse_number, box_horses[1].horse_number, box_horses[2].horse_number],
+            "混戦・純粋MLトップ3三連複",
+        )
+
+    pool.sort(key=lambda x: x[4], reverse=True)
+    return pool
+
+
 def build_ticket_portfolio_sheet(
     pipeline_result: HybridPipelineResult,
     total_budget: int = 5_000,
-    mode: str = "kelly",
+    mode: str = "formation",
     min_expected_value: float = 1.05,
     max_tickets: int = 5,
     stern_gamma: float = 0.78,
+    entries: list[HorseEntry] | None = None,
 ) -> TicketPortfolioSheet:
-    """推論結果と総予算から JRA 100円単位の即購入可能な馬券ポートフォリオシートを構築する。"""
+    """推論結果・混戦度エントロピー・総予算から JRA 100円単位の馬券購入シートを構築する。"""
     if total_budget < 100:
         raise ValueError("総予算は100円以上で指定してください。")
-    resolved_mode = mode if mode in ("kelly", "dutching", "gemini") else "kelly"
+    resolved_mode = mode if mode in ("formation", "kelly", "dutching", "gemini") else "formation"
     total_units = total_budget // 100
     scored = pipeline_result.scored_horses
+    entropy, race_structure, formation_label = classify_race_structure(scored)
     if not scored:
         return TicketPortfolioSheet(
             race_id=pipeline_result.race_id,
@@ -483,13 +735,20 @@ def build_ticket_portfolio_sheet(
             synthetic_odds=0.0,
             expected_return_yen=0,
             expected_roi_pct=0.0,
+            race_entropy=entropy,
+            race_structure=race_structure,
+            formation_label=formation_label,
             items=[],
         )
 
     horse_map = {h.horse_number: h for h in scored}
     model_probs = _normalized_prob_map(scored)
     mkt_probs = _market_implied_prob_map(scored)
-    model_tbl = compute_race_exotic_tables(model_probs, stern_gamma=stern_gamma)
+    model_tbl = compute_blended_exotic_tables(
+        model_probs,
+        entries=entries,
+        stern_gamma=stern_gamma,
+    )
     mkt_tbl = compute_race_exotic_tables(mkt_probs, stern_gamma=stern_gamma)
 
     raw_candidates: list[tuple[str, list[int], float, float, float, str, float]] = []
@@ -518,10 +777,23 @@ def build_ticket_portfolio_sheet(
                 )
             )
 
+    if not raw_candidates and resolved_mode == "formation":
+        struct_pool = _build_structure_specific_candidates(
+            structure=race_structure,
+            scored=scored,
+            horse_map=horse_map,
+            model_tbl=model_tbl,
+            mkt_tbl=mkt_tbl,
+        )
+        passing_st = [q for q in struct_pool if q[4] >= min_expected_value]
+        if passing_st:
+            for bt, nums, p_hit, est_o, est_ev, note in passing_st:
+                raw_candidates.append((bt, nums, p_hit, est_o, est_ev, note, 0.0))
+
     if not raw_candidates:
         if resolved_mode == "gemini":
             resolved_mode = "kelly"
-        # 定量 Playable 単勝 + Stern 連勝式候補を統合収集
+        # 定量 Playable 単勝 + Stern/MonteCarlo 連勝式候補を統合収集
         all_quant: list[tuple[str, list[int], float, float, float, str]] = []
         for h in scored:
             if h.odds <= 40.0 and h.win_prob >= 0.04:
@@ -645,5 +917,8 @@ def build_ticket_portfolio_sheet(
         synthetic_odds=round(syn_odds, 3),
         expected_return_yen=exp_return_yen,
         expected_roi_pct=round(exp_roi, 2),
+        race_entropy=entropy,
+        race_structure=race_structure,
+        formation_label=formation_label,
         items=items,
     )

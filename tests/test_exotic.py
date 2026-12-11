@@ -7,8 +7,11 @@ from itertools import combinations, permutations
 import pytest
 
 from keiba_ai.ml.exotic import (
+    build_ticket_portfolio_sheet,
+    classify_race_structure,
     compute_dutching_allocation,
     compute_exacta_prob,
+    compute_monte_carlo_exotic_tables,
     compute_place_prob,
     compute_quinella_prob,
     compute_race_exotic_tables,
@@ -17,7 +20,13 @@ from keiba_ai.ml.exotic import (
     format_combination_key,
     generate_top_exotic_candidates,
 )
-from keiba_ai.schemas import ScoredHorse
+from keiba_ai.schemas import (
+    HorseEntry,
+    HybridPipelineResult,
+    InvestmentDecision,
+    RunningStyle,
+    ScoredHorse,
+)
 
 
 def _sample_scored_horses() -> list[ScoredHorse]:
@@ -156,3 +165,152 @@ def test_stern_gamma_conservation_and_directional_bias_correction() -> None:
     assert format_combination_key("馬単", [8, 3]) == "8-3"
     assert format_combination_key("三連複", [9, 2, 5]) == "2-5-9"
     assert format_combination_key("三連単", [9, 2, 5]) == "9-2-5"
+
+
+def test_monte_carlo_pace_covariance_and_entropy_auto_formations() -> None:
+    """展開連動モンテカルロの追込共分散上昇および混戦度別フォーメーション自動分岐を検証する。"""
+    probs = {1: 0.30, 2: 0.30, 3: 0.20, 4: 0.20}
+    entries = [
+        HorseEntry(
+            race_id="2026122801",
+            race_name="展開検証S",
+            course="中山芝1800m",
+            track_condition="良",
+            horse_number=1,
+            horse_name="逃げA",
+            jockey_name="J1",
+            weight_carried=57.0,
+            odds=3.0,
+            last_3f_avg=35.5,
+            speed_index=95.0,
+            running_style=RunningStyle.ESCAPE,
+        ),
+        HorseEntry(
+            race_id="2026122801",
+            race_name="展開検証S",
+            course="中山芝1800m",
+            track_condition="良",
+            horse_number=2,
+            horse_name="逃げB",
+            jockey_name="J2",
+            weight_carried=57.0,
+            odds=3.2,
+            last_3f_avg=35.5,
+            speed_index=95.0,
+            running_style=RunningStyle.ESCAPE,
+        ),
+        HorseEntry(
+            race_id="2026122801",
+            race_name="展開検証S",
+            course="中山芝1800m",
+            track_condition="良",
+            horse_number=3,
+            horse_name="追込C",
+            jockey_name="J3",
+            weight_carried=57.0,
+            odds=6.5,
+            last_3f_avg=33.8,
+            speed_index=93.0,
+            running_style=RunningStyle.CLOSER,
+            high_pace_aptitude=6.0,
+        ),
+        HorseEntry(
+            race_id="2026122801",
+            race_name="展開検証S",
+            course="中山芝1800m",
+            track_condition="良",
+            horse_number=4,
+            horse_name="追込D",
+            jockey_name="J4",
+            weight_carried=57.0,
+            odds=7.0,
+            last_3f_avg=33.7,
+            speed_index=93.0,
+            running_style=RunningStyle.CLOSER,
+            high_pace_aptitude=6.0,
+        ),
+    ]
+    indep_tbl = compute_race_exotic_tables(probs, stern_gamma=0.80)
+    mc_tbl = compute_monte_carlo_exotic_tables(
+        probs,
+        entries=entries,
+        stern_gamma=0.80,
+        n_sims=12_000,
+        pace_sigma=0.55,
+        seed=7,
+    )
+    # 追込C(idx=2)と追込D(idx=3)の同時連対(馬連)確率は、ハイペース共分散により独立Sternを上回る
+    assert float(mc_tbl.quinella[2, 3]) > float(indep_tbl.quinella[2, 3])
+    assert float(mc_tbl.exacta.sum()) == pytest.approx(1.0, abs=1e-5)
+
+    # 1強型 vs 穴妙味型の構造分類とフォーメーション構築検証
+    dominant_scored = [
+        ScoredHorse(
+            horse_number=1,
+            horse_name="絶対軸",
+            odds=2.0,
+            raw_score=2.0,
+            win_prob=0.62,
+            expected_value=1.24,
+            pure_win_prob=0.60,
+            pure_rank=1,
+            market_rank=1,
+            rank_divergence=0,
+        ),
+        ScoredHorse(
+            horse_number=2,
+            horse_name="相手B",
+            odds=6.0,
+            raw_score=0.4,
+            win_prob=0.20,
+            expected_value=1.20,
+            pure_win_prob=0.21,
+            pure_rank=2,
+            market_rank=2,
+            rank_divergence=0,
+        ),
+        ScoredHorse(
+            horse_number=3,
+            horse_name="相手C",
+            odds=12.0,
+            raw_score=-0.2,
+            win_prob=0.10,
+            expected_value=1.20,
+            pure_win_prob=0.11,
+            pure_rank=3,
+            market_rank=3,
+            rank_divergence=0,
+        ),
+        ScoredHorse(
+            horse_number=4,
+            horse_name="薄目D",
+            odds=20.0,
+            raw_score=-0.8,
+            win_prob=0.08,
+            expected_value=1.60,
+            pure_win_prob=0.08,
+            pure_rank=4,
+            market_rank=4,
+            rank_divergence=0,
+        ),
+    ]
+    ent_dom, struct_dom, _ = classify_race_structure(dominant_scored)
+    assert struct_dom == "axis_dominant"
+    assert ent_dom < 0.80
+
+    pipe_dom = HybridPipelineResult(
+        race_id="2026122801",
+        race_name="1強検証S",
+        scored_horses=dominant_scored,
+        top_exotic_candidates=[],
+        decision=InvestmentDecision(
+            should_invest=True,
+            invest_probability=0.9,
+            confidence=0.9,
+            pace_scenario="middle_pace",
+        ),
+    )
+    sheet_dom = build_ticket_portfolio_sheet(pipe_dom, total_budget=4_000, mode="formation")
+    assert sheet_dom.race_structure == "axis_dominant"
+    assert sheet_dom.allocated_total == 4_000
+    assert all(1 in it.horse_numbers for it in sheet_dom.items)
