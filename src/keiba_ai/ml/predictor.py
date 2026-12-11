@@ -371,6 +371,7 @@ class QuantitativePredictor:
         rank_weight: float = 0.0,
         pure_logit_scale: float = 1.0,
         pure_stern_gamma: float = 1.0,
+        val_ratio: float = 0.25,
     ) -> None:
         self._fund_alpha = fund_alpha
         self._market_beta = market_beta
@@ -379,6 +380,7 @@ class QuantitativePredictor:
         self._rank_weight = rank_weight
         self._pure_logit_scale = pure_logit_scale
         self._pure_stern_gamma = pure_stern_gamma
+        self._val_ratio = val_ratio
         self._rank_booster: lgb.Booster | None = rank_booster
 
         if booster is not None:
@@ -414,6 +416,8 @@ class QuantitativePredictor:
                         self._pure_stern_gamma = float(calib_data["pure_stern_gamma"])
                     else:
                         self._pure_stern_gamma = self._stern_gamma
+                    if "val_ratio" in calib_data:
+                        self._val_ratio = min(max(float(calib_data["val_ratio"]), 0.01), 0.80)
             else:
                 self._booster = None
                 self._rank_booster = None
@@ -441,6 +445,11 @@ class QuantitativePredictor:
         return self._pure_stern_gamma if mode == "pure" else self._stern_gamma
 
     @property
+    def val_ratio(self) -> float:
+        """モデル学習時にホールドアウトされた時系列検証比率 (val_ratio) を返す。"""
+        return self._val_ratio
+
+    @property
     def calibration_params(self) -> dict[str, float]:
         """現在適用されているアンサンブル重み・Pure温度係数・Benter係数・Stern減衰係数を返す。"""
         return {
@@ -451,6 +460,7 @@ class QuantitativePredictor:
             "fund_alpha": round(self._fund_alpha, 4),
             "market_beta": round(self._market_beta, 4),
             "stern_gamma": round(self._stern_gamma, 4),
+            "val_ratio": round(self._val_ratio, 4),
         }
 
     def get_feature_importances(self) -> list[FeatureImportanceItem]:
