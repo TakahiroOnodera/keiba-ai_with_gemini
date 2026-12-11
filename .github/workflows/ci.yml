@@ -102,3 +102,36 @@ jobs:
             echo "Arming GitHub native auto-merge for PR #$PR_NUM..."
             gh pr merge "$PR_NUM" --repo "$GITHUB_REPOSITORY" --auto --merge --delete-branch
           fi
+
+  auto-release-main:
+    needs: lint-and-test
+    if: github.event_name == 'push' && github.ref_name == 'main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Publish GitHub Release if version tag does not exist
+        run: |
+          python3 - << 'PY'
+          import pathlib, re, tomllib
+
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          ver = data["project"]["version"]
+          pathlib.Path("/tmp/version.txt").write_text(ver, encoding="utf-8")
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          m = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
+          notes = m.group(1).strip() if m else f"Automated release v{ver}"
+          notes = re.sub(r"\n---\s*\Z", "", notes).strip()
+          pathlib.Path("/tmp/release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+          TAG="v$(cat /tmp/version.txt)"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists."
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main --title "$TAG" --notes-file /tmp/release_notes.md
+          fi
