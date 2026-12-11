@@ -332,6 +332,53 @@ class ExoticBacktestReport(BaseModel):
     )
 
 
+class WalkForwardFoldResult(BaseModel):
+    """ウォークフォワード時系列検証における個別期間（Fold）の評価結果。"""
+
+    fold_index: int = Field(ge=1, description="時系列ウィンドウ番号 (1..K)")
+    train_races: int = Field(ge=1, description="当該Foldの累積学習レース数")
+    test_races: int = Field(ge=1, description="当該Foldの未知検証レース数")
+    period_start_race_id: str = Field(description="検証期間の開始 race_id")
+    period_end_race_id: str = Field(description="検証期間の終了 race_id")
+    val_logloss: float = Field(ge=0.0, description="検証期間の LogLoss")
+    val_top1_accuracy: float = Field(ge=0.0, le=1.0, description="検証期間の1位指名馬勝率")
+    single_bet_races: int = Field(ge=0, description="単勝参戦レース数")
+    single_roi_pct: float = Field(ge=0.0, description="単勝回収率（%）")
+    single_net_profit: int = Field(description="単勝純損益（円）")
+    exotic_bet_races: int = Field(ge=0, description="複合馬券参戦レース数")
+    exotic_roi_pct: float = Field(ge=0.0, description="複合馬券回収率（%）")
+    exotic_net_profit: int = Field(description="複合馬券純損益（円）")
+
+
+class WalkForwardReport(BaseModel):
+    """複数期間 Expanding-Window ウォークフォワード時系列バックテストの総合結果。"""
+
+    strategy: str = Field(description="資金配分方式（flat / kelly）")
+    num_folds: int = Field(ge=2, description="時系列検証ウィンドウ分割数")
+    initial_train_ratio: float = Field(gt=0.0, lt=1.0, description="初期学習ウィンドウ比率")
+    min_expected_value: float = Field(description="適用した最小期待値（EV）閾値")
+    total_available_races: int = Field(ge=0, description="全確定レース総数")
+    total_evaluated_races: int = Field(ge=0, description="全Fold合計の未知評価レース数")
+    mean_val_logloss: float = Field(ge=0.0, description="全Fold平均の検証 LogLoss")
+    mean_top1_accuracy: float = Field(ge=0.0, le=1.0, description="全Fold平均の1位指名馬勝率")
+    single_total_staked: int = Field(ge=0, description="単勝総投資金額（円）")
+    single_total_return: int = Field(ge=0, description="単勝総払戻金額（円）")
+    single_net_profit: int = Field(description="単勝累計純損益（円）")
+    single_overall_roi_pct: float = Field(ge=0.0, description="単勝通算回収率（%）")
+    single_profitable_folds: int = Field(ge=0, description="単勝プラス収支（または無損失）Fold数")
+    exotic_total_staked: int = Field(ge=0, description="複合馬券総投資金額（円）")
+    exotic_total_return: int = Field(ge=0, description="複合馬券総払戻金額（円）")
+    exotic_net_profit: int = Field(description="複合馬券累計純損益（円）")
+    exotic_overall_roi_pct: float = Field(ge=0.0, description="複合馬券通算回収率（%）")
+    exotic_profitable_folds: int = Field(
+        ge=0, description="複合馬券プラス収支（または無損失）Fold数"
+    )
+    folds: list[WalkForwardFoldResult] = Field(
+        default_factory=list,
+        description="各時系列Foldごとの成績推移リスト",
+    )
+
+
 class InvestmentDecision(BaseModel):
     """Gemini Decisions API (gemini-decision-1) および期待値ゲートによる投資可否判定。"""
 

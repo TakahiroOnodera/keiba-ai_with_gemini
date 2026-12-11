@@ -211,13 +211,13 @@ def _fit_stern_gamma(
     return 1.0
 
 
-def train_and_evaluate_from_races(
+def train_ensemble_predictor_from_races(
     completed_races: dict[str, list[HorseEntry]],
     val_ratio: float = 0.25,
     num_boost_round: int = 80,
     model_out_path: Path | None = None,
-) -> tuple[lgb.Booster, TrainingMetrics]:
-    """確定済みレース辞書を時系列分割し、Binary × LambdaMART アンサンブルを3段階較正で学習する。"""
+) -> tuple[QuantitativePredictor, lgb.Booster, TrainingMetrics]:
+    """確定済みレース群を時系列分割し、3段階較正済みのアンサンブル予測器・Booster・指標を返す。"""
     train_ids, val_ids = split_train_val_race_ids(completed_races, val_ratio=val_ratio)
 
     # 学習セット末尾 20% をアンサンブル・Benter・Stern 確率較正用に分離（検証セット完全非接触）
@@ -399,5 +399,21 @@ def train_and_evaluate_from_races(
         stern_gamma=round(stern_gamma, 4),
         feature_importances=importances,
         model_path=saved_path_str,
+    )
+    return predictor, binary_booster, metrics
+
+
+def train_and_evaluate_from_races(
+    completed_races: dict[str, list[HorseEntry]],
+    val_ratio: float = 0.25,
+    num_boost_round: int = 80,
+    model_out_path: Path | None = None,
+) -> tuple[lgb.Booster, TrainingMetrics]:
+    """確定済みレース辞書を時系列分割し、Binary × LambdaMART アンサンブルを3段階較正で学習する。"""
+    _, binary_booster, metrics = train_ensemble_predictor_from_races(
+        completed_races=completed_races,
+        val_ratio=val_ratio,
+        num_boost_round=num_boost_round,
+        model_out_path=model_out_path,
     )
     return binary_booster, metrics

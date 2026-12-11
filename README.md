@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-26次元ドメイン特徴量（展開ペース・コーナー隊列バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**DuckDB ローカル特徴量ストア（過去走26特徴量・自動補完）**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 実払戻マルチ券種バックテスト基盤と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.8.0`）。
+30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**DuckDB ローカル特徴量ストア（過去走特徴量・自動補完）**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.9.0`）。
 
 ## アーキテクチャ概要
 
@@ -11,10 +11,10 @@
    - **日本語・英語 CSV 自動正規化 & スレッドセーフ DuckDB (`repository.py`)**: 出走表（`race_entries`）および公式確定払戻（`race_payouts`）を **Pydantic v2** で検証し、`RLock` + カーソル分離によりマルチスレッド環境でも安全に **DuckDB** へ冪等格納
    - **出馬表 HTML パーサー & DuckDB 過去走特徴量ストア自動補完 (`scraper.py`, `feature_store.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および枠番・馬体重増減 `492(+2)` 抽出に対応。指数列を持たない生出馬表 HTML や最小4列 CSV（`race_id,馬番,馬名,オッズ`）を取り込む際、当該レースより前（`race_id < target`）の DuckDB 過去走・騎手履歴から **26次元特徴量（実績指数・休養日数・芝ダ/距離適性・展開耐性・外回しロス・経験ベイズ騎手勝率）を手作業ゼロで自動ルックアップ補完**
 2. **定量予測・Stern 補正連勝式確率層 (`src/keiba_ai/ml/`)**
-   - **26次元 LightGBM Binary × LambdaMART アンサンブル + 3段階最尤較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外した **26次元特徴量** を用い、①1着特化の二値分類モデルと ②全着順序列（1着〜掲示板〜下位）から学習する **LambdaMART (`lambdarank`) モデル** を並列学習。検証データ非接触の較正分割にて、(1) Plackett-Luce 上位3着順序尤度による純粋MLアンサンブル重み $(w_{\text{bin}}, w_{\text{rank}})$、(2) Benter (1994) ロジット重み $(\alpha, \beta)$、(3) 2・3着条件付き確率の **Stern (1990) 減衰係数 $\gamma$** を3段階最尤推定
+   - **30次元 LightGBM Binary × LambdaMART アンサンブル + 3段階最尤較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から除外した **30次元特徴量**（スピード・上がり・対レース上がり優位・ハイ/スローペース耐性・3角進出度・前走外回しロスに加え、**芝/ダ区分・馬場含水悪化度・小回り/大箱コース形状・小回り内枠×先行バイアス** を統合）を用い、①1着特化の二値分類モデルと ②全着順序列から学習する **LambdaMART (`lambdarank`) モデル** を並列学習。検証データ非接触の較正分割にて、(1) Plackett-Luce 上位3着順序尤度によるアンサンブル重み $(w_{\text{bin}}, w_{\text{rank}})$、(2) Benter (1994) ロジット重み $(\alpha, \beta)$、(3) **Stern (1990) 減衰係数 $\gamma$** を3段階最尤推定
    - **Stern / Harville 連勝式テンソルエンジン & ダッチング配分 (`exotic.py`)**: NumPy 3次元テンソル演算により複勝（JRA 出走頭数別 2/3着払い準拠）・馬単・馬連・ワイド・三連複・三連単の理論的中確率および単勝オッズ由来の推定市場オッズ・合成期待値（Estimated EV）を一括算出し、100円単位の均等払戻配分を計算
-3. **単勝・複合馬券バックテスト・資金管理層 (`src/keiba_ai/backtest/`)**
-   - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）および複合馬券（単勝・複勝・ワイド・馬連・馬単・三連複・三連単）マルチチケット・バックテスト（`run_exotic_backtest`：券種別プレイアビリティ境界・定額 `flat` ／上限キャップ付きフラクショナル・ケリー基準 `kelly`・券種別 ROI 内訳出力）
+3. **単勝・複合馬券・ウォークフォワード時系列バックテスト層 (`src/keiba_ai/backtest/`)**
+   - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）、複合馬券マルチチケット・バックテスト（`run_exotic_backtest`）、および複数期間にわたり学習ウィンドウを段階拡大して未知期間の安定性を検証する **Expanding-Window ウォークフォワード検証（`run_walk_forward_backtest`）** を実装
 4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
    - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定し、期待値の薄いレースを自動見送り（「ケン」判定）
    - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動フェイルオーバー)**: 単勝EVおよび Stern/Harville 連勝式評価を入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替して推奨買い目を生成
@@ -34,7 +34,7 @@ keiba-ai_with_gemini/
 │   └── sample_shutuba.html               # HTML インポート検証用サンプル出馬表
 ├── pyproject.toml                        # パッケージ依存関係・Ruff・Pytest 設定
 ├── src/keiba_ai/
-│   ├── __main__.py                       # 統合 CLI (predict / train / backtest / backtest-exotic / import-kaggle / import-html / enrich / dutching / feature-importance / serve)
+│   ├── __main__.py                       # 統合 CLI (predict / train / backtest / backtest-exotic / walk-forward / import-kaggle / import-html / enrich / dutching / feature-importance / serve)
 │   ├── config.py                         # 環境変数ローダー（SecretStr による API キー保護）
 │   ├── schemas.py                        # Pydantic v2 ドメインモデル定義
 │   ├── pipeline.py                       # ハイブリッド推論オーケストレーター
@@ -47,10 +47,12 @@ keiba-ai_with_gemini/
 │   │   ├── predictor.py                  # 26次元展開統合特徴量生成・LightGBM 推論器
 │   │   ├── trainer.py                    # 時系列分割 + Benter (α, β) & Stern (γ) 最尤較正トレーナー
 │   │   └── exotic.py                     # Stern/Harville 連勝式確率テンソル・合成EV・ダッチング計算
-│   ├── backtest/simulator.py             # 単勝 & 公式払戻マルチ券種 ROI バックテスター
+│   ├── backtest/
+│   │   ├── simulator.py                  # 単勝 & 公式払戻マルチ券種 ROI バックテスター
+│   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (28 tests)
+└── tests/                                # ユニット・統合テストスイート (30 tests)
 ```
 
 ## セットアップ手順
@@ -75,15 +77,18 @@ python -m venv .venv
 ### 2. Kaggle JRA 4テーブル自動統合・26次元モデル学習・未知レース検証
 
 ```powershell
-# Kaggle JRA データ（結果 + odds.csv + laptime.csv + corner_passing_order.csv）を一括正規化・登録
-.\.venv\Scripts\python.exe -m keiba_ai import-kaggle --lookback-date 2017-01-01 --since-date 2019-06-01 --max-races 4000
+# Kaggle JRA 4テーブル（結果 + odds.csv + laptime.csv + corner_passing_order.csv）を 12,000 レース規模で一括登録
+.\.venv\Scripts\python.exe -m keiba_ai import-kaggle --lookback-date 2016-01-01 --since-date 2018-01-01 --max-races 12000
 
-# 前半75%（3,000レース）で 26次元 LightGBM + Benter (α, β) + Stern (γ) を時系列学習・保存
-.\.venv\Scripts\python.exe -m keiba_ai train --skip-ingest --rounds 100
+# 前半75%（9,000レース）で 30次元 LightGBM Binary × LambdaMART アンサンブルを時系列学習・保存
+.\.venv\Scripts\python.exe -m keiba_ai train --skip-ingest --rounds 120
 
-# 学習未使用の後半25%未知レース (--split val: 1,000レース) で単勝 / 5券種複合バックテスト
+# 学習未使用の後半25%未知レース (--split val: 3,000レース) で単勝 / 5券種複合バックテスト
 .\.venv\Scripts\python.exe -m keiba_ai backtest --skip-ingest --split val --strategy kelly
 .\.venv\Scripts\python.exe -m keiba_ai backtest-exotic --skip-ingest --split val --strategy kelly --bet-types "単勝,複勝,ワイド,馬連,三連複"
+
+# 複数期間（例: 4期間 Expanding-Window）にわたるウォークフォワード時系列検証
+.\.venv\Scripts\python.exe -m keiba_ai walk-forward --skip-ingest --folds 4 --strategy kelly
 
 # 学習済み LightGBM の26次元ドメイン特徴量重要度（Gain %）と較正パラメータを確認
 .\.venv\Scripts\python.exe -m keiba_ai feature-importance

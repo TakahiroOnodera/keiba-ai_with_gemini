@@ -23,6 +23,7 @@ from keiba_ai.backtest.simulator import (
     run_backtest,
     run_exotic_backtest,
 )
+from keiba_ai.backtest.walk_forward import run_walk_forward_backtest
 from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
@@ -40,6 +41,7 @@ _SUBCOMMANDS = {
     "train",
     "backtest",
     "backtest-exotic",
+    "walk-forward",
     "import-kaggle",
     "import-html",
     "enrich",
@@ -237,6 +239,59 @@ def build_parser() -> argparse.ArgumentParser:
         help="1レースあたりの最大購入点数",
     )
 
+    # walk-forward サブコマンド
+    wf_parser = subparsers.add_parser(
+        "walk-forward",
+        help="複数期間の Expanding-Window ウォークフォワード時系列バックテストを実行する",
+    )
+    wf_parser.add_argument(
+        "--csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
+        help="対象過去レース CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    wf_parser.add_argument(
+        "--payouts-csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_payouts.csv",
+        help="確定払戻 CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    wf_parser.add_argument(
+        "--skip-ingest",
+        action="store_true",
+        help="CSV 取込をスキップし、すでに DuckDB に格納済みの確定レース・払戻金で検証する",
+    )
+    wf_parser.add_argument(
+        "--folds",
+        type=int,
+        default=4,
+        help="検証期間の時系列分割ウィンドウ数 (2以上)",
+    )
+    wf_parser.add_argument(
+        "--initial-train-ratio",
+        type=float,
+        default=0.40,
+        help="初回Foldの初期学習ウィンドウ比率 (0.20〜0.85)",
+    )
+    wf_parser.add_argument(
+        "--rounds",
+        type=int,
+        default=80,
+        help="各Foldにおける LightGBM ブースティング反復回数",
+    )
+    wf_parser.add_argument(
+        "--strategy",
+        choices=["flat", "kelly"],
+        default="kelly",
+        help="資金配分戦略（flat / kelly）",
+    )
+    wf_parser.add_argument(
+        "--min-ev",
+        type=float,
+        default=None,
+        help="投資対象とする最小期待値",
+    )
+
     # import-kaggle サブコマンド
     kg_parser = subparsers.add_parser(
         "import-kaggle",
@@ -371,7 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     # feature-importance サブコマンド
     fi_parser = subparsers.add_parser(
         "feature-importance",
-        help="学習済み LightGBM モデルの26次元ドメイン特徴量重要度（Gain %%）を表示する",
+        help="学習済み LightGBM モデルの30次元ドメイン特徴量重要度（Gain %%）を表示する",
     )
     fi_parser.add_argument(
         "--model-file",
@@ -566,6 +621,25 @@ def run_cli(argv: list[str] | None = None) -> str:
                 stern_gamma=args.stern_gamma,
             )
             return exotic_report.model_dump_json(indent=2)
+
+        if args.command == "walk-forward":
+            if not args.skip_ingest:
+                repo.ingest_csv(args.csv)
+                repo.ingest_bulk_payouts_csv(args.payouts_csv)
+            completed = repo.get_completed_races()
+            payout_lookup = repo.get_payout_lookup(completed.keys())
+            min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
+            wf_strat: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
+            wf_report = run_walk_forward_backtest(
+                completed_races=completed,
+                payout_lookup=payout_lookup,
+                num_folds=args.folds,
+                initial_train_ratio=args.initial_train_ratio,
+                num_boost_round=args.rounds,
+                min_expected_value=min_ev,
+                strategy=wf_strat,
+            )
+            return wf_report.model_dump_json(indent=2)
 
         raise ValueError(f"未対応のコマンドです: {args.command}")
     finally:

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import duckdb
 
-from keiba_ai.schemas import HorseEntry, RacePayoutRecord
+from keiba_ai.schemas import HorseEntry, RacePayoutRecord, RunningStyle
 
 _MINIMAL_REQUIRED_COLUMNS = (
     "race_id",
@@ -361,27 +361,58 @@ class RaceDataRepository:
                 cur.close()
         return [HorseEntry.model_validate(dict(zip(columns, row, strict=True))) for row in rows]
 
+    @staticmethod
+    def _fast_row_to_entry(row: tuple[object, ...]) -> HorseEntry:
+        """検証済み DuckDB 行タプル (_ALL_DB_COLUMNS 順) から高速に HorseEntry を復元する。"""
+        return HorseEntry.model_construct(
+            race_id=str(row[0]),
+            race_name=str(row[1]),
+            course=str(row[2]),
+            track_condition=str(row[3]),
+            horse_number=int(row[4]),  # type: ignore[arg-type]
+            horse_name=str(row[5]),
+            jockey_name=str(row[6]),
+            weight_carried=float(row[7]),  # type: ignore[arg-type]
+            odds=float(row[8]),  # type: ignore[arg-type]
+            last_3f_avg=float(row[9]),  # type: ignore[arg-type]
+            speed_index=float(row[10]),  # type: ignore[arg-type]
+            running_style=RunningStyle(str(row[11])),
+            qualitative_note=str(row[12] or ""),
+            finish_position=int(row[13]) if row[13] is not None else None,  # type: ignore[arg-type]
+            bracket_number=int(row[14] or 0),  # type: ignore[arg-type]
+            horse_weight=float(row[15] or 470.0),  # type: ignore[arg-type]
+            horse_weight_diff=float(row[16] or 0.0),  # type: ignore[arg-type]
+            days_since_last_race=int(row[17] if row[17] is not None else 35),  # type: ignore[arg-type]
+            surface_aptitude_index=float(row[18] or 0.0),  # type: ignore[arg-type]
+            distance_aptitude_index=float(row[19] or 0.0),  # type: ignore[arg-type]
+            jockey_win_rate=float(row[20] if row[20] is not None else 0.07),  # type: ignore[arg-type]
+            trainer_win_rate=float(row[21] if row[21] is not None else 0.07),  # type: ignore[arg-type]
+            closing_kick_index=float(row[22] or 0.0),  # type: ignore[arg-type]
+            high_pace_aptitude=float(row[23] or 0.0),  # type: ignore[arg-type]
+            slow_pace_aptitude=float(row[24] or 0.0),  # type: ignore[arg-type]
+            corner_gain_index=float(row[25] or 0.0),  # type: ignore[arg-type]
+            prev_outside_loss=float(row[26] or 0.0),  # type: ignore[arg-type]
+        )
+
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
-        """確定着順を持つ過去レース群を race_id 昇順で取得する（スレッドセーフ）。"""
+        """確定着順を持つ過去レース群を race_id 昇順で高速取得する（スレッドセーフ）。"""
         col_list = ", ".join(_ALL_DB_COLUMNS)
         with self._lock:
             cur = self._conn.cursor()
             try:
-                rel = cur.execute(
+                raw_rows = cur.execute(
                     f"""
                     SELECT {col_list}
                     FROM race_entries
                     WHERE finish_position IS NOT NULL
                     ORDER BY race_id ASC, horse_number ASC
                     """
-                )
-                columns = [desc[0] for desc in rel.description]
-                raw_rows = rel.fetchall()
+                ).fetchall()
             finally:
                 cur.close()
         grouped: dict[str, list[HorseEntry]] = defaultdict(list)
         for row in raw_rows:
-            entry = HorseEntry.model_validate(dict(zip(columns, row, strict=True)))
+            entry = RaceDataRepository._fast_row_to_entry(row)
             grouped[entry.race_id].append(entry)
         return dict(grouped)
 
