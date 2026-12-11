@@ -27,7 +27,7 @@ from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_al
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races
 from keiba_ai.pipeline import HybridKeibaPipeline
-from keiba_ai.schemas import HybridPipelineResult, WalkForwardReport
+from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="ja">
@@ -89,13 +89,19 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.0.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.1.0</span></h1>
   <div class="sub">
-    LightGBM Binary × LambdaMART 30次元アンサンブル × Stern連勝式 × Walk-Forward × Gemini API
+    Dual-Model (Pure ML オッズ非参照 × Benter 市場統合) × Stern連勝式 × Walk-Forward × Gemini API
   </div>
 
   <div class="card controls">
-    <label>対象レース: <select id="raceSelect"></select></label>
+    <label>対象レース: <select id="raceSelect" onchange="runPredict(true)"></select></label>
+    <label>推論モデル:
+      <select id="scoreModeSelect" onchange="onScoreModeChange()">
+        <option value="benter">Benter 市場統合 (確定オッズ×ML)</option>
+        <option value="pure">Pure ML 完全オッズ非参照 (純粋実力・穴馬発掘)</option>
+      </select>
+    </label>
     <button onclick="runPredict(true)" class="secondary">高速定量分析 (Dry-Run)</button>
     <button onclick="runEnrich()" class="secondary">DB履歴30特徴量自動補完</button>
     <button onclick="runPredict(false)">Gemini フル推論実行</button>
@@ -140,11 +146,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">単勝定量スコア・期待値（EV）</h3>
+        <h3 style="margin-top:0;">単勝定量スコア・オッズ非参照純粋ML評価 vs 市場乖離シグナル</h3>
         <table id="horseTable">
           <thead>
             <tr>
-              <th>馬番</th><th>馬名</th><th>単勝オッズ</th><th>推定勝率</th><th>期待値 EV</th>
+              <th>馬番</th><th>馬名</th><th>単勝(人気)</th>
+              <th>純粋ML勝率(順位)</th><th>市場乖離シグナル</th>
+              <th>適用勝率</th><th>期待値 EV</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -267,13 +275,19 @@ async function updatePortfolio() {
   const budget = Math.max(100, parseInt(rawBudget, 10));
   const mode = document.getElementById('allocModeSelect').value;
   const maxTickets = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
+  const scoreMode = document.getElementById('scoreModeSelect').value;
   const bodyPayload = {
     race_id: raceId,
     total_budget: budget,
     mode: mode,
-    max_tickets: maxTickets
+    max_tickets: maxTickets,
+    score_mode: scoreMode
   };
-  if (window._lastPredictResult && window._lastPredictResult.race_id === raceId) {
+  if (
+    window._lastPredictResult &&
+    window._lastPredictResult.race_id === raceId &&
+    window._lastPredictResult.score_mode === scoreMode
+  ) {
     bodyPayload.pipeline_result = window._lastPredictResult;
   }
   const res = await fetch('/api/portfolio', {
@@ -302,28 +316,22 @@ async function updatePortfolio() {
   }).join('');
 }
 
-async function init() {
-  const res = await fetch('/api/races');
-  const data = await res.json();
-  const sel = document.getElementById('raceSelect');
-  sel.innerHTML = data.races.map(r =>
-    `<option value="${r.race_id}">` +
-    `${r.race_id} ${r.race_name} (${r.course}/${r.head_count}頭)</option>`
-  ).join('');
-  if (data.races.length > 0) await runPredict(true);
-
-  const btRes = await fetch('/api/backtest?strategy=kelly');
+async function loadBacktests() {
+  const sm = document.getElementById('scoreModeSelect').value;
+  const modeBadge = sm === 'pure' ? ' [Pure ML オッズ非参照]' : ' [Benter 市場統合]';
+  const btRes = await fetch(`/api/backtest?strategy=kelly&score_mode=${sm}`);
   const bt = await btRes.json();
   const hitPct = (bt.hit_rate * 100).toFixed(1);
   const stakedStr = bt.total_staked.toLocaleString();
   const retStr = bt.total_return.toLocaleString();
   const profStr = bt.net_profit.toLocaleString();
+  const btCls = bt.roi_pct >= 100 ? 'ev-high' : '';
   document.getElementById('btBox').innerHTML =
-    `対象: ${bt.total_races}R (参戦 ${bt.bet_races}R) / 的中率: ${hitPct}%<br>` +
-    `総投資: ¥${stakedStr} → 払戻: ¥${retStr}<br>` +
-    `<span class="ev-high">回収率 ROI: ${bt.roi_pct}% (純損益 ¥${profStr})</span>`;
+    `対象: ${bt.total_races}R (参戦 ${bt.bet_races}R)${modeBadge}<br>` +
+    `的中率: ${hitPct}% / 総投資: ¥${stakedStr} → 払戻: ¥${retStr}<br>` +
+    `<span class="${btCls}">回収率 ROI: ${bt.roi_pct}% (純損益 ¥${profStr})</span>`;
 
-  const bteRes = await fetch('/api/backtest-exotic?strategy=kelly');
+  const bteRes = await fetch(`/api/backtest-exotic?strategy=kelly&score_mode=${sm}`);
   const bte = await bteRes.json();
   if (bte.payout_matched_races === 0) {
     document.getElementById('btExoticBox').textContent =
@@ -336,14 +344,31 @@ async function init() {
       `<td class="${x.roi_pct >= 100 ? 'ev-high' : ''}">${x.roi_pct.toFixed(1)}%</td></tr>`
     ).join('');
     document.getElementById('btExoticBox').innerHTML =
-      `照合: ${bte.payout_matched_races}R (参戦 ${bte.bet_races}R / ${bte.total_bets}点) ` +
-      `/ Stern γ=${bte.stern_gamma}<br>` +
+      `照合: ${bte.payout_matched_races}R (参戦 ${bte.bet_races}R / ${bte.total_bets}点)` +
+      `${modeBadge} / Stern γ=${bte.stern_gamma}<br>` +
       `的中率: ${eHit}% / DD: ¥${bte.max_drawdown.toLocaleString()}<br>` +
       `<span class="${bte.roi_pct >= 100 ? 'ev-high' : ''}">` +
       `複合回収率 ROI: ${bte.roi_pct}% (純損益 ¥${bte.net_profit.toLocaleString()})</span>` +
       (eRows ? `<table><thead><tr><th>券種</th><th>点数</th><th>的中率</th><th>ROI</th></tr>` +
       `</thead><tbody>${eRows}</tbody></table>` : '');
   }
+}
+
+async function onScoreModeChange() {
+  await runPredict(true);
+  await loadBacktests();
+}
+
+async function init() {
+  const res = await fetch('/api/races');
+  const data = await res.json();
+  const sel = document.getElementById('raceSelect');
+  sel.innerHTML = data.races.map(r =>
+    `<option value="${r.race_id}">` +
+    `${r.race_id} ${r.race_name} (${r.course}/${r.head_count}頭)</option>`
+  ).join('');
+  if (data.races.length > 0) await runPredict(true);
+  await loadBacktests();
 
   const fiRes = await fetch('/api/feature-importance');
   const fi = await fiRes.json();
@@ -355,7 +380,8 @@ async function init() {
     const gammaVal = fi.calibration.stern_gamma ?? 1.0;
     const wb = fi.calibration.ensemble_binary_weight ?? 1.0;
     const wr = fi.calibration.ensemble_rank_weight ?? 0.0;
-    const calib = `Ensemble(Bin=${wb}/Rank=${wr}) | ` +
+    const ps = fi.calibration.pure_logit_scale ?? 1.0;
+    const calib = `Ensemble(Bin=${wb}/Rank=${wr}) | PureScale=${ps} | ` +
       `Benter α=${fi.calibration.fund_alpha}/β=${fi.calibration.market_beta} | Stern γ=${gammaVal}`;
     const bars = fi.features.slice(0, 15).map(f => {
       const w = Math.min(100, (f.gain_pct / maxG) * 100).toFixed(1);
@@ -373,13 +399,14 @@ async function init() {
 
 async function runPredict(dryRun) {
   const raceId = document.getElementById('raceSelect').value;
+  const scoreMode = document.getElementById('scoreModeSelect').value;
   const st = document.getElementById('statusText');
   st.textContent = dryRun ? '定量計算中...' : 'Gemini API 推論中...';
   try {
     const res = await fetch('/api/predict', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({race_id: raceId, dry_run: dryRun})
+      body: JSON.stringify({race_id: raceId, dry_run: dryRun, score_mode: scoreMode})
     });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || 'API Error');
@@ -390,8 +417,21 @@ async function runPredict(dryRun) {
 
     document.querySelector('#horseTable tbody').innerHTML = out.scored_horses.map(h => {
       const evCls = h.expected_value >= 1.05 ? 'ev-high' : '';
-      return `<tr><td>${h.horse_number}</td><td>${h.horse_name}</td><td>${h.odds}倍</td>` +
-        `<td>${(h.win_prob*100).toFixed(1)}%</td>` +
+      const div = h.rank_divergence ?? 0;
+      let divHtml = `<span style="color:var(--muted);">適正 (${div >= 0 ? '+' : ''}${div})</span>`;
+      if (div >= 2) {
+        divHtml = `<span class="badge ok">穴妙味 +${div}</span>`;
+      } else if (div <= -2) {
+        divHtml = `<span class="badge ng">過剰人気 ${div}</span>`;
+      }
+      const pProb = ((h.pure_win_prob ?? h.win_prob) * 100).toFixed(1);
+      const pRank = h.pure_rank ?? '-';
+      const mRank = h.market_rank ?? '-';
+      return `<tr><td>${h.horse_number}</td><td>${h.horse_name}</td>` +
+        `<td>${h.odds}倍 <span style="color:var(--muted);">(${mRank}人)</span></td>` +
+        `<td><b>${pProb}%</b> <span style="color:var(--accent);">(#${pRank})</span></td>` +
+        `<td>${divHtml}</td>` +
+        `<td>${(h.win_prob * 100).toFixed(1)}%</td>` +
         `<td class="${evCls}">${h.expected_value.toFixed(2)}</td></tr>`;
     }).join('');
 
@@ -531,7 +571,9 @@ class DashboardApp:
         if path == "/api/backtest":
             raw_strat = query.get("strategy", ["kelly"])[0]
             strat: BetSizingStrategy = "flat" if raw_strat == "flat" else "kelly"
-            cache_key = f"bt:{strat}"
+            raw_sm = query.get("score_mode", ["benter"])[0]
+            bt_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
+            cache_key = f"bt:{strat}:{bt_sm}"
             if cache_key not in self._bt_cache:
                 completed = self.repository.get_completed_races()
                 if self.predictor.is_trained and len(completed) >= 20:
@@ -541,6 +583,7 @@ class DashboardApp:
                     predictor=self.predictor,
                     min_expected_value=self.settings.min_expected_value,
                     strategy=strat,
+                    score_mode=bt_sm,
                 )
                 self._bt_cache[cache_key] = report.model_dump_json()
             return int(HTTPStatus.OK), "application/json; charset=utf-8", self._bt_cache[cache_key]
@@ -548,6 +591,8 @@ class DashboardApp:
         if path == "/api/backtest-exotic":
             raw_strat = query.get("strategy", ["kelly"])[0]
             exotic_strat: BetSizingStrategy = "flat" if raw_strat == "flat" else "kelly"
+            raw_sm = query.get("score_mode", ["benter"])[0]
+            bte_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
             raw_min_ev = query.get("min_ev", [None])[0]
             min_ev = (
                 float(raw_min_ev) if raw_min_ev is not None else self.settings.min_expected_value
@@ -557,7 +602,7 @@ class DashboardApp:
             raw_types = query.get("bet_types", [",".join(DEFAULT_EXOTIC_BET_TYPES)])[0]
             bet_types = [s.strip() for s in raw_types.split(",") if s.strip()]
 
-            cache_key = f"bte:{exotic_strat}:{min_ev}:{stern_gamma}:{','.join(bet_types)}"
+            cache_key = f"bte:{exotic_strat}:{bte_sm}:{min_ev}:{stern_gamma}:{','.join(bet_types)}"
             if cache_key not in self._bt_cache:
                 completed = self.repository.get_completed_races()
                 if self.predictor.is_trained and len(completed) >= 20:
@@ -571,6 +616,7 @@ class DashboardApp:
                     min_expected_value=min_ev,
                     strategy=exotic_strat,
                     stern_gamma=stern_gamma,
+                    score_mode=bte_sm,
                 )
                 self._bt_cache[cache_key] = exotic_report.model_dump_json()
             return (
@@ -629,7 +675,13 @@ class DashboardApp:
             if path == "/api/predict":
                 race_id = str(payload.get("race_id", "")).strip()
                 dry_run = bool(payload.get("dry_run", True))
-                result = self.pipeline.run_race(race_id=race_id, dry_run=dry_run)
+                raw_sm = str(payload.get("score_mode", "benter")).strip()
+                pred_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
+                result = self.pipeline.run_race(
+                    race_id=race_id,
+                    dry_run=dry_run,
+                    score_mode=pred_sm,
+                )
                 return (
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
@@ -653,15 +705,22 @@ class DashboardApp:
                 race_id = str(payload.get("race_id", "")).strip()
                 budget = int(str(payload.get("total_budget", 5_000)))
                 mode = str(payload.get("mode", "kelly")).strip()
+                raw_sm = str(payload.get("score_mode", "benter")).strip()
+                pf_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
                 max_tickets = max(1, min(10, int(str(payload.get("max_tickets", 5)))))
                 raw_pipe = payload.get("pipeline_result")
                 if isinstance(raw_pipe, dict):
                     pipe_res = HybridPipelineResult.model_validate(raw_pipe)
+                    pf_sm = "pure" if pipe_res.score_mode == "pure" else "benter"
                 else:
                     if not race_id:
                         raise ValueError("race_id を指定してください。")
-                    pipe_res = self.pipeline.run_race(race_id=race_id, dry_run=True)
-                stern_gamma = float(self.predictor.calibration_params.get("stern_gamma", 0.78))
+                    pipe_res = self.pipeline.run_race(
+                        race_id=race_id,
+                        dry_run=True,
+                        score_mode=pf_sm,
+                    )
+                stern_gamma = self.predictor.stern_gamma_for_mode(pf_sm)
                 sheet = build_ticket_portfolio_sheet(
                     pipeline_result=pipe_res,
                     total_budget=budget,

@@ -15,6 +15,7 @@ from keiba_ai.schemas import (
     BacktestReport,
     ExoticBacktestReport,
     HorseEntry,
+    ScoreMode,
     TicketTypeBreakdown,
 )
 
@@ -66,6 +67,7 @@ def run_backtest(
     max_bets_per_race: int = 1,
     max_odds: float = 40.0,
     min_win_prob: float = 0.04,
+    score_mode: ScoreMode = "benter",
 ) -> BacktestReport:
     """確定済みレース群に対して単勝バリュー投資シミュレーションを実行する。"""
     if flat_stake < 100 or flat_stake % 100 != 0:
@@ -84,7 +86,7 @@ def run_backtest(
     for race_id in sorted(completed_races.keys()):
         entries = completed_races[race_id]
         entry_by_num = {e.horse_number: e for e in entries}
-        scored = predictor.score_race(entries)
+        scored = predictor.score_race(entries, mode=score_mode)
 
         candidates = [
             s
@@ -137,6 +139,7 @@ def run_backtest(
 
     return BacktestReport(
         strategy=strategy,
+        score_mode=score_mode,
         min_expected_value=min_expected_value,
         total_races=len(completed_races),
         bet_races=bet_races,
@@ -165,6 +168,7 @@ def run_exotic_backtest(
     max_bets_per_race: int = 2,
     max_runner_odds: float = 40.0,
     stern_gamma: float | None = None,
+    score_mode: ScoreMode = "benter",
 ) -> ExoticBacktestReport:
     """JRA 公式確定払戻テーブルと Stern 補正連勝式確率を用いた複合馬券バックテストを実行する。"""
     if flat_stake < 100 or flat_stake % 100 != 0:
@@ -177,7 +181,9 @@ def run_exotic_backtest(
     if unsupported:
         raise ValueError(f"未対応の券種が含まれています: {', '.join(unsupported)}")
 
-    active_gamma = stern_gamma if stern_gamma is not None else predictor.stern_gamma
+    active_gamma = (
+        stern_gamma if stern_gamma is not None else predictor.stern_gamma_for_mode(score_mode)
+    )
     if active_gamma <= 0.0:
         raise ValueError("stern_gamma は正の実数で指定してください。")
 
@@ -207,7 +213,7 @@ def run_exotic_backtest(
         if n_runners < 2:
             continue
 
-        scored = predictor.score_race(entries)
+        scored = predictor.score_race(entries, mode=score_mode)
         total_mod = sum(max(s.win_prob, 1e-9) for s in scored)
         model_probs = {s.horse_number: max(s.win_prob, 1e-9) / total_mod for s in scored}
         inv_mkt = {s.horse_number: 1.0 / max(s.odds, 1.01) for s in scored}
@@ -370,6 +376,7 @@ def run_exotic_backtest(
 
     return ExoticBacktestReport(
         strategy=strategy,
+        score_mode=score_mode,
         bet_types=normalized_types,
         stern_gamma=round(active_gamma, 4),
         min_expected_value=min_expected_value,

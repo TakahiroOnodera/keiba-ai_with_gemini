@@ -13,7 +13,13 @@ from pathlib import Path
 import lightgbm as lgb
 import numpy as np
 
-from keiba_ai.schemas import FeatureImportanceItem, HorseEntry, RunningStyle, ScoredHorse
+from keiba_ai.schemas import (
+    FeatureImportanceItem,
+    HorseEntry,
+    RunningStyle,
+    ScoredHorse,
+    ScoreMode,
+)
 
 _STYLE_ENCODING: dict[RunningStyle, float] = {
     RunningStyle.ESCAPE: 0.0,
@@ -347,12 +353,16 @@ class QuantitativePredictor:
         rank_booster: lgb.Booster | None = None,
         binary_weight: float = 1.0,
         rank_weight: float = 0.0,
+        pure_logit_scale: float = 1.0,
+        pure_stern_gamma: float = 1.0,
     ) -> None:
         self._fund_alpha = fund_alpha
         self._market_beta = market_beta
         self._stern_gamma = stern_gamma
         self._binary_weight = binary_weight
         self._rank_weight = rank_weight
+        self._pure_logit_scale = pure_logit_scale
+        self._pure_stern_gamma = pure_stern_gamma
         self._rank_booster: lgb.Booster | None = rank_booster
 
         if booster is not None:
@@ -382,6 +392,12 @@ class QuantitativePredictor:
                         self._binary_weight = float(calib_data["ensemble_binary_weight"])
                     if "ensemble_rank_weight" in calib_data:
                         self._rank_weight = float(calib_data["ensemble_rank_weight"])
+                    if "pure_logit_scale" in calib_data:
+                        self._pure_logit_scale = float(calib_data["pure_logit_scale"])
+                    if "pure_stern_gamma" in calib_data:
+                        self._pure_stern_gamma = float(calib_data["pure_stern_gamma"])
+                    else:
+                        self._pure_stern_gamma = self._stern_gamma
             else:
                 self._booster = None
                 self._rank_booster = None
@@ -404,12 +420,18 @@ class QuantitativePredictor:
         """現在適用されている2・3着条件付き確率の Stern 減衰係数 gamma を返す。"""
         return self._stern_gamma
 
+    def stern_gamma_for_mode(self, mode: ScoreMode = "benter") -> float:
+        """推論モード (benter / pure) に対応する Stern 減衰係数 gamma を返す。"""
+        return self._pure_stern_gamma if mode == "pure" else self._stern_gamma
+
     @property
     def calibration_params(self) -> dict[str, float]:
-        """現在適用されているアンサンブル重み・Benter 係数・Stern 減衰係数を返す。"""
+        """現在適用されているアンサンブル重み・Pure温度係数・Benter係数・Stern減衰係数を返す。"""
         return {
             "ensemble_binary_weight": round(self._binary_weight, 4),
             "ensemble_rank_weight": round(self._rank_weight if self._rank_booster else 0.0, 4),
+            "pure_logit_scale": round(self._pure_logit_scale, 4),
+            "pure_stern_gamma": round(self._pure_stern_gamma, 4),
             "fund_alpha": round(self._fund_alpha, 4),
             "market_beta": round(self._market_beta, 4),
             "stern_gamma": round(self._stern_gamma, 4),
@@ -451,11 +473,30 @@ class QuantitativePredictor:
         raw_logits = np.log(clipped / (1.0 - clipped))
         return bin_probs, raw_logits
 
-    def score_race(self, entries: list[HorseEntry]) -> list[ScoredHorse]:
-        """出走馬の推定勝率と期待値を算出し、期待値の降順で返却する。"""
+    def score_pure_probs(self, entries: list[HorseEntry]) -> tuple[np.ndarray, np.ndarray]:
+        """市場オッズを一切参照せず、温度スケーリング較正済みの純粋ML勝率と生ロジットを返す。"""
         fund_probs, raw_logits = self.score_fundamental_probs(entries)
+        if self._booster is None:
+            return fund_probs, raw_logits
+        scaled_logits = self._pure_logit_scale * raw_logits
+        return softmax_probabilities(scaled_logits), raw_logits
 
-        if self._booster is not None:
+    def score_race(
+        self,
+        entries: list[HorseEntry],
+        mode: ScoreMode = "benter",
+    ) -> list[ScoredHorse]:
+        """出走馬の推定勝率・純粋ML評価・市場乖離度を算出し、期待値の降順で返却する。
+
+        mode="pure" の場合は勝率算出から市場オッズを100%遮断し、純粋ML勝率を win_prob とする。
+        mode="benter" の場合は純粋ML勝率と市場オッズ暗示確率を Benter ロジット統合する。
+        """
+        fund_probs, _ = self.score_fundamental_probs(entries)
+        pure_probs, raw_logits = self.score_pure_probs(entries)
+
+        if mode == "pure" or self._booster is None:
+            win_probs = pure_probs
+        else:
             eps = 1e-6
             inv_odds = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
             market_probs = inv_odds / np.sum(inv_odds)
@@ -463,12 +504,27 @@ class QuantitativePredictor:
                 market_probs + eps
             )
             win_probs = softmax_probabilities(blended_log)
-        else:
-            win_probs = fund_probs
+
+        pure_order = sorted(
+            range(len(entries)),
+            key=lambda i: (-float(pure_probs[i]), entries[i].horse_number),
+        )
+        pure_rank_by_idx = {idx: rank + 1 for rank, idx in enumerate(pure_order)}
+
+        market_order = sorted(
+            range(len(entries)),
+            key=lambda i: (entries[i].odds, entries[i].horse_number),
+        )
+        market_rank_by_idx = {idx: rank + 1 for rank, idx in enumerate(market_order)}
 
         scored: list[ScoredHorse] = []
-        for entry, raw_val, prob in zip(entries, raw_logits, win_probs, strict=True):
+        for idx, (entry, raw_val, prob, p_pure) in enumerate(
+            zip(entries, raw_logits, win_probs, pure_probs, strict=True)
+        ):
             prob_f = float(prob)
+            pure_f = float(p_pure)
+            p_rank = pure_rank_by_idx[idx]
+            m_rank = market_rank_by_idx[idx]
             ev = prob_f * entry.odds
             scored.append(
                 ScoredHorse(
@@ -478,7 +534,15 @@ class QuantitativePredictor:
                     raw_score=round(float(raw_val), 4),
                     win_prob=round(prob_f, 4),
                     expected_value=round(ev, 4),
+                    pure_win_prob=round(pure_f, 4),
+                    pure_rank=p_rank,
+                    market_rank=m_rank,
+                    rank_divergence=m_rank - p_rank,
                 )
             )
 
-        return sorted(scored, key=lambda item: item.expected_value, reverse=True)
+        return sorted(
+            scored,
+            key=lambda item: (item.expected_value, item.pure_win_prob),
+            reverse=True,
+        )

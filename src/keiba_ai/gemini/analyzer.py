@@ -19,12 +19,14 @@ from keiba_ai.schemas import (
     RaceStrategyReport,
     RecommendedTicket,
     ScoredHorse,
+    ScoreMode,
 )
 
 _SYSTEM_INSTRUCTION = (
     "あなたは期待値（Expected Value）と展開バイアスを重視する競馬クオンツアナリストです。"
-    "定量MLモデルが算出した推定勝率・単勝期待値と、脚質・馬場・陣営コメント等の定性情報を統合し、"
-    "過剰人気馬の過大評価を避けて期待値がプラスとなる合理的な馬券ポートフォリオを構築してください。"
+    "市場オッズを一切見ない『オッズ非参照・純粋MLモデル評価』と市場人気との乖離（過小評価穴馬・過剰人気馬）、"
+    "および脚質・馬場・陣営コメント等の定性情報を統合し、"
+    "大衆心理に惑わされない合理的な馬券ポートフォリオを構築してください。"
     "推奨買い目（tickets）の allocation_pct の合計は必ず 100 にしてください。"
 )
 
@@ -39,6 +41,14 @@ class DecisionsResourceProtocol(Protocol):
     """テスト時のモック注入を可能にする Decisions API プロトコル。"""
 
     def create(self, **kwargs: object) -> object: ...
+
+
+def is_uniform_dummy_odds(entries: list[HorseEntry]) -> bool:
+    """前日予想など全出走馬の単勝オッズが同一（未発表ダミー値）であるかを判定する。"""
+    if len(entries) < 2:
+        return False
+    odds_vals = [e.odds for e in entries]
+    return (max(odds_vals) - min(odds_vals)) < 1e-6
 
 
 def compute_playable_max_ev(
@@ -105,15 +115,22 @@ def format_race_context(
     entries: list[HorseEntry],
     scored_horses: list[ScoredHorse],
     exotic_candidates: list[ExoticTicketCandidate] | None = None,
+    score_mode: ScoreMode = "benter",
 ) -> str:
-    """Gemini への入力用に30次元相当の展開・適性・Stern連勝式合成EVコンテキストを整形する。"""
+    """Gemini への入力用に純粋ML評価・市場乖離シグナル・30特徴量・連勝式合成EVを整形する。"""
     score_by_num = {s.horse_number: s for s in scored_horses}
     first = entries[0]
+    mode_desc = (
+        "Pure ML (市場オッズ完全非参照・純粋実力評価モード)"
+        if score_mode == "pure"
+        else "Benter (純粋ML × 市場オッズ統合モード)"
+    )
     lines = [
         f"レースID: {first.race_id}",
         f"レース名: {first.race_name}",
         f"コース・馬場: {first.course} ({first.track_condition})",
-        "--- 出走馬・定量MLアンサンブルスコア・展開/隊列プロファイル ---",
+        f"推論モード: {mode_desc}",
+        "--- 出走馬・オッズ非参照純粋ML評価 vs 市場人気・展開/隊列プロファイル ---",
     ]
     for entry in sorted(entries, key=lambda e: e.horse_number):
         sc = score_by_num[entry.horse_number]
@@ -129,9 +146,32 @@ def format_race_context(
             f"指数:{entry.speed_index:.1f}, 上3F:{kick_str}, "
             f"ハイ/スロー適性:{pace_str}, "
             f"進出度:{entry.corner_gain_index:+.2f}, 前走外ロス:{entry.prev_outside_loss:.1f} | "
-            f"単勝:{entry.odds}倍, 推定勝率:{sc.win_prob:.1%}, 単勝EV:{sc.expected_value:.2f} | "
+            f"純粋ML:{sc.pure_rank}位(勝率{sc.pure_win_prob:.1%}) vs "
+            f"市場:{sc.market_rank}番人気(単勝{entry.odds}倍, 乖離:{sc.rank_divergence:+d}) | "
+            f"適用勝率:{sc.win_prob:.1%}, 単勝EV:{sc.expected_value:.2f} | "
             f"メモ:{entry.qualitative_note}"
         )
+
+    underpriced = [
+        s for s in sorted(scored_horses, key=lambda x: -x.rank_divergence) if s.rank_divergence >= 2
+    ]
+    overbet = [
+        s for s in sorted(scored_horses, key=lambda x: x.rank_divergence) if s.rank_divergence <= -2
+    ]
+    if underpriced or overbet:
+        lines.append("--- オッズ非参照・純粋MLモデルと市場人気の乖離シグナル ---")
+        for s in underpriced[:4]:
+            lines.append(
+                f"市場過小評価(穴妙味): {s.horse_number}番 {s.horse_name} "
+                f"(市場{s.market_rank}番人気[{s.odds}倍] → 純粋ML {s.pure_rank}位 "
+                f"[乖離{s.rank_divergence:+d}, 純粋勝率{s.pure_win_prob:.1%}])"
+            )
+        for s in overbet[:3]:
+            lines.append(
+                f"過剰人気警戒: {s.horse_number}番 {s.horse_name} "
+                f"(市場{s.market_rank}番人気[{s.odds}倍] → 純粋ML {s.pure_rank}位 "
+                f"[乖離{s.rank_divergence:+d}, 純粋勝率{s.pure_win_prob:.1%}])"
+            )
 
     if exotic_candidates:
         lines.append("--- Stern/Harville 連勝式理論的中確率・推定市場オッズ・合成EV上位 ---")
@@ -227,10 +267,12 @@ class GeminiRaceAnalyzer:
         entries: list[HorseEntry],
         scored_horses: list[ScoredHorse],
         exotic_candidates: list[ExoticTicketCandidate] | None = None,
+        score_mode: ScoreMode = "benter",
     ) -> InvestmentDecision:
         """プレイアビリティ考慮済みEV閾値および Gemini Decision 1 で参戦可否とペースを判定する。"""
+        pre_market_pure = score_mode == "pure" and is_uniform_dummy_odds(entries)
         max_ev = compute_playable_max_ev(scored_horses, exotic_candidates)
-        if max_ev < self._settings.min_expected_value:
+        if not pre_market_pure and max_ev < self._settings.min_expected_value:
             return InvestmentDecision(
                 should_invest=False,
                 invest_probability=0.0,
@@ -242,7 +284,12 @@ class GeminiRaceAnalyzer:
                 ),
             )
 
-        context_text = format_race_context(entries, scored_horses, exotic_candidates)
+        context_text = format_race_context(
+            entries,
+            scored_horses,
+            exotic_candidates,
+            score_mode=score_mode,
+        )
         client = self._ensure_v1beta_client()
 
         questions_spec: Any = {
@@ -302,9 +349,15 @@ class GeminiRaceAnalyzer:
         scored_horses: list[ScoredHorse],
         decision: InvestmentDecision,
         exotic_candidates: list[ExoticTicketCandidate] | None = None,
+        score_mode: ScoreMode = "benter",
     ) -> RaceStrategyReport:
         """Interactions API の構造化出力を用いて最終買い目戦略レポートを生成する。"""
-        context_text = format_race_context(entries, scored_horses, exotic_candidates)
+        context_text = format_race_context(
+            entries,
+            scored_horses,
+            exotic_candidates,
+            score_mode=score_mode,
+        )
         prompt = (
             f"{context_text}\n\n"
             f"--- 事前判定ゲート結果 ---\n"

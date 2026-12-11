@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+ScoreMode = Literal["benter", "pure"]
 
 
 class RunningStyle(StrEnum):
@@ -109,14 +112,34 @@ class HorseEntry(BaseModel):
 
 
 class ScoredHorse(BaseModel):
-    """定量予測モデル（LightGBM 等）によるスコアリング結果。"""
+    """定量予測モデル（Benter市場統合モード / Pure MLオッズ非参照モード）によるスコアリング結果。"""
 
     horse_number: int = Field(description="馬番")
     horse_name: str = Field(description="馬名")
     odds: float = Field(description="単勝オッズ")
     raw_score: float = Field(description="モデル出力ロジットまたは生スコア")
-    win_prob: float = Field(ge=0.0, le=1.0, description="正規化済み推定勝率")
-    expected_value: float = Field(ge=0.0, description="単勝期待値（推定勝率 × 単勝オッズ）")
+    win_prob: float = Field(ge=0.0, le=1.0, description="選択モードにおける正規化済み推定勝率")
+    expected_value: float = Field(ge=0.0, description="単勝期待値（適用推定勝率 × 単勝オッズ）")
+    pure_win_prob: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="市場オッズを一切参照しない純粋MLアンサンブル単独の較正済み推定勝率",
+    )
+    pure_rank: int = Field(
+        default=1,
+        ge=1,
+        description="オッズ完全非参照・純粋MLモデル単独での実力順位 (1=最上位)",
+    )
+    market_rank: int = Field(
+        default=1,
+        ge=1,
+        description="単勝オッズに基づく市場人気順位 (1=1番人気)",
+    )
+    rank_divergence: int = Field(
+        default=0,
+        description="市場人気順位 - 純粋ML順位（正値ほど市場が過小評価している妙味穴馬）",
+    )
 
 
 class ExoticTicketCandidate(BaseModel):
@@ -275,6 +298,11 @@ class TrainingMetrics(BaseModel):
         le=1.0,
         description="市場オッズ非使用の純粋MLアンサンブル単独での勝率1位馬的中率",
     )
+    val_pure_ml_logloss: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="市場オッズ非使用の純粋MLアンサンブル単独（温度較正後）の検証 LogLoss",
+    )
     val_ndcg_at_3: float = Field(
         default=0.0,
         ge=0.0,
@@ -290,6 +318,16 @@ class TrainingMetrics(BaseModel):
         default=0.0,
         ge=0.0,
         description="LambdaMART 着順ランキング学習モデルの Plackett-Luce 最尤アンサンブル重み",
+    )
+    pure_logit_scale: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="純粋MLアンサンブル単独で勝率出力する際の温度スケーリング係数",
+    )
+    pure_stern_gamma: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="純粋ML勝率単独に対する2・3着条件付き確率の Stern 減衰係数",
     )
     benter_alpha: float = Field(
         default=0.20,
@@ -314,6 +352,10 @@ class BacktestReport(BaseModel):
     """過去確定レースに対する期待値投資シミュレーション（バックテスト）結果。"""
 
     strategy: str = Field(description="資金配分方式（flat / kelly）")
+    score_mode: str = Field(
+        default="benter",
+        description="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照）",
+    )
     min_expected_value: float = Field(description="適用した最小期待値（EV）閾値")
     total_races: int = Field(ge=0, description="評価対象レース総数")
     bet_races: int = Field(ge=0, description="実際に馬券を購入した参戦レース数")
@@ -346,6 +388,10 @@ class ExoticBacktestReport(BaseModel):
     """確定払戻金テーブルを用いた複合馬券（単勝・複勝・ワイド・馬連・三連複等）バックテスト結果。"""
 
     strategy: str = Field(description="資金配分方式（flat / kelly）")
+    score_mode: str = Field(
+        default="benter",
+        description="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照）",
+    )
     bet_types: list[str] = Field(description="評価対象の券種リスト")
     stern_gamma: float = Field(gt=0.0, description="適用した Stern ガンマ減衰係数（1.0=Harville）")
     min_expected_value: float = Field(description="適用した最小期待値（EV）閾値")
@@ -485,6 +531,10 @@ class HybridPipelineResult(BaseModel):
 
     race_id: str = Field(description="レースID")
     race_name: str = Field(description="レース名")
+    score_mode: str = Field(
+        default="benter",
+        description="適用した推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照）",
+    )
     scored_horses: list[ScoredHorse] = Field(description="期待値降順の定量スコアリング結果")
     top_exotic_candidates: list[ExoticTicketCandidate] = Field(
         default_factory=list,

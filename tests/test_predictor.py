@@ -128,3 +128,46 @@ def test_venue_tightness_moisture_and_rail_bias_features() -> None:
     assert float(mat_tokyo[0, idx_turf]) == 0.0
     assert float(mat_tokyo[0, idx_moist]) == 3.0
     assert float(mat_tokyo[0, idx_tight]) == 0.0
+
+
+def test_pure_ml_mode_strict_odds_invariance_and_divergence(tmp_path: Path) -> None:
+    """Pure ML モードの勝率・順位がオッズ変動に対し完全不変であることを検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(HIST_CSV)
+        completed = repo.get_completed_races()
+        sample_entries = completed["202610010511"]
+    finally:
+        repo.close()
+
+    model_file = tmp_path / "lgbm_pure.txt"
+    train_and_evaluate_from_races(
+        completed_races=completed,
+        val_ratio=0.25,
+        num_boost_round=25,
+        model_out_path=model_file,
+    )
+    predictor = QuantitativePredictor(model_path=model_file)
+
+    scored_pure_a = {s.horse_number: s for s in predictor.score_race(sample_entries, mode="pure")}
+    # 1番の単勝オッズを 1.2倍 → 120.0倍へ極端に変更しても Pure ML 勝率・順位は一切変化しない
+    mutated_entries = [
+        e.model_copy(update={"odds": 120.0 if idx == 0 else 2.0 + idx})
+        for idx, e in enumerate(sample_entries)
+    ]
+    scored_pure_b = {s.horse_number: s for s in predictor.score_race(mutated_entries, mode="pure")}
+    scored_benter_b = {
+        s.horse_number: s for s in predictor.score_race(mutated_entries, mode="benter")
+    }
+
+    target_num = sample_entries[0].horse_number
+    assert scored_pure_a[target_num].win_prob == scored_pure_b[target_num].win_prob
+    assert scored_pure_a[target_num].pure_win_prob == scored_pure_b[target_num].pure_win_prob
+    assert scored_pure_a[target_num].pure_rank == scored_pure_b[target_num].pure_rank
+    assert scored_pure_b[target_num].market_rank == len(mutated_entries)
+    assert (
+        scored_pure_b[target_num].rank_divergence
+        == scored_pure_b[target_num].market_rank - scored_pure_b[target_num].pure_rank
+    )
+    # 一方 Benter モードではオッズ 120倍の市場情報を取り込むため純粋ML勝率より低く補正される
+    assert scored_benter_b[target_num].win_prob != scored_pure_b[target_num].win_prob
