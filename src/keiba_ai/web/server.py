@@ -17,15 +17,17 @@ from keiba_ai.backtest.simulator import (
     run_backtest,
     run_exotic_backtest,
 )
+from keiba_ai.backtest.walk_forward import run_walk_forward_backtest
 from keiba_ai.config import PROJECT_ROOT, Settings
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
-from keiba_ai.ml.exotic import compute_dutching_allocation
+from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races
 from keiba_ai.pipeline import HybridKeibaPipeline
+from keiba_ai.schemas import HybridPipelineResult, WalkForwardReport
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="ja">
@@ -87,21 +89,56 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard</h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.0.0</span></h1>
   <div class="sub">
-    LightGBM Binary × LambdaMART 30次元アンサンブル × Stern連勝式確率 × Gemini API
+    LightGBM Binary × LambdaMART 30次元アンサンブル × Stern連勝式 × Walk-Forward × Gemini API
   </div>
 
   <div class="card controls">
     <label>対象レース: <select id="raceSelect"></select></label>
     <button onclick="runPredict(true)" class="secondary">高速定量分析 (Dry-Run)</button>
-    <button onclick="runEnrich()" class="secondary">DB履歴26特徴量自動補完</button>
+    <button onclick="runEnrich()" class="secondary">DB履歴30特徴量自動補完</button>
     <button onclick="runPredict(false)">Gemini フル推論実行</button>
     <span id="statusText" style="color:var(--muted);font-size:0.85rem;"></span>
   </div>
 
   <div class="grid">
     <div>
+      <div class="card">
+        <h3 style="margin-top:0;">予算別・推奨馬券購入シート (JRA 100円単位自動配分)</h3>
+        <div class="controls" style="margin-bottom:8px;">
+          <label>予算(円):
+            <input id="budgetInput" type="number" value="5000" min="100" step="500"
+              style="width:95px;">
+          </label>
+          <label>配分方式:
+            <select id="allocModeSelect" onchange="updatePortfolio()">
+              <option value="kelly">Kelly 期待値最適配分</option>
+              <option value="dutching">均等払戻ダッチング</option>
+              <option value="gemini">Gemini 推奨比率優先</option>
+            </select>
+          </label>
+          <label>最大点数:
+            <select id="maxTicketsSelect" onchange="updatePortfolio()">
+              <option value="3">3点</option>
+              <option value="5" selected>5点</option>
+              <option value="6">6点</option>
+            </select>
+          </label>
+          <button onclick="updatePortfolio()" class="secondary">100円単位シート再計算</button>
+        </div>
+        <div id="portfolioSummary" style="font-size:0.86rem;color:var(--muted);">算出待機中...</div>
+        <table id="portfolioTable">
+          <thead>
+            <tr>
+              <th>券種</th><th>買い目</th><th>的中率</th><th>推定オッズ</th>
+              <th>推定EV</th><th>推奨購入額</th><th>的中時想定払戻</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
       <div class="card">
         <h3 style="margin-top:0;">単勝定量スコア・期待値（EV）</h3>
         <table id="horseTable">
@@ -137,6 +174,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
+        <h3 style="margin-top:0;">ウォークフォワード時系列検証 (Expanding-Window)</h3>
+        <div id="wfBox" style="font-size:0.86rem;">読込中...</div>
+      </div>
+
+      <div class="card">
         <h3 style="margin-top:0;">単勝 ROI バックテスト (Kelly基準)</h3>
         <div id="btBox" style="font-size:0.9rem;">読込中...</div>
       </div>
@@ -154,6 +196,112 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   </div>
 
 <script>
+window._lastPredictResult = null;
+
+function renderWalkForwardSvg(folds) {
+  if (!folds || folds.length === 0) return '';
+  const w = 360, h = 130, padL = 34, padB = 22, padT = 14;
+  const plotW = w - padL - 10, plotH = h - padB - padT;
+  const maxRoi = Math.max(200, ...folds.flatMap(f => [f.single_roi_pct, f.exotic_roi_pct]));
+  const yOf = v => padT + plotH - Math.min(1, Math.max(0, v / maxRoi)) * plotH;
+  const y100 = yOf(100).toFixed(1);
+  const step = plotW / folds.length;
+  let bars = '';
+  folds.forEach((f, idx) => {
+    const cx = padL + idx * step + step * 0.16;
+    const bw = Math.max(10, step * 0.30);
+    const ys = yOf(f.single_roi_pct), ye = yOf(f.exotic_roi_pct);
+    const hs = (padT + plotH - ys).toFixed(1), he = (padT + plotH - ye).toFixed(1);
+    bars += `<rect x="${cx.toFixed(1)}" y="${ys.toFixed(1)}" width="${bw.toFixed(1)}" ` +
+      `height="${hs}" fill="#38bdf8" rx="2"/>`;
+    bars += `<rect x="${(cx + bw + 3).toFixed(1)}" y="${ye.toFixed(1)}" width="${bw.toFixed(1)}" ` +
+      `height="${he}" fill="#10b981" rx="2"/>`;
+    bars += `<text x="${(cx + bw).toFixed(1)}" y="${h - 6}" fill="#94a3b8" ` +
+      `font-size="10" text-anchor="middle">F${f.fold_index}</text>`;
+  });
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;max-height:135px;margin:8px 0;">` +
+    `<line x1="${padL}" y1="${y100}" x2="${w - 8}" y2="${y100}" ` +
+    `stroke="#f59e0b" stroke-dasharray="3,3" stroke-width="1"/>` +
+    `<text x="2" y="${Number(y100) + 3}" fill="#f59e0b" font-size="9">100%</text>` +
+    bars + `</svg>`;
+}
+
+async function loadWalkForward() {
+  try {
+    const wfRes = await fetch('/api/walk-forward?strategy=kelly');
+    const wf = await wfRes.json();
+    if (!wf.folds || wf.folds.length === 0) {
+      document.getElementById('wfBox').textContent =
+        'ウォークフォワード検証対象の確定レースが不足しています。';
+      return;
+    }
+    const rows = wf.folds.map(f => {
+      const pStart = f.period_start_race_id.slice(0, 6);
+      const pEnd = f.period_end_race_id.slice(0, 6);
+      const sCls = f.single_roi_pct >= 100 ? 'ev-high' : '';
+      const eCls = f.exotic_roi_pct >= 100 ? 'ev-high' : '';
+      return `<tr><td>F${f.fold_index} (${pStart}〜${pEnd})</td><td>${f.test_races}R</td>` +
+        `<td class="${sCls}">${f.single_roi_pct.toFixed(1)}%</td>` +
+        `<td class="${eCls}">${f.exotic_roi_pct.toFixed(1)}%</td></tr>`;
+    }).join('');
+    document.getElementById('wfBox').innerHTML =
+      `未知評価計: <b>${wf.total_evaluated_races.toLocaleString()}R</b> (${wf.num_folds}期間) / ` +
+      `平均1位勝率: ${(wf.mean_top1_accuracy * 100).toFixed(1)}%<br>` +
+      `<span style="color:#38bdf8;font-weight:700;">` +
+      `■ 単勝通算ROI: ${wf.single_overall_roi_pct}%</span> ` +
+      `(${wf.single_profitable_folds}/${wf.num_folds}期黒字) / ` +
+      `<span class="ev-high">■ 5券種複合ROI: ${wf.exotic_overall_roi_pct}%</span> ` +
+      `(${wf.exotic_profitable_folds}/${wf.num_folds}期黒字)` +
+      renderWalkForwardSvg(wf.folds) +
+      `<table><thead><tr><th>期間</th><th>検証R</th><th>単勝ROI</th><th>複合ROI</th></tr></thead>` +
+      `<tbody>${rows}</tbody></table>`;
+  } catch (e) {
+    document.getElementById('wfBox').textContent = 'ウォークフォワード読込エラー: ' + e.message;
+  }
+}
+
+async function updatePortfolio() {
+  const raceId = document.getElementById('raceSelect').value;
+  if (!raceId) return;
+  const rawBudget = document.getElementById('budgetInput').value || '5000';
+  const budget = Math.max(100, parseInt(rawBudget, 10));
+  const mode = document.getElementById('allocModeSelect').value;
+  const maxTickets = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
+  const bodyPayload = {
+    race_id: raceId,
+    total_budget: budget,
+    mode: mode,
+    max_tickets: maxTickets
+  };
+  if (window._lastPredictResult && window._lastPredictResult.race_id === raceId) {
+    bodyPayload.pipeline_result = window._lastPredictResult;
+  }
+  const res = await fetch('/api/portfolio', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(bodyPayload)
+  });
+  const pf = await res.json();
+  if (!res.ok) return;
+  const gateBadge = pf.ev_gate_passed
+    ? '<span class="badge ok">EV基準クリア</span>'
+    : '<span class="badge ng">EV閾値未満 (参考上位配分)</span>';
+  const roiCls = pf.expected_roi_pct >= 100 ? 'ev-high' : '';
+  document.getElementById('portfolioSummary').innerHTML =
+    `${gateBadge} 配分合計: <b>¥${pf.allocated_total.toLocaleString()}</b> ` +
+    `(方式: ${pf.mode} / 合成オッズ ${pf.synthetic_odds}倍) → ` +
+    `期待回収: <b>¥${pf.expected_return_yen.toLocaleString()}</b> ` +
+    `(<span class="${roiCls}">期待ROI ${pf.expected_roi_pct}%</span>)`;
+  document.querySelector('#portfolioTable tbody').innerHTML = pf.items.map(it => {
+    const evCls = it.estimated_ev >= 1.05 ? 'ev-high' : '';
+    return `<tr><td><b>${it.bet_type}</b></td><td>${it.combination}</td>` +
+      `<td>${(it.hit_prob * 100).toFixed(1)}%</td><td>${it.estimated_odds}倍</td>` +
+      `<td class="${evCls}">${it.estimated_ev.toFixed(2)}</td>` +
+      `<td style="font-weight:700;color:var(--accent);">¥${it.stake_yen.toLocaleString()}</td>` +
+      `<td>¥${it.expected_payout_yen.toLocaleString()}</td></tr>`;
+  }).join('');
+}
+
 async function init() {
   const res = await fetch('/api/races');
   const data = await res.json();
@@ -219,6 +367,8 @@ async function init() {
       `<div style="margin-bottom:10px;color:var(--accent);font-size:0.8rem;">${calib}</div>` +
       bars;
   }
+
+  await loadWalkForward();
 }
 
 async function runPredict(dryRun) {
@@ -233,6 +383,10 @@ async function runPredict(dryRun) {
     });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || 'API Error');
+    window._lastPredictResult = out;
+    if (!dryRun && out.strategy && out.strategy.tickets && out.strategy.tickets.length > 0) {
+      document.getElementById('allocModeSelect').value = 'gemini';
+    }
 
     document.querySelector('#horseTable tbody').innerHTML = out.scored_horses.map(h => {
       const evCls = h.expected_value >= 1.05 ? 'ev-high' : '';
@@ -272,6 +426,7 @@ async function runPredict(dryRun) {
       html += `<p>${d.skip_reason}</p>`;
     }
     document.getElementById('geminiBox').innerHTML = html;
+    await updatePortfolio();
     st.textContent = '完了';
   } catch (err) {
     st.textContent = 'エラー: ' + err.message;
@@ -424,6 +579,47 @@ class DashboardApp:
                 self._bt_cache[cache_key],
             )
 
+        if path == "/api/walk-forward":
+            raw_strat = query.get("strategy", ["kelly"])[0]
+            wf_strat: BetSizingStrategy = "flat" if raw_strat == "flat" else "kelly"
+            raw_folds = query.get("folds", ["4"])[0]
+            req_folds = max(2, min(8, int(raw_folds)))
+            wf_key = f"wf:{wf_strat}:{req_folds}"
+            if wf_key not in self._bt_cache:
+                completed = self.repository.get_completed_races()
+                wf_cache_file = PROJECT_ROOT / "models" / f"walk_forward_{wf_strat}.json"
+                if wf_cache_file.exists() and len(completed) >= 100 and req_folds == 4:
+                    cached_rep = WalkForwardReport.model_validate_json(
+                        wf_cache_file.read_text(encoding="utf-8")
+                    )
+                    self._bt_cache[wf_key] = cached_rep.model_dump_json()
+                elif len(completed) >= 4:
+                    eff_folds = min(req_folds, max(2, len(completed) - 2))
+                    rounds = 20 if len(completed) < 100 else 60
+                    payout_lookup = self.repository.get_payout_lookup(completed.keys())
+                    wf_rep = run_walk_forward_backtest(
+                        completed_races=completed,
+                        payout_lookup=payout_lookup,
+                        num_folds=eff_folds,
+                        num_boost_round=rounds,
+                        min_expected_value=self.settings.min_expected_value,
+                        strategy=wf_strat,
+                    )
+                    self._bt_cache[wf_key] = wf_rep.model_dump_json()
+                else:
+                    empty_wf = json.dumps(
+                        {
+                            "strategy": wf_strat,
+                            "num_folds": 0,
+                            "total_available_races": len(completed),
+                            "total_evaluated_races": 0,
+                            "folds": [],
+                        },
+                        ensure_ascii=False,
+                    )
+                    self._bt_cache[wf_key] = empty_wf
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", self._bt_cache[wf_key]
+
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err
 
@@ -451,6 +647,33 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     plan.model_dump_json(),
+                )
+
+            if path == "/api/portfolio":
+                race_id = str(payload.get("race_id", "")).strip()
+                budget = int(str(payload.get("total_budget", 5_000)))
+                mode = str(payload.get("mode", "kelly")).strip()
+                max_tickets = max(1, min(10, int(str(payload.get("max_tickets", 5)))))
+                raw_pipe = payload.get("pipeline_result")
+                if isinstance(raw_pipe, dict):
+                    pipe_res = HybridPipelineResult.model_validate(raw_pipe)
+                else:
+                    if not race_id:
+                        raise ValueError("race_id を指定してください。")
+                    pipe_res = self.pipeline.run_race(race_id=race_id, dry_run=True)
+                stern_gamma = float(self.predictor.calibration_params.get("stern_gamma", 0.78))
+                sheet = build_ticket_portfolio_sheet(
+                    pipeline_result=pipe_res,
+                    total_budget=budget,
+                    mode=mode,
+                    min_expected_value=self.settings.min_expected_value,
+                    max_tickets=max_tickets,
+                    stern_gamma=stern_gamma,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    sheet.model_dump_json(),
                 )
 
             if path == "/api/enrich":

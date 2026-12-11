@@ -167,6 +167,42 @@ class DutchingPlan(BaseModel):
     expected_payout: int = Field(ge=0, description="いずれか1点的中時の概算払戻金額（円）")
 
 
+class PortfolioTicketItem(BaseModel):
+    """予算別・推奨馬券購入シートの個別100円単位購入明細。"""
+
+    bet_type: str = Field(
+        description="券種（単勝 / 複勝 / 馬連 / ワイド / 馬単 / 三連複 / 三連単）"
+    )
+    combination: str = Field(description="正規化済み買い目表記（例: '5' または '3-5'）")
+    horse_numbers: list[int] = Field(description="対象馬番リスト")
+    hit_prob: float = Field(ge=0.0, le=1.0, description="理論的中確率")
+    estimated_odds: float = Field(gt=1.0, description="単勝実オッズまたは推定市場オッズ")
+    estimated_ev: float = Field(ge=0.0, description="推定期待値 (hit_prob × estimated_odds)")
+    stake_yen: int = Field(ge=100, description="JRA 100円単位の推奨購入金額（円）")
+    expected_payout_yen: int = Field(ge=100, description="当該買い目的中時の概算払戻金額（円）")
+    rationale: str = Field(default="", description="定量EVまたはGemini推論に基づく選定理由")
+
+
+class TicketPortfolioSheet(BaseModel):
+    """総予算から自動算出された JRA 100円単位の即購入可能な馬券ポートフォリオシート。"""
+
+    race_id: str = Field(description="対象レースID")
+    race_name: str = Field(description="対象レース名")
+    mode: str = Field(description="配分モード（kelly / dutching / gemini）")
+    ev_gate_passed: bool = Field(
+        description="選択買い目が最小期待値閾値を満たしているか（False時は上位参考配分）"
+    )
+    total_budget: int = Field(ge=100, description="入力総予算（円）")
+    allocated_total: int = Field(ge=0, description="100円単位で実配分された合計購入金額（円）")
+    synthetic_odds: float = Field(ge=0.0, description="ポートフォリオ全体の合成オッズ")
+    expected_return_yen: int = Field(ge=0, description="確率加重の期待回収金額（円）")
+    expected_roi_pct: float = Field(ge=0.0, description="ポートフォリオ全体の期待回収率（%）")
+    items: list[PortfolioTicketItem] = Field(
+        default_factory=list,
+        description="100円単位の推奨購入明細リスト",
+    )
+
+
 class KaggleImportSummary(BaseModel):
     """Kaggle JRA 過去レースデータセットのリーク防止特徴量変換・取込結果サマリー。"""
 

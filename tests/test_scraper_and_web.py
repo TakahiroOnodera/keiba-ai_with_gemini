@@ -106,6 +106,61 @@ def test_dashboard_app_routes_and_cli_extensions(
         fi_status, _, fi_json = app.handle_get("/api/feature-importance")
         assert fi_status == 200
         assert "features" in json.loads(fi_json)
+
+        wf_status, _, wf_json = app.handle_get("/api/walk-forward?strategy=kelly&folds=2")
+        assert wf_status == 200
+        wf_data = json.loads(wf_json)
+        assert wf_data["num_folds"] == 2
+        assert len(wf_data["folds"]) == 2
+        assert wf_data["total_evaluated_races"] > 0
+
+        pf_status, _, pf_json = app.handle_post(
+            "/api/portfolio",
+            {"race_id": "202612280611", "total_budget": 5_000, "mode": "kelly", "max_tickets": 4},
+        )
+        assert pf_status == 200
+        pf_data = json.loads(pf_json)
+        assert pf_data["allocated_total"] == 5_000
+        assert len(pf_data["items"]) >= 1
+        assert all(it["stake_yen"] >= 100 and it["stake_yen"] % 100 == 0 for it in pf_data["items"])
+
+        # Gemini 推奨チケット付き pipeline_result を渡した際の gemini 配分モード検証
+        pred_with_strategy = dict(pred_data)
+        pred_with_strategy["strategy"] = {
+            "race_id": "202612280611",
+            "pace_analysis": "先行有利のミドルペース想定",
+            "top_pick_horse_number": 1,
+            "value_pick_horse_numbers": [2, 4],
+            "risk_factors": ["出遅れリスク"],
+            "tickets": [
+                {
+                    "bet_type": "単勝",
+                    "horse_numbers": [1],
+                    "allocation_pct": 60,
+                    "rationale": "本命",
+                },
+                {
+                    "bet_type": "馬連",
+                    "horse_numbers": [1, 2],
+                    "allocation_pct": 40,
+                    "rationale": "本線",
+                },
+            ],
+        }
+        pfg_status, _, pfg_json = app.handle_post(
+            "/api/portfolio",
+            {
+                "race_id": "202612280611",
+                "total_budget": 3_000,
+                "mode": "gemini",
+                "pipeline_result": pred_with_strategy,
+            },
+        )
+        assert pfg_status == 200
+        pfg_data = json.loads(pfg_json)
+        assert pfg_data["mode"] == "gemini"
+        assert pfg_data["allocated_total"] == 3_000
+        assert [it["stake_yen"] for it in pfg_data["items"]] == [1_800, 1_200]
     finally:
         app.close()
 

@@ -296,6 +296,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="投資対象とする最小期待値",
     )
+    wf_parser.add_argument(
+        "--cache-out",
+        type=Path,
+        default=None,
+        help="ダッシュボード高速描画用のウォークフォワード結果 JSON 保存先パス",
+    )
 
     # import-kaggle サブコマンド
     kg_parser = subparsers.add_parser(
@@ -687,7 +693,11 @@ def run_cli(argv: list[str] | None = None) -> str:
                 min_expected_value=min_ev,
                 strategy=wf_strat,
             )
-            return wf_report.model_dump_json(indent=2)
+            wf_json = wf_report.model_dump_json(indent=2)
+            if args.cache_out is not None:
+                args.cache_out.parent.mkdir(parents=True, exist_ok=True)
+                args.cache_out.write_text(wf_json, encoding="utf-8")
+            return wf_json
 
         raise ValueError(f"未対応のコマンドです: {args.command}")
     finally:

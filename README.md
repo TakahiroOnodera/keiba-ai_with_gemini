@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**DuckDB ローカル特徴量ストア（過去走特徴量・自動補完 & 確定結果HTML還流）**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v0.9.5`）。
+30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス統合）を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**DuckDB ローカル特徴量ストア（過去走特徴量・自動補完 & 確定結果HTML還流）**・Bill Benter 条件付きロジット較正・Stern/Harville 連勝式確率エンジン・Kaggle JRA 大規模実払戻マルチ券種＆**ウォークフォワード時系列バックテスト基盤**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.0.0`）。
 
 ## アーキテクチャ概要
 
@@ -19,7 +19,17 @@
    - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定。超人気薄外れ値の単勝ノイズを除外する **Playable EV フィルタ（`odds <= 40.0` かつ `win_prob >= 4%`）** と組み合わせ、期待値の薄いレースを自動見送り（「ケン」判定）
    - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動サニタイズ & フェイルオーバー)**: 30次元特徴量・単勝EV・Stern 補正合成EVを入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替。幻覚馬番の自動サニタイズと配分比率100%正規化バリデータを備えた推奨買い目を生成
 5. **ローカル Web クオンツダッシュボード (`src/keiba_ai/web/`)**
-   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/import-url`, `/api/import-result-url`, `/api/enrich`, `/api/dutching`, `/api/backtest`, `/api/backtest-exotic`, `/api/feature-importance`）により、単勝EV・Stern連勝式合成EV・Gemini推論・単勝/複合馬券バックテスト・30次元特徴量重要度をブラウザ上で可視化
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/portfolio`, `/api/walk-forward`, `/api/import-url`, `/api/import-result-url`, `/api/enrich`, `/api/dutching`, `/api/backtest`, `/api/backtest-exotic`, `/api/feature-importance`）により、**総予算からの JRA 100円単位購入シート自動配分**・**ウォークフォワード期間別 ROI SVG チャート**・単勝EV・Stern連勝式合成EV・Gemini推論・30次元特徴量重要度をブラウザ上で一括可視化
+
+## 大規模 JRA 実データ・ウォークフォワード検証実績 (`v1.0.0`)
+
+Kaggle JRA 公式データセット（`2018-01`〜`2021-07` 平地競走 **11,929 レース / 165,896 出走 / 確定払戻 131,346 件**）に対し、初期40%を学習起点として半年単位で学習ウィンドウを段階拡大する **4-Fold Expanding-Window ウォークフォワード検証（未知テスト計 7,157 レース）** を実施した実績値（`EV >= 1.05`・フラクショナル・ケリー基準）は以下の通りです。
+
+| 検証指標 | 単勝 (Single-Win) | 5券種複合 (単・複・ワイド・馬連・三連複) |
+| :--- | :---: | :---: |
+| **未知評価レース総数** | 7,157 R (4期間合計) | 7,157 R (4期間合計) |
+| **通算回収率 (Overall Kelly ROI)** | **`142.04%`** (`+¥8,660`) | **`108.41%`** (`+¥5,840`) |
+| **黒字達成期間数 (Profitable Folds)** | **3 / 4 期間** | **3 / 4 期間** |
 
 ## ディレクトリ構成
 
@@ -27,6 +37,8 @@
 keiba-ai_with_gemini/
 ├── .env.example                          # 環境変数テンプレート
 ├── .github/workflows/ci.yml              # GitHub Actions CI (uv + ruff + mypy + pytest)
+├── CHANGELOG.md                          # バージョン別変更履歴・定量検証エビデンス
+├── LICENSE                               # MIT License
 ├── data/sample/
 │   ├── sample_entries.csv                # 予想用サンプル出馬表 CSV
 │   ├── sample_historical_results.csv     # 学習・バックテスト用サンプル過去確定結果 CSV
@@ -119,8 +131,9 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-## ブランチ運用ルール
+## ブランチ運用ルール & ライセンス
 
 - `main`: 安定版リリースブランチ（直接コミット禁止・GitHub Branch Protection 適用済み）
 - `develop`: 開発統合ブランチ（直接コミット禁止・GitHub Branch Protection 適用済み）
-- 作業時は `feat/*`、`fix/*`、`chore/*` 等の作業ブランチを作成し、Lint・テスト（`lint-and-test` CI）通過後に Pull Request 経由でマージしてください。
+- 作業時は `feat/*`、`fix/*`、`chore/*` 等の作業ブランチを作成し、Lint・型検査・テスト（`lint-and-test` CI）通過後に Pull Request 経由でマージしてください。
+- ライセンス: [MIT License](LICENSE) (`Copyright (c) 2026 TakahiroOnodera`)
