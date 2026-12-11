@@ -9,6 +9,7 @@ import pytest
 
 from keiba_ai.__main__ import run_cli
 from keiba_ai.backtest.simulator import compute_kelly_stake, run_backtest, run_exotic_backtest
+from keiba_ai.backtest.walk_forward import run_walk_forward_backtest
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.ml.predictor import QuantitativePredictor
 
@@ -168,3 +169,57 @@ def test_exotic_multi_ticket_backtest_and_cli(
     cli_data = json.loads(cli_json)
     assert cli_data["payout_matched_races"] == 8
     assert cli_data["stern_gamma"] == pytest.approx(0.80, abs=1e-4)
+
+
+def test_expanding_window_walk_forward_backtest_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expanding-Window ウォークフォワード検証の時系列非重複性・累積学習拡大・CLI を検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(HIST_CSV)
+        repo.ingest_bulk_payouts_csv(PAYOUTS_CSV)
+        completed = repo.get_completed_races()
+        payout_lookup = repo.get_payout_lookup()
+    finally:
+        repo.close()
+
+    wf = run_walk_forward_backtest(
+        completed_races=completed,
+        payout_lookup=payout_lookup,
+        num_folds=3,
+        initial_train_ratio=0.40,
+        num_boost_round=15,
+        min_expected_value=1.02,
+        strategy="flat",
+    )
+    assert wf.num_folds == 3
+    assert wf.total_available_races == 8
+    assert wf.total_evaluated_races == sum(f.test_races for f in wf.folds)
+    # 累積学習ウィンドウが Fold ごとに厳密拡大し、テスト期間が時系列で非重複であること
+    assert wf.folds[0].train_races < wf.folds[1].train_races < wf.folds[2].train_races
+    assert wf.folds[0].period_end_race_id < wf.folds[1].period_start_race_id
+    assert wf.folds[1].period_end_race_id < wf.folds[2].period_start_race_id
+
+    temp_db = tmp_path / "wf_cli.duckdb"
+    monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(temp_db))
+    wf_cli = json.loads(
+        run_cli(
+            [
+                "walk-forward",
+                "--csv",
+                str(HIST_CSV),
+                "--payouts-csv",
+                str(PAYOUTS_CSV),
+                "--folds",
+                "2",
+                "--rounds",
+                "12",
+                "--strategy",
+                "kelly",
+            ]
+        )
+    )
+    assert wf_cli["num_folds"] == 2
+    assert len(wf_cli["folds"]) == 2
