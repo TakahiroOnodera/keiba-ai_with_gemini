@@ -488,6 +488,26 @@ class DashboardApp:
                     json.dumps(out_payload, ensure_ascii=False),
                 )
 
+            if path == "/api/import-result-url":
+                url = str(payload.get("url", "")).strip()
+                race_id = str(payload.get("race_id", "")).strip()
+                if not race_id:
+                    raise ValueError("race_id を指定してください。")
+                res_entries = self.html_fetcher.fetch_and_parse_result(url=url, race_id=race_id)
+                self.repository.ingest_entries(res_entries)
+                self._bt_cache.clear()
+                res_payload = {
+                    "race_id": race_id,
+                    "race_name": res_entries[0].race_name,
+                    "course": res_entries[0].course,
+                    "ingested_completed_horses": len(res_entries),
+                }
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    json.dumps(res_payload, ensure_ascii=False),
+                )
+
             err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
             return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err
         except Exception as exc:

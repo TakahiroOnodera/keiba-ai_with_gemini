@@ -20,6 +20,9 @@ from keiba_ai.schemas import RunningStyle
 from keiba_ai.web.server import DashboardApp
 
 SAMPLE_HTML = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_shutuba.html"
+SAMPLE_RESULT_HTML = (
+    Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_race_result.html"
+)
 
 
 def test_parse_sample_shutuba_html_and_euc_jp_decoding() -> None:
@@ -124,3 +127,20 @@ def test_dashboard_app_routes_and_cli_extensions(
         run_cli(["dutching", "--budget", "6000", "--odds", "単勝4=18.6,ワイド1-4=4.5"])
     )
     assert dutch_cli_out["allocated_total"] > 0
+
+    # 確定結果 HTML (202602150511) の取込 -> 次走 (202612289999) の Feature Store 履歴ヒット検証
+    res_imp = json.loads(
+        run_cli(
+            [
+                "import-result-html",
+                "--html",
+                str(SAMPLE_RESULT_HTML),
+                "--race-id",
+                "202602150511",
+            ]
+        )
+    )
+    assert res_imp["ingested_completed_horses"] == 4
+    enr_out = json.loads(run_cli(["enrich", "--race-id", "202612289999", "--overwrite"]))
+    # クロワデュノール風が確定結果HTMLと出馬表HTMLの両方に存在するため履歴ヒット
+    assert enr_out["matched_horses"] >= 1

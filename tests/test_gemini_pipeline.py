@@ -9,10 +9,21 @@ from pydantic import SecretStr
 
 from keiba_ai.config import Settings, normalize_gemini_model
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
+from keiba_ai.gemini.analyzer import (
+    GeminiRaceAnalyzer,
+    compute_playable_max_ev,
+    format_race_context,
+    sanitize_strategy_report,
+)
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.pipeline import HybridKeibaPipeline
-from keiba_ai.schemas import RaceStrategyReport, RecommendedTicket
+from keiba_ai.schemas import (
+    HorseEntry,
+    RaceStrategyReport,
+    RecommendedTicket,
+    RunningStyle,
+    ScoredHorse,
+)
 
 SAMPLE_CSV = Path(__file__).resolve().parents[1] / "data" / "sample" / "sample_entries.csv"
 
@@ -245,3 +256,85 @@ def test_interactions_503_failover_to_fallback_model() -> None:
     assert flaky_interactions.attempted_models == ["gemini-4-carbon", "gemini-4-hydrogen"]
     assert result.strategy is not None
     assert result.strategy.top_pick_horse_number == 5
+
+
+def test_allocation_100pct_normalization_and_playability_gate() -> None:
+    """配分比率の自動100%正規化・幻覚馬番サニタイズ・超大穴ノイズ見送りゲートを検証する。"""
+    unnormalized = RaceStrategyReport(
+        race_id="202612270611",
+        pace_analysis="配分ズレ検証",
+        top_pick_horse_number=99,  # 存在しない幻覚馬番
+        value_pick_horse_numbers=[1, 88],
+        risk_factors=[],
+        tickets=[
+            RecommendedTicket(bet_type="単勝", horse_numbers=[1], allocation_pct=30, rationale="A"),
+            RecommendedTicket(bet_type="複勝", horse_numbers=[2], allocation_pct=30, rationale="B"),
+            RecommendedTicket(
+                bet_type="馬連", horse_numbers=[1, 99], allocation_pct=30, rationale="無効馬番"
+            ),
+        ],
+    )
+    assert sum(t.allocation_pct for t in unnormalized.tickets) == 100
+
+    entries = [
+        HorseEntry(
+            race_id="202612270611",
+            race_name="テスト",
+            course="中山芝2500m",
+            track_condition="良",
+            horse_number=1,
+            horse_name="ホース1",
+            jockey_name="ルメール",
+            weight_carried=57.0,
+            odds=3.0,
+            last_3f_avg=34.5,
+            speed_index=96.0,
+            running_style=RunningStyle.LEAD,
+            closing_kick_index=0.9,
+            prev_outside_loss=2.0,
+        ),
+        HorseEntry(
+            race_id="202612270611",
+            race_name="テスト",
+            course="中山芝2500m",
+            track_condition="良",
+            horse_number=2,
+            horse_name="ホース2",
+            jockey_name="川田",
+            weight_carried=57.0,
+            odds=150.0,
+            last_3f_avg=36.0,
+            speed_index=85.0,
+            running_style=RunningStyle.CLOSER,
+        ),
+    ]
+    scored = [
+        ScoredHorse(
+            horse_number=1,
+            horse_name="ホース1",
+            odds=3.0,
+            raw_score=1.0,
+            win_prob=0.33,
+            expected_value=0.99,
+        ),
+        ScoredHorse(
+            horse_number=2,
+            horse_name="ホース2",
+            odds=150.0,
+            raw_score=-2.0,
+            win_prob=0.01,
+            expected_value=1.50,  # 150倍×1%=EV1.50 だがプレイアビリティ境界外ノイズ
+        ),
+    ]
+    # 150倍・勝率1%のノイズ馬は除外され、プレイアブル最大EVは 0.99 (< 1.05) となること
+    assert compute_playable_max_ev(scored) == 0.99
+
+    sanitized = sanitize_strategy_report(unnormalized, entries, scored)
+    assert sanitized.top_pick_horse_number == 1
+    assert sanitized.value_pick_horse_numbers == [1]
+    assert len(sanitized.tickets) == 2
+    assert sum(t.allocation_pct for t in sanitized.tickets) == 100
+
+    ctx = format_race_context(entries, scored)
+    assert "前走外ロス:2.0" in ctx
+    assert "対R差:+0.90s" in ctx

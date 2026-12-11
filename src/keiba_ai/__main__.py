@@ -28,7 +28,11 @@ from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
+from keiba_ai.data.scraper import (
+    RateLimitedHtmlFetcher,
+    parse_race_result_html_file,
+    parse_shutuba_html_file,
+)
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
@@ -44,6 +48,7 @@ _SUBCOMMANDS = {
     "walk-forward",
     "import-kaggle",
     "import-html",
+    "import-result-html",
     "enrich",
     "dutching",
     "feature-importance",
@@ -382,6 +387,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="DuckDB 過去走 Feature Store による26特徴量の自動補完を無効化する",
     )
 
+    # import-result-html サブコマンド
+    res_html_parser = subparsers.add_parser(
+        "import-result-html",
+        help="確定済み結果 HTML（着順・タイム・上り・通過）を取込み履歴を更新する",
+    )
+    res_src_group = res_html_parser.add_mutually_exclusive_group()
+    res_src_group.add_argument(
+        "--html",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_race_result.html",
+        help="取り込むローカル確定結果 HTML ファイルパス",
+    )
+    res_src_group.add_argument(
+        "--url",
+        type=str,
+        default=None,
+        help="レート制限付きで取得する確定レース結果ページの URL",
+    )
+    res_html_parser.add_argument(
+        "--race-id",
+        type=str,
+        default="202602150511",
+        help="登録する時系列正規化レースID（例: YYYYMMDD+場コード2桁+R番号2桁）",
+    )
+
     # enrich サブコマンド
     enrich_parser = subparsers.add_parser(
         "enrich",
@@ -539,6 +569,24 @@ def run_cli(argv: list[str] | None = None) -> str:
                 "matched_jockeys": matched_jockeys,
             }
             return json.dumps(html_summary, ensure_ascii=False, indent=2)
+
+        if args.command == "import-result-html":
+            if args.url:
+                fetcher = RateLimitedHtmlFetcher()
+                res_entries = fetcher.fetch_and_parse_result(url=args.url, race_id=args.race_id)
+            else:
+                res_entries = parse_race_result_html_file(
+                    html_path=args.html,
+                    race_id=args.race_id,
+                )
+            ingested_res = repo.ingest_entries(res_entries)
+            res_summary = {
+                "race_id": args.race_id,
+                "race_name": res_entries[0].race_name,
+                "course": res_entries[0].course,
+                "ingested_completed_horses": ingested_res,
+            }
+            return json.dumps(res_summary, ensure_ascii=False, indent=2)
 
         if args.command == "enrich":
             if args.csv is not None:
