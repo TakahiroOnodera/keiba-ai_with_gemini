@@ -12,7 +12,14 @@ from itertools import combinations, permutations
 
 import numpy as np
 
-from keiba_ai.schemas import DutchingPlan, ExoticTicketCandidate, ScoredHorse
+from keiba_ai.schemas import (
+    DutchingPlan,
+    ExoticTicketCandidate,
+    HybridPipelineResult,
+    PortfolioTicketItem,
+    ScoredHorse,
+    TicketPortfolioSheet,
+)
 
 # JRA 法定払戻率（1 - 控除率）
 JRA_RETURN_RATES: dict[str, float] = {
@@ -397,4 +404,246 @@ def compute_dutching_allocation(
         synthetic_odds=round(synthetic_odds, 3),
         allocations=allocations,
         expected_payout=expected_payout,
+    )
+
+
+def _lookup_ticket_metrics(
+    bet_type: str,
+    horse_numbers: list[int],
+    horse_map: dict[int, ScoredHorse],
+    model_tbl: RaceExoticTables,
+    mkt_tbl: RaceExoticTables,
+) -> tuple[float, float] | None:
+    """指定された券種・馬番組み合わせの (理論的中確率, 単勝または推定市場オッズ) を返す。"""
+    idx_of = model_tbl.index_map
+    if any(n not in idx_of for n in horse_numbers):
+        return None
+
+    if bet_type == "単勝" and len(horse_numbers) == 1:
+        h = horse_map[horse_numbers[0]]
+        return float(model_tbl.win[idx_of[h.horse_number]]), max(h.odds, 1.01)
+
+    if bet_type == "複勝" and len(horse_numbers) == 1:
+        i = idx_of[horse_numbers[0]]
+        p_mod = float(model_tbl.place[i])
+        p_mkt = float(mkt_tbl.place[i])
+        return p_mod, estimate_synthetic_market_odds("複勝", p_mkt)
+
+    if len(horse_numbers) == 2 and len(set(horse_numbers)) == 2:
+        i, j = idx_of[horse_numbers[0]], idx_of[horse_numbers[1]]
+        if bet_type == "馬連":
+            p_mod = float(model_tbl.quinella[i, j])
+            p_mkt = float(mkt_tbl.quinella[i, j])
+            return p_mod, estimate_synthetic_market_odds("馬連", p_mkt)
+        if bet_type == "ワイド":
+            p_mod = float(model_tbl.wide[i, j])
+            p_mkt = float(mkt_tbl.wide[i, j])
+            return p_mod, estimate_synthetic_market_odds("ワイド", p_mkt)
+        if bet_type == "馬単":
+            p_mod = float(model_tbl.exacta[i, j])
+            p_mkt = float(mkt_tbl.exacta[i, j])
+            return p_mod, estimate_synthetic_market_odds("馬単", p_mkt)
+
+    if len(horse_numbers) == 3 and len(set(horse_numbers)) == 3:
+        i, j, k = idx_of[horse_numbers[0]], idx_of[horse_numbers[1]], idx_of[horse_numbers[2]]
+        if bet_type == "三連複":
+            p_mod = float(model_tbl.trio[i, j, k])
+            p_mkt = float(mkt_tbl.trio[i, j, k])
+            return p_mod, estimate_synthetic_market_odds("三連複", p_mkt)
+        if bet_type == "三連単":
+            p_mod = float(model_tbl.trifecta[i, j, k])
+            p_mkt = float(mkt_tbl.trifecta[i, j, k])
+            return p_mod, estimate_synthetic_market_odds("三連単", p_mkt)
+
+    return None
+
+
+def build_ticket_portfolio_sheet(
+    pipeline_result: HybridPipelineResult,
+    total_budget: int = 5_000,
+    mode: str = "kelly",
+    min_expected_value: float = 1.05,
+    max_tickets: int = 5,
+    stern_gamma: float = 0.78,
+) -> TicketPortfolioSheet:
+    """推論結果と総予算から JRA 100円単位の即購入可能な馬券ポートフォリオシートを構築する。"""
+    if total_budget < 100:
+        raise ValueError("総予算は100円以上で指定してください。")
+    resolved_mode = mode if mode in ("kelly", "dutching", "gemini") else "kelly"
+    total_units = total_budget // 100
+    scored = pipeline_result.scored_horses
+    if not scored:
+        return TicketPortfolioSheet(
+            race_id=pipeline_result.race_id,
+            race_name=pipeline_result.race_name,
+            mode=resolved_mode,
+            ev_gate_passed=False,
+            total_budget=total_budget,
+            allocated_total=0,
+            synthetic_odds=0.0,
+            expected_return_yen=0,
+            expected_roi_pct=0.0,
+            items=[],
+        )
+
+    horse_map = {h.horse_number: h for h in scored}
+    model_probs = _normalized_prob_map(scored)
+    mkt_probs = _market_implied_prob_map(scored)
+    model_tbl = compute_race_exotic_tables(model_probs, stern_gamma=stern_gamma)
+    mkt_tbl = compute_race_exotic_tables(mkt_probs, stern_gamma=stern_gamma)
+
+    raw_candidates: list[tuple[str, list[int], float, float, float, str, float]] = []
+
+    if (
+        resolved_mode == "gemini"
+        and pipeline_result.strategy is not None
+        and pipeline_result.strategy.tickets
+    ):
+        for t in pipeline_result.strategy.tickets:
+            metrics = _lookup_ticket_metrics(
+                t.bet_type, t.horse_numbers, horse_map, model_tbl, mkt_tbl
+            )
+            if metrics is None:
+                continue
+            p_hit, est_odds = metrics
+            raw_candidates.append(
+                (
+                    t.bet_type,
+                    list(t.horse_numbers),
+                    p_hit,
+                    est_odds,
+                    p_hit * est_odds,
+                    t.rationale,
+                    float(t.allocation_pct),
+                )
+            )
+
+    if not raw_candidates:
+        if resolved_mode == "gemini":
+            resolved_mode = "kelly"
+        # 定量 Playable 単勝 + Stern 連勝式候補を統合収集
+        all_quant: list[tuple[str, list[int], float, float, float, str]] = []
+        for h in scored:
+            if h.odds <= 40.0 and h.win_prob >= 0.04:
+                p_w = float(model_tbl.win[model_tbl.index_map[h.horse_number]])
+                ev_w = p_w * max(h.odds, 1.01)
+                all_quant.append(
+                    (
+                        "単勝",
+                        [h.horse_number],
+                        p_w,
+                        max(h.odds, 1.01),
+                        ev_w,
+                        f"{h.horse_name} 単勝EV {ev_w:.2f}",
+                    )
+                )
+        for c in pipeline_result.top_exotic_candidates:
+            est_o = c.market_odds or c.estimated_market_odds or c.min_profitable_odds
+            est_ev = c.expected_value or c.estimated_ev or (c.hit_prob * est_o)
+            if est_o <= 120.0 and c.hit_prob >= 0.015:
+                all_quant.append(
+                    (
+                        c.bet_type,
+                        list(c.horse_numbers),
+                        c.hit_prob,
+                        max(est_o, 1.05),
+                        est_ev,
+                        f"Stern理論的中率 {c.hit_prob * 100:.1f}% / 推定EV {est_ev:.2f}",
+                    )
+                )
+
+        all_quant.sort(key=lambda x: x[4], reverse=True)
+        passing = [q for q in all_quant if q[4] >= min_expected_value]
+        ev_gate_passed = len(passing) > 0
+        chosen = passing if ev_gate_passed else all_quant[: min(3, len(all_quant))]
+        for bt, nums, p_hit, est_o, est_ev, note in chosen:
+            raw_candidates.append((bt, nums, p_hit, est_o, est_ev, note, 0.0))
+    else:
+        ev_gate_passed = any(c[4] >= min_expected_value for c in raw_candidates)
+
+    cap = max(1, min(max_tickets, total_units, len(raw_candidates)))
+    selected = raw_candidates[:cap]
+    if not selected:
+        return TicketPortfolioSheet(
+            race_id=pipeline_result.race_id,
+            race_name=pipeline_result.race_name,
+            mode=resolved_mode,
+            ev_gate_passed=False,
+            total_budget=total_budget,
+            allocated_total=0,
+            synthetic_odds=0.0,
+            expected_return_yen=0,
+            expected_roi_pct=0.0,
+            items=[],
+        )
+
+    weights: list[float] = []
+    for _bt, _nums, _p_hit, est_o, est_ev, _note, gem_pct in selected:
+        if resolved_mode == "gemini" and gem_pct > 0:
+            weights.append(gem_pct)
+        elif resolved_mode == "dutching":
+            weights.append(1.0 / max(est_o, 1.01))
+        else:
+            # フラクショナル・ケリー成長率比例ウェイト (EV - 1) / (Odds - 1)
+            edge = max(est_ev - 1.0, 0.02)
+            weights.append(edge / max(est_o - 1.0, 0.1))
+
+    w_sum = sum(weights) or 1.0
+    norm_w = [w / w_sum for w in weights]
+
+    # 各買い目に最低1単位（100円）を保証し、残余単位を最大剰余法（Hamilton法）で厳密配分
+    rem_units = max(0, total_units - len(selected))
+    exact_extras = [w * rem_units for w in norm_w]
+    floor_extras = [int(x) for x in exact_extras]
+    leftover = rem_units - sum(floor_extras)
+    order_by_frac = sorted(
+        range(len(selected)),
+        key=lambda i: (exact_extras[i] - floor_extras[i], norm_w[i]),
+        reverse=True,
+    )
+    for idx in order_by_frac[:leftover]:
+        floor_extras[idx] += 1
+
+    unit_allocs = [1 + extra for extra in floor_extras]
+    items: list[PortfolioTicketItem] = []
+    inv_odds_sum = 0.0
+    exp_return_float = 0.0
+
+    for (bt, nums, p_hit, est_o, est_ev, note, _gem_pct), units in zip(
+        selected, unit_allocs, strict=True
+    ):
+        stake_yen = units * 100
+        payout_yen = max(100, int(round(units * est_o * 100)))
+        inv_odds_sum += 1.0 / max(est_o, 1.01)
+        exp_return_float += stake_yen * est_ev
+        items.append(
+            PortfolioTicketItem(
+                bet_type=bt,
+                combination=format_combination_key(bt, nums),
+                horse_numbers=nums,
+                hit_prob=round(min(max(p_hit, 0.0), 1.0), 4),
+                estimated_odds=round(max(est_o, 1.01), 2),
+                estimated_ev=round(max(est_ev, 0.0), 3),
+                stake_yen=stake_yen,
+                expected_payout_yen=payout_yen,
+                rationale=note,
+            )
+        )
+
+    allocated_total = sum(it.stake_yen for it in items)
+    syn_odds = (1.0 / inv_odds_sum) if inv_odds_sum > 0 else 0.0
+    exp_return_yen = int(round(exp_return_float))
+    exp_roi = (exp_return_float / allocated_total * 100.0) if allocated_total > 0 else 0.0
+
+    return TicketPortfolioSheet(
+        race_id=pipeline_result.race_id,
+        race_name=pipeline_result.race_name,
+        mode=resolved_mode,
+        ev_gate_passed=ev_gate_passed,
+        total_budget=total_budget,
+        allocated_total=allocated_total,
+        synthetic_odds=round(syn_odds, 3),
+        expected_return_yen=exp_return_yen,
+        expected_roi_pct=round(exp_roi, 2),
+        items=items,
     )
