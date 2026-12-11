@@ -182,20 +182,29 @@ def format_race_context(
             )
 
     if exotic_candidates:
-        lines.append("--- Stern/Harville 連勝式理論的中確率・推定市場オッズ・合成EV上位 ---")
+        lines.append("--- Stern×展開MC 連勝式理論確率・実オッズ/推定オッズ・券種間歪み ---")
         for cand in exotic_candidates:
             nums_str = "-".join(str(n) for n in cand.horse_numbers)
-            est_o = (
-                f"{cand.estimated_market_odds:.1f}倍"
-                if cand.estimated_market_odds is not None
-                else "未算出"
-            )
-            est_ev = f"{cand.estimated_ev:.2f}" if cand.estimated_ev is not None else "-"
-            lines.append(
-                f"{cand.bet_type} {nums_str}: 理論的中率 {cand.hit_prob:.1%} "
-                f"(推定オッズ {est_o} / 合成EV {est_ev} / "
-                f"目標EV達成 {cand.min_profitable_odds:.1f}倍以上)"
-            )
+            if cand.market_odds is not None and cand.expected_value is not None:
+                m_ratio = cand.mispricing_ratio or 1.0
+                skew_note = f", 券種歪み:{m_ratio:.2f}x" if m_ratio >= 1.10 else ""
+                lines.append(
+                    f"{cand.bet_type} {nums_str}: 理論的中率 {cand.hit_prob:.1%} "
+                    f"(★実オッズ {cand.market_odds:.1f}倍 / 実EV {cand.expected_value:.2f}"
+                    f"{skew_note})"
+                )
+            else:
+                est_o = (
+                    f"{cand.estimated_market_odds:.1f}倍"
+                    if cand.estimated_market_odds is not None
+                    else "未算出"
+                )
+                est_ev = f"{cand.estimated_ev:.2f}" if cand.estimated_ev is not None else "-"
+                lines.append(
+                    f"{cand.bet_type} {nums_str}: 理論的中率 {cand.hit_prob:.1%} "
+                    f"(推定オッズ {est_o} / 合成EV {est_ev} / "
+                    f"目標EV達成 {cand.min_profitable_odds:.1f}倍以上)"
+                )
     return "\n".join(lines)
 
 

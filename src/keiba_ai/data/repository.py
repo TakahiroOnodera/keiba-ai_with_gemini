@@ -16,11 +16,16 @@ from typing import Any
 import duckdb
 
 from keiba_ai.schemas import (
+    BetLedgerEntry,
+    BetLedgerSummary,
     CrawlProgressSummary,
     HorseEntry,
+    LedgerModeStats,
+    MarketOddsRecord,
     RacePayoutRecord,
     RaceTelemetryRecord,
     RunningStyle,
+    TicketPortfolioSheet,
 )
 
 _MINIMAL_REQUIRED_COLUMNS = (
@@ -278,6 +283,38 @@ class RaceDataRepository:
                 status VARCHAR NOT NULL,
                 error_message VARCHAR DEFAULT '',
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS race_market_odds (
+                race_id VARCHAR NOT NULL,
+                bet_type VARCHAR NOT NULL,
+                combination VARCHAR NOT NULL,
+                odds DOUBLE NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (race_id, bet_type, combination)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bet_ledger (
+                race_id VARCHAR NOT NULL,
+                race_name VARCHAR NOT NULL,
+                score_mode VARCHAR NOT NULL,
+                portfolio_mode VARCHAR NOT NULL,
+                bet_type VARCHAR NOT NULL,
+                combination VARCHAR NOT NULL,
+                stake_yen INTEGER NOT NULL,
+                odds_at_bet DOUBLE NOT NULL,
+                odds_source VARCHAR DEFAULT 'estimated',
+                estimated_ev DOUBLE DEFAULT 1.0,
+                status VARCHAR DEFAULT 'pending',
+                payout_yen INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (race_id, score_mode, portfolio_mode, bet_type, combination)
             )
             """
         )
@@ -1030,6 +1067,253 @@ class RaceDataRepository:
             crawled_failed_count=fail_cnt,
             latest_crawled_date=latest_dt,
             by_year=by_year,
+        )
+
+    def ingest_market_odds(self, records: list[MarketOddsRecord]) -> int:
+        """連勝式・複勝等の発走前実オッズを (race_id, bet_type, combination) 単位で冪等更新する。"""
+        if not records:
+            return 0
+        deduped = {(r.race_id, r.bet_type, r.combination): r for r in records}
+        params = [(r.race_id, r.bet_type, r.combination, r.odds) for r in deduped.values()]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO race_market_odds
+                        (race_id, bet_type, combination, odds, updated_at)
+                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    """,
+                    params,
+                )
+            finally:
+                cur.close()
+        return len(params)
+
+    def get_race_market_odds_map(self, race_id: str) -> dict[str, float]:
+        """指定レースの登録済み連勝式実オッズを {'馬連:1-4': 9.8, ...} 形式で取得する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT bet_type, combination, odds
+                    FROM race_market_odds
+                    WHERE race_id = ?
+                    ORDER BY bet_type ASC, combination ASC
+                    """,
+                    [race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        return {f"{r[0]}:{r[1]}": float(r[2]) for r in rows}
+
+    def record_portfolio_to_ledger(
+        self,
+        sheet: TicketPortfolioSheet,
+        score_mode: str = "benter",
+    ) -> int:
+        """購入シートの100円単位買い目群を実戦台帳へ記録し、払戻確定済みなら即時自動精算する。"""
+        if not sheet.items:
+            return 0
+        params = [
+            (
+                sheet.race_id,
+                sheet.race_name,
+                score_mode,
+                sheet.mode,
+                it.bet_type,
+                it.combination,
+                it.stake_yen,
+                it.estimated_odds,
+                it.odds_source,
+                it.estimated_ev,
+            )
+            for it in sheet.items
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO bet_ledger (
+                        race_id, race_name, score_mode, portfolio_mode,
+                        bet_type, combination, stake_yen, odds_at_bet,
+                        odds_source, estimated_ev, status, payout_yen, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, CURRENT_TIMESTAMP)
+                    """,
+                    params,
+                )
+            finally:
+                cur.close()
+        self.settle_pending_ledger_bets()
+        return len(params)
+
+    def settle_pending_ledger_bets(self) -> int:
+        """確定払戻 (race_payouts) が登録済みの未精算台帳レコードを自動突合・精算する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                pending_rows = cur.execute(
+                    """
+                    SELECT
+                        bl.race_id,
+                        bl.score_mode,
+                        bl.portfolio_mode,
+                        bl.bet_type,
+                        bl.combination,
+                        bl.stake_yen,
+                        rp.payout_yen
+                    FROM bet_ledger bl
+                    INNER JOIN (
+                        SELECT DISTINCT race_id FROM race_payouts
+                    ) settled_races ON bl.race_id = settled_races.race_id
+                    LEFT JOIN race_payouts rp
+                        ON bl.race_id = rp.race_id
+                       AND bl.bet_type = rp.bet_type
+                       AND bl.combination = rp.combination
+                    WHERE bl.status = 'pending'
+                    """
+                ).fetchall()
+                if not pending_rows:
+                    return 0
+
+                updates: list[tuple[str, int, str, str, str, str, str]] = []
+                for rid, sm, pm, bt, combo, stake_val, unit_pay in pending_rows:
+                    stake = int(stake_val)
+                    if unit_pay is not None and int(unit_pay) > 0:
+                        total_pay = (stake // 100) * int(unit_pay)
+                        updates.append(
+                            ("hit", total_pay, str(rid), str(sm), str(pm), str(bt), str(combo))
+                        )
+                    else:
+                        updates.append(("miss", 0, str(rid), str(sm), str(pm), str(bt), str(combo)))
+
+                cur.executemany(
+                    """
+                    UPDATE bet_ledger
+                    SET status = ?, payout_yen = ?
+                    WHERE race_id = ?
+                      AND score_mode = ?
+                      AND portfolio_mode = ?
+                      AND bet_type = ?
+                      AND combination = ?
+                    """,
+                    updates,
+                )
+            finally:
+                cur.close()
+        return len(updates)
+
+    def get_bet_ledger_summary(self, limit_recent: int = 20) -> BetLedgerSummary:
+        """実戦ベット台帳の通算ROI・未確定残高・モード別成績・資産曲線を集計する。"""
+        self.settle_pending_ledger_bets()
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                all_rows = cur.execute(
+                    """
+                    SELECT
+                        race_id, race_name, score_mode, portfolio_mode,
+                        bet_type, combination, stake_yen, odds_at_bet,
+                        odds_source, estimated_ev, status, payout_yen
+                    FROM bet_ledger
+                    ORDER BY race_id ASC, created_at ASC, bet_type ASC, combination ASC
+                    """
+                ).fetchall()
+            finally:
+                cur.close()
+
+        total_entries = len(all_rows)
+        pending_bets = 0
+        pending_stake = 0
+        settled_bets = 0
+        hits = 0
+        staked_sum = 0
+        return_sum = 0
+
+        mode_acc: dict[str, list[int]] = {}
+        race_net_by_id: dict[str, int] = {}
+        parsed_entries: list[BetLedgerEntry] = []
+
+        for row in all_rows:
+            rid, rname, sm, pm, bt, combo, stk, o_bet, o_src, ev_val, st, pay = row
+            stake_i = int(stk)
+            pay_i = int(pay)
+            status_s = str(st)
+            net_i = (pay_i - stake_i) if status_s in ("hit", "miss") else 0
+
+            parsed_entries.append(
+                BetLedgerEntry(
+                    race_id=str(rid),
+                    race_name=str(rname),
+                    score_mode=str(sm),
+                    portfolio_mode=str(pm),
+                    bet_type=str(bt),
+                    combination=str(combo),
+                    stake_yen=stake_i,
+                    odds_at_bet=float(o_bet),
+                    odds_source=str(o_src),
+                    estimated_ev=float(ev_val),
+                    status=status_s,
+                    payout_yen=pay_i,
+                    net_profit_yen=net_i,
+                )
+            )
+
+            if status_s == "pending":
+                pending_bets += 1
+                pending_stake += stake_i
+            else:
+                settled_bets += 1
+                staked_sum += stake_i
+                return_sum += pay_i
+                if status_s == "hit":
+                    hits += 1
+                mkey = "gemini" if str(pm) == "gemini" else str(sm)
+                acc = mode_acc.setdefault(mkey, [0, 0, 0, 0])
+                acc[0] += 1
+                acc[1] += 1 if status_s == "hit" else 0
+                acc[2] += stake_i
+                acc[3] += pay_i
+                race_net_by_id[str(rid)] = race_net_by_id.get(str(rid), 0) + net_i
+
+        equity_curve: list[int] = []
+        running_net = 0
+        for rid_sorted in sorted(race_net_by_id.keys()):
+            running_net += race_net_by_id[rid_sorted]
+            equity_curve.append(running_net)
+
+        by_mode_list = [
+            LedgerModeStats(
+                mode_key=mk,
+                settled_bets=vals[0],
+                hits=vals[1],
+                staked_yen=vals[2],
+                return_yen=vals[3],
+                net_profit_yen=vals[3] - vals[2],
+                roi_pct=round((vals[3] / vals[2] * 100.0) if vals[2] > 0 else 0.0, 2),
+            )
+            for mk, vals in sorted(mode_acc.items())
+        ]
+        hit_rate = (hits / settled_bets) if settled_bets > 0 else 0.0
+        roi_pct = (return_sum / staked_sum * 100.0) if staked_sum > 0 else 0.0
+        recent = list(reversed(parsed_entries))[:limit_recent]
+
+        return BetLedgerSummary(
+            total_entries=total_entries,
+            pending_bets=pending_bets,
+            pending_stake_yen=pending_stake,
+            settled_bets=settled_bets,
+            hits=hits,
+            hit_rate=round(hit_rate, 4),
+            total_staked_yen=staked_sum,
+            total_return_yen=return_sum,
+            net_profit_yen=return_sum - staked_sum,
+            roi_pct=round(roi_pct, 2),
+            by_mode=by_mode_list,
+            equity_curve=equity_curve,
+            recent_entries=recent,
         )
 
     def close(self) -> None:

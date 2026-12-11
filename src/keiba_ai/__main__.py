@@ -32,10 +32,12 @@ from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import (
     RateLimitedHtmlFetcher,
     decode_race_html,
+    parse_exotic_odds_html,
+    parse_exotic_odds_spec,
     parse_shutuba_html_file,
 )
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
-from keiba_ai.ml.exotic import compute_dutching_allocation
+from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races, train_and_evaluate_from_races
 from keiba_ai.pipeline import HybridKeibaPipeline
@@ -51,8 +53,11 @@ _SUBCOMMANDS = {
     "import-kaggle",
     "import-html",
     "import-result-html",
+    "import-odds",
     "crawl-history",
     "crawl-status",
+    "ledger-record",
+    "ledger-status",
     "enrich",
     "dutching",
     "feature-importance",
@@ -65,6 +70,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="keiba_ai",
         description="ハイブリッド競馬AI（Kaggle JRA 学習・Harville連勝式・Gemini 推論基盤）",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="使用する DuckDB ファイルパス（省略時は環境変数または data/keiba.duckdb）",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -476,6 +487,58 @@ def build_parser() -> argparse.ArgumentParser:
         help="DuckDB 内の年別確定レース数とクローラーのチェックポイント進捗を表示する",
     )
 
+    # import-odds サブコマンド
+    odds_parser = subparsers.add_parser(
+        "import-odds",
+        help="発走前の連勝式・複勝実オッズを登録し、券種間オッズ歪み評価を有効化する",
+    )
+    odds_parser.add_argument("--race-id", type=str, required=True, help="対象レースID")
+    odds_src = odds_parser.add_mutually_exclusive_group(required=True)
+    odds_src.add_argument(
+        "--odds",
+        type=str,
+        default=None,
+        help="実オッズ指定（例: 馬連1-4=9.8,ワイド1-4=3.9-4.5,複勝4=2.1-2.8）",
+    )
+    odds_src.add_argument(
+        "--html",
+        type=Path,
+        default=None,
+        help="保存済みオッズ表 HTML ファイルパス",
+    )
+    odds_parser.add_argument(
+        "--bet-type",
+        type=str,
+        default="馬連",
+        help="--html 指定時のデフォルト券種名",
+    )
+
+    # ledger-record サブコマンド
+    lrec_parser = subparsers.add_parser(
+        "ledger-record",
+        help="指定レースの100円単位推奨購入シートを算出し実戦ベット台帳へ記録する",
+    )
+    lrec_parser.add_argument("--race-id", type=str, required=True, help="対象レースID")
+    lrec_parser.add_argument("--budget", type=int, default=5_000, help="総予算（円）")
+    lrec_parser.add_argument(
+        "--mode",
+        choices=["formation", "kelly", "dutching"],
+        default="formation",
+        help="配分方式",
+    )
+    lrec_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード",
+    )
+
+    # ledger-status サブコマンド
+    subparsers.add_parser(
+        "ledger-status",
+        help="実戦ベット台帳の自動精算を実行し、通算ROI・資産推移・モード別成績を表示する",
+    )
+
     # enrich サブコマンド
     enrich_parser = subparsers.add_parser(
         "enrich",
@@ -556,7 +619,8 @@ def _parse_odds_spec(spec: str) -> dict[str, float]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """引数を解析する。サブコマンド省略時は後方互換のため predict を補完する。"""
     raw_args = list(sys.argv[1:] if argv is None else argv)
-    if not raw_args or (raw_args[0] not in _SUBCOMMANDS and raw_args[0] not in ("-h", "--help")):
+    has_subcmd = any(tok in _SUBCOMMANDS for tok in raw_args)
+    if not raw_args or (not has_subcmd and raw_args[0] not in ("-h", "--help")):
         raw_args = ["predict", *raw_args]
     return build_parser().parse_args(raw_args)
 
@@ -565,6 +629,8 @@ def run_cli(argv: list[str] | None = None) -> str:
     """CLI コマンドを実行し、JSON 文字列を返却する（serve のみサーバー起動）。"""
     args = parse_args(argv)
     settings = Settings.from_env()
+    if getattr(args, "db", None) is not None:
+        settings = settings.model_copy(update={"duckdb_path": args.db})
 
     if args.command == "dutching":
         odds_map = _parse_odds_spec(args.odds)
@@ -658,6 +724,60 @@ def run_cli(argv: list[str] | None = None) -> str:
 
         if args.command == "crawl-status":
             return repo.get_crawl_progress_summary().model_dump_json(indent=2)
+
+        if args.command == "import-odds":
+            if args.odds is not None:
+                odds_recs = parse_exotic_odds_spec(race_id=args.race_id, spec=args.odds)
+            else:
+                raw_o_html = decode_race_html(args.html.read_bytes())
+                odds_recs = parse_exotic_odds_html(
+                    html_text=raw_o_html,
+                    race_id=args.race_id,
+                    default_bet_type=args.bet_type,
+                )
+            saved_cnt = repo.ingest_market_odds(odds_recs)
+            return json.dumps(
+                {"race_id": args.race_id, "ingested_market_odds": saved_cnt},
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        if args.command == "ledger-record":
+            predictor = QuantitativePredictor(model_path=PROJECT_ROOT / "models" / "lgbm_win.txt")
+            analyzer = GeminiRaceAnalyzer(settings=settings)
+            pipeline = HybridKeibaPipeline(
+                repository=repo,
+                predictor=predictor,
+                analyzer=analyzer,
+                settings=settings,
+            )
+            l_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            pipe_res = pipeline.run_race(race_id=args.race_id, dry_run=True, score_mode=l_sm)
+            r_entries = repo.get_race_entries(args.race_id)
+            mkt_map = repo.get_race_market_odds_map(args.race_id)
+            sheet = build_ticket_portfolio_sheet(
+                pipeline_result=pipe_res,
+                total_budget=args.budget,
+                mode=args.mode,
+                min_expected_value=settings.min_expected_value,
+                stern_gamma=predictor.stern_gamma_for_mode(l_sm),
+                entries=r_entries or None,
+                market_odds_map=mkt_map or None,
+            )
+            recorded = repo.record_portfolio_to_ledger(sheet=sheet, score_mode=l_sm)
+            return json.dumps(
+                {
+                    "race_id": args.race_id,
+                    "recorded_tickets": recorded,
+                    "allocated_total": sheet.allocated_total,
+                    "formation_label": sheet.formation_label,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        if args.command == "ledger-status":
+            return repo.get_bet_ledger_summary().model_dump_json(indent=2)
 
         if args.command == "crawl-history":
             crawler = HistoricalJraCrawler(
