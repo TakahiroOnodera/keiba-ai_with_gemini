@@ -90,9 +90,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.2.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.3.0</span></h1>
   <div class="sub">
-    Dual-Model (Pure ML オッズ非参照 × Benter 市場統合) × Stern連勝式 × Walk-Forward × Gemini API
+    34次元クラス補正ML × 展開連動モンテカルロ連勝式 × 混戦度別フォーメーション × Gemini API
   </div>
 
   <div class="card controls">
@@ -120,6 +120,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
           </label>
           <label>配分方式:
             <select id="allocModeSelect" onchange="updatePortfolio()">
+              <option value="formation" selected>自動フォーメーション (混戦度連動)</option>
               <option value="kelly">Kelly 期待値最適配分</option>
               <option value="dutching">均等払戻ダッチング</option>
               <option value="gemini">Gemini 推奨比率優先</option>
@@ -314,8 +315,13 @@ async function updatePortfolio() {
     ? '<span class="badge ok">EV基準クリア</span>'
     : '<span class="badge ng">EV閾値未満 (参考上位配分)</span>';
   const roiCls = pf.expected_roi_pct >= 100 ? 'ev-high' : '';
+  const entPct = ((pf.race_entropy ?? 0) * 100).toFixed(0);
+  const fLabel = pf.formation_label || '標準ポートフォリオ';
+  const fBadge = `<span class="badge" style="color:var(--accent);">` +
+    `${fLabel} (混戦度${entPct}%)</span>`;
   document.getElementById('portfolioSummary').innerHTML =
-    `${gateBadge} 配分合計: <b>¥${pf.allocated_total.toLocaleString()}</b> ` +
+    `${gateBadge} ${fBadge}<br>` +
+    `配分合計: <b>¥${pf.allocated_total.toLocaleString()}</b> ` +
     `(方式: ${pf.mode} / 合成オッズ ${pf.synthetic_odds}倍) → ` +
     `期待回収: <b>¥${pf.expected_return_yen.toLocaleString()}</b> ` +
     `(<span class="${roiCls}">期待ROI ${pf.expected_roi_pct}%</span>)`;
@@ -777,6 +783,9 @@ class DashboardApp:
                         score_mode=pf_sm,
                     )
                 stern_gamma = self.predictor.stern_gamma_for_mode(pf_sm)
+                race_entries = (
+                    self.repository.get_race_entries(pipe_res.race_id) if pipe_res.race_id else []
+                )
                 sheet = build_ticket_portfolio_sheet(
                     pipeline_result=pipe_res,
                     total_budget=budget,
@@ -784,6 +793,7 @@ class DashboardApp:
                     min_expected_value=self.settings.min_expected_value,
                     max_tickets=max_tickets,
                     stern_gamma=stern_gamma,
+                    entries=race_entries or None,
                 )
                 return (
                     int(HTTPStatus.OK),

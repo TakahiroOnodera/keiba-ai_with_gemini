@@ -59,6 +59,9 @@ _OPTIONAL_NUMERIC_COLUMNS = (
     "slow_pace_aptitude",
     "corner_gain_index",
     "prev_outside_loss",
+    "jockey_win_rate_delta",
+    "distance_change_m",
+    "prev_class_diff",
 )
 
 # 日本語 CSV カラム名 -> 標準スキーマ名へのエイリアスマップ
@@ -104,6 +107,9 @@ _COLUMN_ALIASES: dict[str, str] = {
     "スロー適性": "slow_pace_aptitude",
     "位置押し上げ": "corner_gain_index",
     "前走外回しロス": "prev_outside_loss",
+    "鞍上強化差": "jockey_win_rate_delta",
+    "距離増減": "distance_change_m",
+    "前走格差": "prev_class_diff",
 }
 
 _RUNNING_STYLE_ALIASES: dict[str, str] = {
@@ -142,6 +148,9 @@ _ALL_DB_COLUMNS = (
     "slow_pace_aptitude",
     "corner_gain_index",
     "prev_outside_loss",
+    "jockey_win_rate_delta",
+    "distance_change_m",
+    "prev_class_diff",
 )
 
 
@@ -200,6 +209,9 @@ class RaceDataRepository:
                 slow_pace_aptitude DOUBLE DEFAULT 0.0,
                 corner_gain_index DOUBLE DEFAULT 0.0,
                 prev_outside_loss DOUBLE DEFAULT 0.0,
+                jockey_win_rate_delta DOUBLE DEFAULT 0.0,
+                distance_change_m DOUBLE DEFAULT 0.0,
+                prev_class_diff DOUBLE DEFAULT 0.0,
                 PRIMARY KEY (race_id, horse_number)
             )
             """
@@ -218,6 +230,9 @@ class RaceDataRepository:
             ("slow_pace_aptitude", "DOUBLE DEFAULT 0.0"),
             ("corner_gain_index", "DOUBLE DEFAULT 0.0"),
             ("prev_outside_loss", "DOUBLE DEFAULT 0.0"),
+            ("jockey_win_rate_delta", "DOUBLE DEFAULT 0.0"),
+            ("distance_change_m", "DOUBLE DEFAULT 0.0"),
+            ("prev_class_diff", "DOUBLE DEFAULT 0.0"),
         )
         for col_name, col_def in extra_cols:
             self._conn.execute(
@@ -361,6 +376,9 @@ class RaceDataRepository:
                 e.slow_pace_aptitude,
                 e.corner_gain_index,
                 e.prev_outside_loss,
+                e.jockey_win_rate_delta,
+                e.distance_change_m,
+                e.prev_class_diff,
             )
             for e in entries
         ]
@@ -431,6 +449,9 @@ class RaceDataRepository:
             slow_pace_aptitude=float(row[24] or 0.0),
             corner_gain_index=float(row[25] or 0.0),
             prev_outside_loss=float(row[26] or 0.0),
+            jockey_win_rate_delta=float(row[27] or 0.0),
+            distance_change_m=float(row[28] or 0.0),
+            prev_class_diff=float(row[29] or 0.0),
         )
 
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
@@ -515,6 +536,9 @@ class RaceDataRepository:
                 spa_expr = _opt_expr("slow_pace_aptitude", "DOUBLE", "0.0")
                 cg_expr = _opt_expr("corner_gain_index", "DOUBLE", "0.0")
                 pol_expr = _opt_expr("prev_outside_loss", "DOUBLE", "0.0")
+                jwrd_expr = _opt_expr("jockey_win_rate_delta", "DOUBLE", "0.0")
+                dcm_expr = _opt_expr("distance_change_m", "DOUBLE", "0.0")
+                pcd_expr = _opt_expr("prev_class_diff", "DOUBLE", "0.0")
 
                 cur.execute(
                     f"""
@@ -546,7 +570,10 @@ class RaceDataRepository:
                         {hpa_expr} AS high_pace_aptitude,
                         {spa_expr} AS slow_pace_aptitude,
                         {cg_expr} AS corner_gain_index,
-                        {pol_expr} AS prev_outside_loss
+                        {pol_expr} AS prev_outside_loss,
+                        {jwrd_expr} AS jockey_win_rate_delta,
+                        {dcm_expr} AS distance_change_m,
+                        {pcd_expr} AS prev_class_diff
                     FROM tmp_raw_csv
                     """  # noqa: S608
                 )

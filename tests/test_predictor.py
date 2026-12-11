@@ -65,7 +65,7 @@ def test_time_split_trainer_and_model_persistence(tmp_path: Path) -> None:
     assert metrics.num_train_races == 6
     assert metrics.num_val_races == 2
     assert 0.0 <= metrics.val_top1_accuracy <= 1.0
-    assert len(FEATURE_NAMES) == 30
+    assert len(FEATURE_NAMES) == 34
     assert len(metrics.feature_importances) == len(FEATURE_NAMES)
     assert sum(item.gain_pct for item in metrics.feature_importances) == pytest.approx(
         100.0, abs=0.2
@@ -171,3 +171,35 @@ def test_pure_ml_mode_strict_odds_invariance_and_divergence(tmp_path: Path) -> N
     )
     # 一方 Benter モードではオッズ 120倍の市場情報を取り込むため純粋ML勝率より低く補正される
     assert scored_benter_b[target_num].win_prob != scored_pure_b[target_num].win_prob
+
+
+def test_class_and_shock_features_extraction() -> None:
+    """鞍上強化・距離短縮×先行シナジー・前走競走格差の34次元特徴量抽出を検証する。"""
+    repo = RaceDataRepository(db_path=":memory:")
+    try:
+        repo.ingest_csv(SAMPLE_CSV)
+        base_entries = repo.get_race_entries("202612270611")
+    finally:
+        repo.close()
+
+    shocked = [
+        base_entries[0].model_copy(
+            update={
+                "jockey_win_rate_delta": 0.14,
+                "distance_change_m": -400.0,
+                "prev_class_diff": 2.0,
+            }
+        ),
+        *base_entries[1:],
+    ]
+    mat = build_feature_matrix(shocked)
+    assert mat.shape[1] == 34
+    idx_jd = FEATURE_NAMES.index("jockey_win_rate_delta")
+    idx_dk = FEATURE_NAMES.index("distance_change_km")
+    idx_cd = FEATURE_NAMES.index("prev_class_diff")
+    idx_sf = FEATURE_NAMES.index("shortening_front_synergy")
+
+    assert float(mat[0, idx_jd]) == pytest.approx(0.14)
+    assert float(mat[0, idx_dk]) == pytest.approx(-0.4)
+    assert float(mat[0, idx_cd]) == pytest.approx(2.0)
+    assert float(mat[0, idx_sf]) > 0.0

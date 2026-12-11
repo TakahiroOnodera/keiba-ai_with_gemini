@@ -109,6 +109,24 @@ class HorseEntry(BaseModel):
         ge=0.0,
         description="前走3〜4コーナーでの並走外回し距離ロス深度（0=最内ラチ沿い）",
     )
+    jockey_win_rate_delta: float = Field(
+        default=0.0,
+        ge=-1.0,
+        le=1.0,
+        description="鞍上強化・乗り替わりショック（今走騎手直近勝率 - 前走騎手直近勝率）",
+    )
+    distance_change_m: float = Field(
+        default=0.0,
+        ge=-3000.0,
+        le=3000.0,
+        description="前走からの距離増減ショック (m: 負値=距離短縮 / 正値=距離延長)",
+    )
+    prev_class_diff: float = Field(
+        default=0.0,
+        ge=-7.0,
+        le=7.0,
+        description="前走競走格コード - 今走競走格コード（正値=格下戦・相手緩和 / 負値=昇級初戦）",
+    )
 
 
 class ScoredHorse(BaseModel):
@@ -300,6 +318,20 @@ class TicketPortfolioSheet(BaseModel):
     synthetic_odds: float = Field(ge=0.0, description="ポートフォリオ全体の合成オッズ")
     expected_return_yen: int = Field(ge=0, description="確率加重の期待回収金額（円）")
     expected_roi_pct: float = Field(ge=0.0, description="ポートフォリオ全体の期待回収率（%）")
+    race_entropy: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="レース混戦度（正規化シャノン・エントロピー: 0=1強 / 1=完全混戦）",
+    )
+    race_structure: str = Field(
+        default="standard_balanced",
+        description="構造区分 (axis_dominant / sleeper_value / wide_open / standard_balanced)",
+    )
+    formation_label: str = Field(
+        default="標準期待値ポートフォリオ",
+        description="混戦度に応じて選択された買い目フォーメーション戦略名",
+    )
     items: list[PortfolioTicketItem] = Field(
         default_factory=list,
         description="100円単位の推奨購入明細リスト",

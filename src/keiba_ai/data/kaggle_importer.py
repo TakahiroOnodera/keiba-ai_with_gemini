@@ -419,6 +419,8 @@ def prepare_kaggle_jra_dataset(
         trainer_col = _col_or_null("調教師")
         hw_col = _col_or_null("馬体重")
         hwd_col = _col_or_null("場体重増減")
+        cond_col = _col_or_null("競争条件")
+        grade_col = _col_or_null("リステッド・重賞競走")
 
         conn.execute(
             f"""
@@ -433,9 +435,28 @@ def prepare_kaggle_jra_dataset(
                         || LPAD(TRIM("レース番号"), 2, '0') AS norm_race_id,
                     COALESCE(
                         NULLIF(TRIM("レース名"), ''),
-                        NULLIF(TRIM("競争条件"), ''),
+                        NULLIF(TRIM({cond_col}), ''),
                         'JRAレース'
                     ) AS race_name,
+                    CASE
+                        WHEN UPPER(TRIM(COALESCE({grade_col}, ''))) IN ('G1', 'GI', 'J.G1')
+                             OR TRIM(COALESCE("レース名", '')) LIKE '%(G1)%' THEN 7
+                        WHEN UPPER(TRIM(COALESCE({grade_col}, ''))) IN ('G2', 'GII', 'J.G2')
+                             OR TRIM(COALESCE("レース名", '')) LIKE '%(G2)%' THEN 6
+                        WHEN UPPER(TRIM(COALESCE({grade_col}, ''))) IN ('G3', 'GIII', 'J.G3')
+                             OR TRIM(COALESCE("レース名", '')) LIKE '%(G3)%' THEN 5
+                        WHEN UPPER(TRIM(COALESCE({grade_col}, ''))) IN ('L', 'OP')
+                             OR TRIM(COALESCE({cond_col}, '')) LIKE '%オープン%' THEN 4
+                        WHEN TRIM(COALESCE({cond_col}, '')) LIKE '%1600%'
+                             OR TRIM(COALESCE({cond_col}, '')) LIKE '%3勝%' THEN 3
+                        WHEN TRIM(COALESCE({cond_col}, '')) LIKE '%1000%'
+                             OR TRIM(COALESCE({cond_col}, '')) LIKE '%2勝%' THEN 2
+                        WHEN TRIM(COALESCE({cond_col}, '')) LIKE '%500%'
+                             OR TRIM(COALESCE({cond_col}, '')) LIKE '%1勝%' THEN 1
+                        WHEN TRIM(COALESCE({cond_col}, '')) LIKE '%未勝利%'
+                             OR TRIM(COALESCE({cond_col}, '')) LIKE '%新馬%' THEN 0
+                        ELSE 2
+                    END AS class_code,
                     TRIM(COALESCE("競馬場名", ''))
                         || CASE WHEN TRIM("芝・ダート区分") = '芝' THEN '芝' ELSE 'ダ' END
                         || TRIM("距離(m)") || 'm' AS course,
@@ -553,10 +574,20 @@ def prepare_kaggle_jra_dataset(
                                 - (
                                     CAST(finish_position - 1 AS DOUBLE)
                                     / GREATEST(head_count - 1, 1)
-                                ) * 12.0,
+                                ) * 12.0
+                                + CASE class_code
+                                    WHEN 7 THEN 8.0
+                                    WHEN 6 THEN 6.0
+                                    WHEN 5 THEN 4.5
+                                    WHEN 4 THEN 3.0
+                                    WHEN 3 THEN 1.5
+                                    WHEN 2 THEN 0.0
+                                    WHEN 1 THEN -2.0
+                                    ELSE -4.0
+                                  END,
                                 50.0
                             ),
-                            130.0
+                            135.0
                         )
                         ELSE NULL
                     END AS this_speed_fig,
@@ -779,6 +810,52 @@ def prepare_kaggle_jra_dataset(
                         ),
                         2
                     ) AS prev_outside_loss,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                jockey_prior_wr
+                                - COALESCE(
+                                    LAG(jockey_prior_wr, 1) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                    ),
+                                    jockey_prior_wr
+                                ),
+                                -1.0
+                            ),
+                            1.0
+                        ),
+                        4
+                    ) AS jockey_win_rate_delta,
+                    ROUND(
+                        LEAST(
+                            GREATEST(
+                                dist_m
+                                - COALESCE(
+                                    LAG(dist_m, 1) OVER (
+                                        PARTITION BY horse_name
+                                        ORDER BY race_date ASC, norm_race_id ASC
+                                    ),
+                                    dist_m
+                                ),
+                                -2400.0
+                            ),
+                            2400.0
+                        ),
+                        1
+                    ) AS distance_change_m,
+                    ROUND(
+                        CAST(
+                            COALESCE(
+                                LAG(class_code, 1) OVER (
+                                    PARTITION BY horse_name
+                                    ORDER BY race_date ASC, norm_race_id ASC
+                                ),
+                                class_code
+                            ) - class_code AS DOUBLE
+                        ),
+                        2
+                    ) AS prev_class_diff,
                     sex_age,
                     finish_position
                 FROM per_race_perf
@@ -855,7 +932,10 @@ def prepare_kaggle_jra_dataset(
                 c.high_pace_aptitude,
                 c.slow_pace_aptitude,
                 c.corner_gain_index,
-                c.prev_outside_loss
+                c.prev_outside_loss,
+                c.jockey_win_rate_delta,
+                c.distance_change_m,
+                c.prev_class_diff
             FROM causal_all c
             INNER JOIN (
                 SELECT DISTINCT race_id FROM selected_race_bridge
