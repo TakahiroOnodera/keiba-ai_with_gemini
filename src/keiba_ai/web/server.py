@@ -94,7 +94,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.4.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.5.0</span></h1>
   <div class="sub">
     34次元クラス補正ML × 連勝式実オッズ歪み検知 × 混戦度別フォーメーション × 実戦自動精算台帳
   </div>
@@ -218,11 +218,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <h3 style="margin-top:0;">JRA 過去レースDB蓄積状況 & 再開対応クローラー</h3>
         <div id="crawlStatusBox" style="font-size:0.84rem;margin-bottom:8px;">読込中...</div>
         <div class="controls">
-          <input id="crawlStartInput" type="text" value="2025-01-01" style="width:96px;"
-            title="開始日 YYYY-MM-DD (現役馬優先: 2025-01-01 / 全期間: 2021-08-01)">
-          <input id="crawlMaxInput" type="number" value="24" min="1" max="500" style="width:66px;"
+          <input id="crawlStartInput" type="text" value="2026-10-01" style="width:96px;"
+            title="開始日 YYYY-MM-DD (最新シーズン: 2026-10-01 / 全期間: 2021-08-01)">
+          <input id="crawlMaxInput" type="number" value="36" min="1" max="500" style="width:66px;"
             title="1バッチ取得上限レース数">
           <button onclick="runCrawlBatch()" class="secondary">差分バッチ取得</button>
+          <button onclick="runRebuildFeatures()" class="secondary"
+            title="逆順バックフィル後に時系列昇順でゼロリーク特徴量を一括再計算">PIT再構築</button>
         </div>
       </div>
 
@@ -573,6 +575,26 @@ async function runCrawlBatch() {
   }
 }
 
+async function runRebuildFeatures() {
+  const rawDt = (document.getElementById('crawlStartInput').value || '').replace(/-/g, '');
+  const st = document.getElementById('statusText');
+  st.textContent = 'ゼロリーク PIT 特徴量を時系列昇順で一括再構築中...';
+  try {
+    const res = await fetch('/api/rebuild-features', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({since: rawDt})
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || 'Rebuild Error');
+    await runPredict(true);
+    st.textContent = `PIT再構築完了: ${out.rebuilt_races}R ` +
+      `(馬履歴一致 ${out.matched_horses}/${out.total_runners}頭)`;
+  } catch (e) {
+    st.textContent = 'PIT再構築エラー: ' + e.message;
+  }
+}
+
 async function runPredict(dryRun) {
   const raceId = document.getElementById('raceSelect').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
@@ -760,7 +782,10 @@ class DashboardApp:
             if cache_key not in self._bt_cache:
                 completed = self.repository.get_completed_races()
                 if self.predictor.is_trained and len(completed) >= 20:
-                    completed = select_validation_races(completed, val_ratio=0.25)
+                    completed = select_validation_races(
+                        completed,
+                        val_ratio=self.predictor.val_ratio,
+                    )
                 report = run_backtest(
                     completed_races=completed,
                     predictor=self.predictor,
@@ -789,7 +814,10 @@ class DashboardApp:
             if cache_key not in self._bt_cache:
                 completed = self.repository.get_completed_races()
                 if self.predictor.is_trained and len(completed) >= 20:
-                    completed = select_validation_races(completed, val_ratio=0.25)
+                    completed = select_validation_races(
+                        completed,
+                        val_ratio=self.predictor.val_ratio,
+                    )
                 payout_lookup = self.repository.get_payout_lookup(completed.keys())
                 exotic_report = run_exotic_backtest(
                     completed_races=completed,
@@ -1022,6 +1050,16 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     batch_sum.model_dump_json(),
+                )
+
+            if path == "/api/rebuild-features":
+                since = str(payload.get("since", "")).strip()
+                rb_res = self.feature_store.rebuild_chronological_features(since_race_id=since)
+                self._bt_cache.clear()
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    json.dumps(rb_res, ensure_ascii=False),
                 )
 
             if path == "/api/market-odds":

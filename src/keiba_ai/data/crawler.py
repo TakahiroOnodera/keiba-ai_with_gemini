@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, date, datetime
 from typing import Protocol
 
@@ -136,6 +137,7 @@ class HistoricalJraCrawler:
         start_date: str = "2021-08-01",
         end_date: str | None = None,
         max_races: int = 100,
+        progress_every: int = 20,
     ) -> CrawlBatchSummary:
         """指定期間を時系列昇順で走査し、未取得の確定レースを最大 max_races 件取得する。
 
@@ -240,6 +242,15 @@ class HistoricalJraCrawler:
                                 )
                                 done_checkpoints.add(site_rid)
                                 existing_norm_ids.add(norm_rid)
+                                if progress_every > 0 and newly_ingested % progress_every == 0:
+                                    cap_lbl = str(max_races) if max_races > 0 else "all"
+                                    print(
+                                        f"[crawl] {newly_ingested}/{cap_lbl}R ingested "
+                                        f"| date={kaisai_dt} | runners={ingested_runners} "
+                                        f"| payouts={ingested_payouts}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
                         except CrawlCircuitBreakerError:
                             raise
                         except Exception as exc:

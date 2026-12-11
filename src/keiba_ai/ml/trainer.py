@@ -258,9 +258,10 @@ def train_ensemble_predictor_from_races(
     """確定済みレース群を時系列分割し、3段階較正済みのアンサンブル予測器・Booster・指標を返す。"""
     train_ids, val_ids = split_train_val_race_ids(completed_races, val_ratio=val_ratio)
 
-    # 学習セット末尾 20% をアンサンブル・Benter・Stern 確率較正用に分離（検証セット完全非接触）
+    # 学習セット末尾（最大1200R）を確率較正用に分離（検証セット完全非接触）
     if len(train_ids) >= 25:
-        calib_cut = int(len(train_ids) * 0.80)
+        calib_count = min(int(len(train_ids) * 0.20), 1200)
+        calib_cut = len(train_ids) - calib_count
         subtrain_ids = train_ids[:calib_cut]
         calib_ids = train_ids[calib_cut:]
     else:
@@ -369,6 +370,7 @@ def train_ensemble_predictor_from_races(
         stern_gamma=stern_gamma,
         pure_logit_scale=pure_logit_scale,
         pure_stern_gamma=pure_stern_gamma,
+        val_ratio=val_ratio,
     )
 
     raw_train_preds = np.asarray(binary_booster.predict(train_x), dtype=np.float64)
@@ -440,6 +442,7 @@ def train_ensemble_predictor_from_races(
                     "fund_alpha": round(fund_alpha, 5),
                     "market_beta": round(market_beta, 5),
                     "stern_gamma": round(stern_gamma, 5),
+                    "val_ratio": round(val_ratio, 5),
                     "feature_importances": [item.model_dump() for item in importances],
                 },
                 ensure_ascii=False,

@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-**34次元ドメイン特徴量（競走格クラス補正指数・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**連勝式実オッズ歪み検知 & 展開連動モンテカルロ & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.4.0`）。
+**34次元ドメイン特徴量（競走格クラス補正指数・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**連勝式実オッズ歪み検知 & 展開連動モンテカルロ & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.5.0`）。
 
 ## アーキテクチャ概要
 
@@ -66,7 +66,7 @@ keiba-ai_with_gemini/
 │   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (39 tests)
+└── tests/                                # ユニット・統合テストスイート (40 tests)
 ```
 
 ## セットアップ手順
@@ -114,8 +114,9 @@ python -m venv .venv
 # 生出馬表 HTML（または --url）を DuckDB 過去走履歴で30特徴量自動補完しながら取込
 .\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
 
-# 2021年8月以降の JRA 過去全レースをレート制限・チェックポイント再開対応で段階取得（何度でも中断箇所から再開可能）
-.\.venv\Scripts\python.exe -m keiba_ai crawl-history --start-date 2021-08-01 --max-races 100 --interval 2.5
+# 2021年8月以降の JRA 過去全レースをレート制限・チェックポイント再開対応で段階取得（逆順バックフィル後は rebuild-features でPIT再構築可能）
+.\.venv\Scripts\python.exe -m keiba_ai crawl-history --start-date 2026-10-01 --max-races 100 --interval 2.0
+.\.venv\Scripts\python.exe -m keiba_ai rebuild-features --since 20261001
 .\.venv\Scripts\python.exe -m keiba_ai crawl-status
 
 # レース確定後の結果・払戻金 HTML（または --url）を単発で DuckDB へ還流

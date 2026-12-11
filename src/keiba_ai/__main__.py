@@ -59,6 +59,7 @@ _SUBCOMMANDS = {
     "ledger-record",
     "ledger-status",
     "enrich",
+    "rebuild-features",
     "dutching",
     "feature-importance",
     "serve",
@@ -157,6 +158,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=100,
         help="LightGBM のブースティング反復回数",
+    )
+    train_parser.add_argument(
+        "--val-ratio",
+        type=float,
+        default=0.25,
+        help="未知ホールドアウト検証に割り当てる後半レース比率（デフォルト 0.25）",
     )
 
     # backtest サブコマンド
@@ -562,6 +569,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="既存のスピード指数・上がり3F・脚質も DB 過去走実績から再合成して上書きする",
     )
 
+    # rebuild-features サブコマンド
+    rb_parser = subparsers.add_parser(
+        "rebuild-features",
+        help="DB内の登録済みレースを時系列昇順で走査し、ゼロリークPIT特徴量を一括再構築する",
+    )
+    rb_parser.add_argument(
+        "--since",
+        type=str,
+        default="",
+        help="再構築を開始する race_id プレフィックス（例: 20240101、省略時は全期間）",
+    )
+
     # dutching サブコマンド
     dutch_parser = subparsers.add_parser(
         "dutching",
@@ -801,6 +820,11 @@ def run_cli(argv: list[str] | None = None) -> str:
             )
             return enrich_summary.model_dump_json(indent=2)
 
+        if args.command == "rebuild-features":
+            store = DuckDBFeatureStore(repo)
+            rb_out = store.rebuild_chronological_features(since_race_id=args.since)
+            return json.dumps(rb_out, ensure_ascii=False, indent=2)
+
         if args.command == "predict":
             if args.gemini_model:
                 settings = settings.model_copy(
@@ -832,6 +856,7 @@ def run_cli(argv: list[str] | None = None) -> str:
             completed = repo.get_completed_races()
             _, metrics = train_and_evaluate_from_races(
                 completed_races=completed,
+                val_ratio=args.val_ratio,
                 num_boost_round=args.rounds,
                 model_out_path=args.model_out,
             )
@@ -841,9 +866,9 @@ def run_cli(argv: list[str] | None = None) -> str:
             if not args.skip_ingest:
                 repo.ingest_csv(args.csv)
             completed = repo.get_completed_races()
-            if args.split == "val":
-                completed = select_validation_races(completed, val_ratio=0.25)
             predictor = QuantitativePredictor(model_path=args.model_file)
+            if args.split == "val":
+                completed = select_validation_races(completed, val_ratio=predictor.val_ratio)
             min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
             strategy_mode: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
             bt_score_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
@@ -861,10 +886,10 @@ def run_cli(argv: list[str] | None = None) -> str:
                 repo.ingest_csv(args.csv)
                 repo.ingest_bulk_payouts_csv(args.payouts_csv)
             completed = repo.get_completed_races()
-            if args.split == "val":
-                completed = select_validation_races(completed, val_ratio=0.25)
-            payout_lookup = repo.get_payout_lookup(completed.keys())
             predictor = QuantitativePredictor(model_path=args.model_file)
+            if args.split == "val":
+                completed = select_validation_races(completed, val_ratio=predictor.val_ratio)
+            payout_lookup = repo.get_payout_lookup(completed.keys())
             min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
             exotic_strat: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
             bte_score_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
