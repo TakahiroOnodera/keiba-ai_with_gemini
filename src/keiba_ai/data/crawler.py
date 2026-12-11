@@ -51,6 +51,7 @@ def ingest_single_result_html(
         repository.ingest_telemetry(parsed.telemetry)
         if parsed.payouts:
             repository.ingest_payouts(parsed.payouts)
+            repository.settle_pending_ledger_bets()
     return parsed
 
 

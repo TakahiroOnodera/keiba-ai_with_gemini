@@ -455,6 +455,7 @@ def _build_candidate(
     key = f"{bet_type}:{combo_key}"
     mkt_odds = market_odds_map.get(key) if market_odds_map else None
     ev = round(clamped * mkt_odds, 4) if mkt_odds is not None else None
+    mispricing = round(mkt_odds / max(est_mkt_odds, 1.01), 3) if mkt_odds is not None else None
     return ExoticTicketCandidate(
         bet_type=bet_type,
         horse_numbers=nums,
@@ -465,6 +466,7 @@ def _build_candidate(
         estimated_ev=round(est_ev, 4),
         market_odds=mkt_odds,
         expected_value=ev,
+        mispricing_ratio=mispricing,
     )
 
 
@@ -538,6 +540,31 @@ def generate_top_exotic_candidates(
                 _build_candidate("三連複", nums, p_mod, p_mkt, min_expected_value, market_odds_map)
             )
 
+    # 登録済み連勝式実オッズのうち、確率上位K件外のプラスEV（券種間歪み）候補を追加拾い上げ
+    if market_odds_map:
+        existing_keys = {
+            f"{c.bet_type}:{format_combination_key(c.bet_type, c.horse_numbers)}" for c in results
+        }
+        horse_map = {h.horse_number: h for h in scored_horses}
+        for full_key, real_o in market_odds_map.items():
+            if full_key in existing_keys or ":" not in full_key:
+                continue
+            bt, combo_str = full_key.split(":", 1)
+            if bt == "単勝":
+                continue
+            parts = [int(x) for x in combo_str.split("-") if x.isdigit()]
+            m = _lookup_ticket_metrics(bt, parts, horse_map, model_tbl, mkt_tbl, market_odds_map)
+            if m is None:
+                continue
+            p_hit, _, _ = m
+            mkt_m = _lookup_ticket_metrics(bt, parts, horse_map, mkt_tbl, mkt_tbl, None)
+            p_mkt = mkt_m[0] if mkt_m is not None else max(p_hit, 1e-6)
+            if p_hit * real_o >= min_expected_value:
+                results.append(
+                    _build_candidate(bt, parts, p_hit, p_mkt, min_expected_value, market_odds_map)
+                )
+                existing_keys.add(full_key)
+
     return results
 
 
@@ -585,47 +612,64 @@ def _lookup_ticket_metrics(
     horse_map: dict[int, ScoredHorse],
     model_tbl: RaceExoticTables,
     mkt_tbl: RaceExoticTables,
-) -> tuple[float, float] | None:
-    """指定された券種・馬番組み合わせの (理論的中確率, 単勝または推定市場オッズ) を返す。"""
+    market_odds_map: dict[str, float] | None = None,
+) -> tuple[float, float, str] | None:
+    """指定された券種・馬番組み合わせの (理論的中確率, 適用オッズ, オッズ種別) を返す。"""
     idx_of = model_tbl.index_map
     if any(n not in idx_of for n in horse_numbers):
         return None
 
+    combo_key = format_combination_key(bet_type, horse_numbers)
+    real_o = market_odds_map.get(f"{bet_type}:{combo_key}") if market_odds_map else None
+
     if bet_type == "単勝" and len(horse_numbers) == 1:
         h = horse_map[horse_numbers[0]]
-        return float(model_tbl.win[idx_of[h.horse_number]]), max(h.odds, 1.01)
+        o_val = real_o if real_o is not None else max(h.odds, 1.01)
+        return float(model_tbl.win[idx_of[h.horse_number]]), o_val, "win_real"
 
     if bet_type == "複勝" and len(horse_numbers) == 1:
         i = idx_of[horse_numbers[0]]
         p_mod = float(model_tbl.place[i])
         p_mkt = float(mkt_tbl.place[i])
-        return p_mod, estimate_synthetic_market_odds("複勝", p_mkt)
+        if real_o is not None:
+            return p_mod, real_o, "real"
+        return p_mod, estimate_synthetic_market_odds("複勝", p_mkt), "estimated"
 
     if len(horse_numbers) == 2 and len(set(horse_numbers)) == 2:
         i, j = idx_of[horse_numbers[0]], idx_of[horse_numbers[1]]
         if bet_type == "馬連":
             p_mod = float(model_tbl.quinella[i, j])
             p_mkt = float(mkt_tbl.quinella[i, j])
-            return p_mod, estimate_synthetic_market_odds("馬連", p_mkt)
+            if real_o is not None:
+                return p_mod, real_o, "real"
+            return p_mod, estimate_synthetic_market_odds("馬連", p_mkt), "estimated"
         if bet_type == "ワイド":
             p_mod = float(model_tbl.wide[i, j])
             p_mkt = float(mkt_tbl.wide[i, j])
-            return p_mod, estimate_synthetic_market_odds("ワイド", p_mkt)
+            if real_o is not None:
+                return p_mod, real_o, "real"
+            return p_mod, estimate_synthetic_market_odds("ワイド", p_mkt), "estimated"
         if bet_type == "馬単":
             p_mod = float(model_tbl.exacta[i, j])
             p_mkt = float(mkt_tbl.exacta[i, j])
-            return p_mod, estimate_synthetic_market_odds("馬単", p_mkt)
+            if real_o is not None:
+                return p_mod, real_o, "real"
+            return p_mod, estimate_synthetic_market_odds("馬単", p_mkt), "estimated"
 
     if len(horse_numbers) == 3 and len(set(horse_numbers)) == 3:
         i, j, k = idx_of[horse_numbers[0]], idx_of[horse_numbers[1]], idx_of[horse_numbers[2]]
         if bet_type == "三連複":
             p_mod = float(model_tbl.trio[i, j, k])
             p_mkt = float(mkt_tbl.trio[i, j, k])
-            return p_mod, estimate_synthetic_market_odds("三連複", p_mkt)
+            if real_o is not None:
+                return p_mod, real_o, "real"
+            return p_mod, estimate_synthetic_market_odds("三連複", p_mkt), "estimated"
         if bet_type == "三連単":
             p_mod = float(model_tbl.trifecta[i, j, k])
             p_mkt = float(mkt_tbl.trifecta[i, j, k])
-            return p_mod, estimate_synthetic_market_odds("三連単", p_mkt)
+            if real_o is not None:
+                return p_mod, real_o, "real"
+            return p_mod, estimate_synthetic_market_odds("三連単", p_mkt), "estimated"
 
     return None
 
@@ -636,19 +680,20 @@ def _build_structure_specific_candidates(
     horse_map: dict[int, ScoredHorse],
     model_tbl: RaceExoticTables,
     mkt_tbl: RaceExoticTables,
-) -> list[tuple[str, list[int], float, float, float, str]]:
+    market_odds_map: dict[str, float] | None = None,
+) -> list[tuple[str, list[int], float, float, float, str, str]]:
     """レース構造（1強軸 / 穴妙味 / 大混戦）に特化したフォーメーション買い目候補を生成する。"""
     by_prob = sorted(scored, key=lambda h: (-h.win_prob, h.pure_rank))
     by_pure = sorted(scored, key=lambda h: (h.pure_rank, -h.win_prob))
-    pool: list[tuple[str, list[int], float, float, float, str]] = []
+    pool: list[tuple[str, list[int], float, float, float, str, str]] = []
 
     def _add(bt: str, nums: list[int], label: str) -> None:
-        m = _lookup_ticket_metrics(bt, nums, horse_map, model_tbl, mkt_tbl)
+        m = _lookup_ticket_metrics(bt, nums, horse_map, model_tbl, mkt_tbl, market_odds_map)
         if m is None:
             return
-        p_hit, est_o = m
+        p_hit, est_o, o_src = m
         if est_o <= 150.0 and p_hit >= 0.012:
-            pool.append((bt, nums, p_hit, max(est_o, 1.05), p_hit * est_o, label))
+            pool.append((bt, nums, p_hit, max(est_o, 1.05), p_hit * est_o, label, o_src))
 
     if structure == "axis_dominant" and len(by_prob) >= 2:
         axis = by_prob[0]
@@ -716,6 +761,7 @@ def build_ticket_portfolio_sheet(
     max_tickets: int = 5,
     stern_gamma: float = 0.78,
     entries: list[HorseEntry] | None = None,
+    market_odds_map: dict[str, float] | None = None,
 ) -> TicketPortfolioSheet:
     """推論結果・混戦度エントロピー・総予算から JRA 100円単位の馬券購入シートを構築する。"""
     if total_budget < 100:
@@ -751,7 +797,7 @@ def build_ticket_portfolio_sheet(
     )
     mkt_tbl = compute_race_exotic_tables(mkt_probs, stern_gamma=stern_gamma)
 
-    raw_candidates: list[tuple[str, list[int], float, float, float, str, float]] = []
+    raw_candidates: list[tuple[str, list[int], float, float, float, str, float, str]] = []
 
     if (
         resolved_mode == "gemini"
@@ -760,11 +806,11 @@ def build_ticket_portfolio_sheet(
     ):
         for t in pipeline_result.strategy.tickets:
             metrics = _lookup_ticket_metrics(
-                t.bet_type, t.horse_numbers, horse_map, model_tbl, mkt_tbl
+                t.bet_type, t.horse_numbers, horse_map, model_tbl, mkt_tbl, market_odds_map
             )
             if metrics is None:
                 continue
-            p_hit, est_odds = metrics
+            p_hit, est_odds, o_src = metrics
             raw_candidates.append(
                 (
                     t.bet_type,
@@ -774,6 +820,7 @@ def build_ticket_portfolio_sheet(
                     p_hit * est_odds,
                     t.rationale,
                     float(t.allocation_pct),
+                    o_src,
                 )
             )
 
@@ -784,17 +831,18 @@ def build_ticket_portfolio_sheet(
             horse_map=horse_map,
             model_tbl=model_tbl,
             mkt_tbl=mkt_tbl,
+            market_odds_map=market_odds_map,
         )
         passing_st = [q for q in struct_pool if q[4] >= min_expected_value]
         if passing_st:
-            for bt, nums, p_hit, est_o, est_ev, note in passing_st:
-                raw_candidates.append((bt, nums, p_hit, est_o, est_ev, note, 0.0))
+            for bt, nums, p_hit, est_o, est_ev, note, o_src in passing_st:
+                raw_candidates.append((bt, nums, p_hit, est_o, est_ev, note, 0.0, o_src))
 
     if not raw_candidates:
         if resolved_mode == "gemini":
             resolved_mode = "kelly"
         # 定量 Playable 単勝 + Stern/MonteCarlo 連勝式候補を統合収集
-        all_quant: list[tuple[str, list[int], float, float, float, str]] = []
+        all_quant: list[tuple[str, list[int], float, float, float, str, str]] = []
         for h in scored:
             if h.odds <= 40.0 and h.win_prob >= 0.04:
                 p_w = float(model_tbl.win[model_tbl.index_map[h.horse_number]])
@@ -807,12 +855,22 @@ def build_ticket_portfolio_sheet(
                         max(h.odds, 1.01),
                         ev_w,
                         f"{h.horse_name} 単勝EV {ev_w:.2f}",
+                        "win_real",
                     )
                 )
         for c in pipeline_result.top_exotic_candidates:
-            est_o = c.market_odds or c.estimated_market_odds or c.min_profitable_odds
-            est_ev = c.expected_value or c.estimated_ev or (c.hit_prob * est_o)
+            ckey = f"{c.bet_type}:{format_combination_key(c.bet_type, c.horse_numbers)}"
+            override_o = market_odds_map.get(ckey) if market_odds_map else None
+            real_o = override_o if override_o is not None else c.market_odds
+            o_src = "real" if real_o is not None else "estimated"
+            est_o = real_o or c.estimated_market_odds or c.min_profitable_odds
+            est_ev = (
+                (c.hit_prob * real_o)
+                if real_o is not None
+                else (c.expected_value or c.estimated_ev or (c.hit_prob * est_o))
+            )
             if est_o <= 120.0 and c.hit_prob >= 0.015:
+                tag = "実オッズ" if o_src == "real" else "推定"
                 all_quant.append(
                     (
                         c.bet_type,
@@ -820,7 +878,8 @@ def build_ticket_portfolio_sheet(
                         c.hit_prob,
                         max(est_o, 1.05),
                         est_ev,
-                        f"Stern理論的中率 {c.hit_prob * 100:.1f}% / 推定EV {est_ev:.2f}",
+                        f"的中率 {c.hit_prob * 100:.1f}% / {tag}EV {est_ev:.2f}",
+                        o_src,
                     )
                 )
 
@@ -828,8 +887,8 @@ def build_ticket_portfolio_sheet(
         passing = [q for q in all_quant if q[4] >= min_expected_value]
         ev_gate_passed = len(passing) > 0
         chosen = passing if ev_gate_passed else all_quant[: min(3, len(all_quant))]
-        for bt, nums, p_hit, est_o, est_ev, note in chosen:
-            raw_candidates.append((bt, nums, p_hit, est_o, est_ev, note, 0.0))
+        for bt, nums, p_hit, est_o, est_ev, note, o_src in chosen:
+            raw_candidates.append((bt, nums, p_hit, est_o, est_ev, note, 0.0, o_src))
     else:
         ev_gate_passed = any(c[4] >= min_expected_value for c in raw_candidates)
 
@@ -850,7 +909,7 @@ def build_ticket_portfolio_sheet(
         )
 
     weights: list[float] = []
-    for _bt, _nums, _p_hit, est_o, est_ev, _note, gem_pct in selected:
+    for _bt, _nums, _p_hit, est_o, est_ev, _note, gem_pct, _o_src in selected:
         if resolved_mode == "gemini" and gem_pct > 0:
             weights.append(gem_pct)
         elif resolved_mode == "dutching":
@@ -881,7 +940,7 @@ def build_ticket_portfolio_sheet(
     inv_odds_sum = 0.0
     exp_return_float = 0.0
 
-    for (bt, nums, p_hit, est_o, est_ev, note, _gem_pct), units in zip(
+    for (bt, nums, p_hit, est_o, est_ev, note, _gem_pct, o_src), units in zip(
         selected, unit_allocs, strict=True
     ):
         stake_yen = units * 100
@@ -898,6 +957,7 @@ def build_ticket_portfolio_sheet(
                 estimated_ev=round(max(est_ev, 0.0), 3),
                 stake_yen=stake_yen,
                 expected_payout_yen=payout_yen,
+                odds_source=o_src,
                 rationale=note,
             )
         )

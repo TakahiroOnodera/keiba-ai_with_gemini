@@ -184,6 +184,21 @@ class ExoticTicketCandidate(BaseModel):
         default=None,
         description="実オッズ提供時の連勝式期待値",
     )
+    mispricing_ratio: float | None = Field(
+        default=None,
+        description="実オッズ ÷ 単勝由来推定オッズ（1.15以上は連勝式が割安な券種間オッズ歪み）",
+    )
+
+
+class MarketOddsRecord(BaseModel):
+    """発走前の券種別・組み合わせ実オッズレコード（複勝・ワイド等の範囲オッズは下限値を採用）。"""
+
+    race_id: str = Field(description="対象レースID")
+    bet_type: str = Field(
+        description="券種（単勝 / 複勝 / 枠連 / 馬連 / ワイド / 馬単 / 三連複 / 三連単）"
+    )
+    combination: str = Field(description="正規化済み買い目キー（例: '1-4'）")
+    odds: float = Field(gt=1.0, description="実オッズ（範囲表記の場合は保守的下限オッズ）")
 
 
 class RacePayoutRecord(BaseModel):
@@ -278,6 +293,65 @@ class CrawlBatchSummary(BaseModel):
     )
 
 
+class BetLedgerEntry(BaseModel):
+    """実戦・ペーパートレード台帳の個別買い目記録および確定払戻精算ステータス。"""
+
+    race_id: str = Field(description="対象レースID")
+    race_name: str = Field(description="対象レース名")
+    score_mode: str = Field(description="推論モード (benter / pure)")
+    portfolio_mode: str = Field(description="配分方式 (formation / kelly / dutching / gemini)")
+    bet_type: str = Field(description="券種")
+    combination: str = Field(description="正規化済み買い目キー")
+    stake_yen: int = Field(ge=100, description="記録購入金額（100円単位）")
+    odds_at_bet: float = Field(gt=1.0, description="記録時点のオッズ")
+    odds_source: str = Field(
+        default="estimated", description="オッズ種別 (real / win_real / estimated)"
+    )
+    estimated_ev: float = Field(ge=0.0, description="記録時点の期待値")
+    status: str = Field(default="pending", description="精算状態 (pending / hit / miss)")
+    payout_yen: int = Field(default=0, ge=0, description="確定払戻金額（未確定または不的中時は0）")
+    net_profit_yen: int = Field(default=0, description="確定純損益（未確定時は0）")
+
+
+class LedgerModeStats(BaseModel):
+    """実戦台帳における推論・配分モード別の精算済み成績集計。"""
+
+    mode_key: str = Field(description="集計キー（例: benter / pure / gemini）")
+    settled_bets: int = Field(ge=0, description="精算済み買い目点数")
+    hits: int = Field(ge=0, description="的中点数")
+    staked_yen: int = Field(ge=0, description="精算済み投資合計（円）")
+    return_yen: int = Field(ge=0, description="確定払戻合計（円）")
+    net_profit_yen: int = Field(description="確定純損益（円）")
+    roi_pct: float = Field(ge=0.0, description="実戦回収率（%）")
+
+
+class BetLedgerSummary(BaseModel):
+    """実戦ベット台帳の通算収支・資産推移（エクイティカーブ）・モード別リーダーボード。"""
+
+    total_entries: int = Field(ge=0, description="台帳総登録点数")
+    pending_bets: int = Field(ge=0, description="結果未確定の買い目点数")
+    pending_stake_yen: int = Field(ge=0, description="未確定の拘束投資金額（円）")
+    settled_bets: int = Field(ge=0, description="精算済み買い目点数")
+    hits: int = Field(ge=0, description="的中点数")
+    hit_rate: float = Field(ge=0.0, le=1.0, description="精算済み買い目の的中率")
+    total_staked_yen: int = Field(ge=0, description="精算済み総投資金額（円）")
+    total_return_yen: int = Field(ge=0, description="確定総払戻金額（円）")
+    net_profit_yen: int = Field(description="確定累計純損益（円）")
+    roi_pct: float = Field(ge=0.0, description="実戦通算回収率（%）")
+    by_mode: list[LedgerModeStats] = Field(
+        default_factory=list,
+        description="モード別の実戦成績比較",
+    )
+    equity_curve: list[int] = Field(
+        default_factory=list,
+        description="精算済みレース単位の累積純損益推移リスト（円）",
+    )
+    recent_entries: list[BetLedgerEntry] = Field(
+        default_factory=list,
+        description="直近の登録買い目一覧",
+    )
+
+
 class DutchingPlan(BaseModel):
     """複数買い目への均等払戻（合成オッズ・ダッチング）資金配分計画。"""
 
@@ -301,6 +375,10 @@ class PortfolioTicketItem(BaseModel):
     estimated_ev: float = Field(ge=0.0, description="推定期待値 (hit_prob × estimated_odds)")
     stake_yen: int = Field(ge=100, description="JRA 100円単位の推奨購入金額（円）")
     expected_payout_yen: int = Field(ge=100, description="当該買い目的中時の概算払戻金額（円）")
+    odds_source: str = Field(
+        default="estimated",
+        description="オッズ種別 (real: 登録実オッズ / win_real: 単勝実オッズ / estimated: 推定)",
+    )
     rationale: str = Field(default="", description="定量EVまたはGemini推論に基づく選定理由")
 
 

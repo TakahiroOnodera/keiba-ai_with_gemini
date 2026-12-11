@@ -17,7 +17,13 @@ from pathlib import Path
 from keiba_ai.data.kaggle_importer import parse_corner_outside_depths
 from keiba_ai.data.repository import normalize_column_name, normalize_running_style
 from keiba_ai.ml.exotic import format_combination_key
-from keiba_ai.schemas import HorseEntry, RacePayoutRecord, RaceTelemetryRecord, RunningStyle
+from keiba_ai.schemas import (
+    HorseEntry,
+    MarketOddsRecord,
+    RacePayoutRecord,
+    RaceTelemetryRecord,
+    RunningStyle,
+)
 
 JRA_VENUE_MAP: dict[str, str] = {
     "01": "札幌",
@@ -841,6 +847,103 @@ def parse_full_race_result_html(
         telemetry=telemetry_rows,
         payouts=payouts,
     )
+
+
+def parse_exotic_odds_spec(race_id: str, spec: str) -> list[MarketOddsRecord]:
+    """'馬連1-4=9.8, ワイド1-4=3.9-4.5, 複勝4=2.1-2.8' 形式の実オッズ文字列を解析する。
+
+    複勝・ワイド等の範囲オッズ (3.9-4.5) は過大評価を防ぐため保守的に下限値 (3.9) を採用する。
+    """
+    spec_pattern = re.compile(
+        r"^(単勝|複勝|枠連|馬連|ワイド|馬単|三連複|3連複|三連単|3連単)[:：\s]*([0-9\-→/,\s]+)$"
+    )
+    records: list[MarketOddsRecord] = []
+    for raw_item in spec.split(","):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"実オッズ指定は '券種馬番=オッズ' 形式で入力してください: {item}")
+        lhs, rhs = item.split("=", 1)
+        m_lhs = spec_pattern.match(lhs.strip())
+        if not m_lhs:
+            raise ValueError(f"券種または馬番組み合わせを認識できません: {lhs}")
+        bet_type = m_lhs.group(1)
+        if bet_type == "3連複":
+            bet_type = "三連複"
+        elif bet_type == "3連単":
+            bet_type = "三連単"
+
+        nums = [int(x) for x in re.findall(r"\d+", m_lhs.group(2)) if 1 <= int(x) <= 18]
+        expected_k = _BET_TYPE_HORSES_COUNT[bet_type]
+        if len(nums) != expected_k or (bet_type != "枠連" and len(set(nums)) != expected_k):
+            raise ValueError(f"{bet_type} の馬番数が不正です: {lhs}")
+
+        odds_matches = re.findall(r"\d+(?:\.\d+)?", rhs.replace(",", ""))
+        if not odds_matches:
+            raise ValueError(f"オッズ数値を抽出できません: {rhs}")
+        lower_odds = float(odds_matches[0])
+        if lower_odds <= 1.0:
+            raise ValueError(f"実オッズは 1.0 より大きい必要があります: {item}")
+
+        records.append(
+            MarketOddsRecord(
+                race_id=race_id,
+                bet_type=bet_type,
+                combination=format_combination_key(bet_type, nums),
+                odds=round(lower_odds, 2),
+            )
+        )
+    return records
+
+
+def parse_exotic_odds_html(
+    html_text: str,
+    race_id: str,
+    default_bet_type: str = "馬連",
+) -> list[MarketOddsRecord]:
+    """保存済みオッズ表 HTML から券種別の実オッズ一覧を抽出する（範囲オッズは下限値採用）。"""
+    parser = _ShutubaTableHTMLParser()
+    parser.feed(html_text)
+
+    bt = default_bet_type.strip()
+    if bt == "3連複":
+        bt = "三連複"
+    elif bt == "3連単":
+        bt = "三連単"
+    if bt not in _BET_TYPE_HORSES_COUNT:
+        raise ValueError(f"未対応の券種です: {bt}")
+
+    deduped: dict[tuple[str, str], MarketOddsRecord] = {}
+    for table in parser.tables:
+        for row in table:
+            if len(row) < 2:
+                continue
+            row_bt = bt
+            combo_col = row[0]
+            odds_col = row[1]
+            if row[0].replace(" ", "") in _BET_TYPE_HORSES_COUNT and len(row) >= 3:
+                row_bt = row[0].replace(" ", "")
+                combo_col = row[1]
+                odds_col = row[2]
+            row_k = _BET_TYPE_HORSES_COUNT[row_bt]
+            nums = [int(x) for x in re.findall(r"\d+", combo_col) if 1 <= int(x) <= 18]
+            if len(nums) != row_k or (row_bt != "枠連" and len(set(nums)) != row_k):
+                continue
+            odds_nums = re.findall(r"\d+(?:\.\d+)?", odds_col.replace(",", ""))
+            if not odds_nums:
+                continue
+            val = float(odds_nums[0])
+            if val <= 1.0 or val > 99999.0:
+                continue
+            combo_key = format_combination_key(row_bt, nums)
+            deduped[(row_bt, combo_key)] = MarketOddsRecord(
+                race_id=race_id,
+                bet_type=row_bt,
+                combination=combo_key,
+                odds=round(val, 2),
+            )
+    return sorted(deduped.values(), key=lambda r: (r.bet_type, r.combination))
 
 
 class RateLimitedHtmlFetcher:

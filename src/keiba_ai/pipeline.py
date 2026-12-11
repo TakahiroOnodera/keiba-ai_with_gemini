@@ -51,11 +51,13 @@ class HybridKeibaPipeline:
             raise ValueError(f"指定された race_id の出走データが存在しません: {race_id}")
 
         scored_horses = self._predictor.score_race(entries, mode=score_mode)
+        market_odds_map = self._repository.get_race_market_odds_map(race_id)
         exotic_candidates = generate_top_exotic_candidates(
             scored_horses=scored_horses,
             min_expected_value=self._settings.min_expected_value,
             stern_gamma=self._predictor.stern_gamma_for_mode(score_mode),
             entries=entries,
+            market_odds_map=market_odds_map or None,
         )
         race_name = entries[0].race_name
 

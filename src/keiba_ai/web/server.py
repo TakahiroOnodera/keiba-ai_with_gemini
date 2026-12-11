@@ -22,7 +22,11 @@ from keiba_ai.config import PROJECT_ROOT, Settings
 from keiba_ai.data.crawler import HistoricalJraCrawler, ingest_single_result_html
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
+from keiba_ai.data.scraper import (
+    RateLimitedHtmlFetcher,
+    parse_exotic_odds_spec,
+    parse_shutuba_html_file,
+)
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
@@ -90,9 +94,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.3.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.4.0</span></h1>
   <div class="sub">
-    34次元クラス補正ML × 展開連動モンテカルロ連勝式 × 混戦度別フォーメーション × Gemini API
+    34次元クラス補正ML × 連勝式実オッズ歪み検知 × 混戦度別フォーメーション × 実戦自動精算台帳
   </div>
 
   <div class="card controls">
@@ -134,6 +138,13 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
             </select>
           </label>
           <button onclick="updatePortfolio()" class="secondary">100円単位シート再計算</button>
+          <button onclick="recordLedger()">台帳へ記録</button>
+        </div>
+        <div class="controls" style="margin-bottom:8px;">
+          <input id="realOddsInput" type="text"
+            placeholder="連勝式実オッズ入力 (例: 馬連1-4=9.8, ワイド1-4=3.9-4.5)"
+            style="flex:1;min-width:240px;">
+          <button onclick="submitRealOdds()" class="secondary">実オッズ登録・歪み再評価</button>
         </div>
         <div id="portfolioSummary" style="font-size:0.86rem;color:var(--muted);">算出待機中...</div>
         <table id="portfolioTable">
@@ -184,6 +195,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
+        <h3 style="margin-top:0;">実戦ベット台帳 & 自動精算スコアボード</h3>
+        <div id="ledgerBox" style="font-size:0.85rem;">読込中...</div>
+      </div>
+
+      <div class="card">
         <h3 style="margin-top:0;">ウォークフォワード時系列検証 (Expanding-Window)</h3>
         <div id="wfBox" style="font-size:0.86rem;">読込中...</div>
       </div>
@@ -202,8 +218,8 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <h3 style="margin-top:0;">JRA 過去レースDB蓄積状況 & 再開対応クローラー</h3>
         <div id="crawlStatusBox" style="font-size:0.84rem;margin-bottom:8px;">読込中...</div>
         <div class="controls">
-          <input id="crawlStartInput" type="text" value="2021-08-01" style="width:96px;"
-            title="開始日 YYYY-MM-DD">
+          <input id="crawlStartInput" type="text" value="2025-01-01" style="width:96px;"
+            title="開始日 YYYY-MM-DD (現役馬優先: 2025-01-01 / 全期間: 2021-08-01)">
           <input id="crawlMaxInput" type="number" value="24" min="1" max="500" style="width:66px;"
             title="1バッチ取得上限レース数">
           <button onclick="runCrawlBatch()" class="secondary">差分バッチ取得</button>
@@ -219,6 +235,102 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 
 <script>
 window._lastPredictResult = null;
+window._lastPortfolioSheet = null;
+
+function renderEquitySvg(curve) {
+  if (!curve || curve.length < 2) return '';
+  const w = 340, h = 76, pad = 10;
+  const vals = [0, ...curve];
+  const minV = Math.min(0, ...vals), maxV = Math.max(100, ...vals);
+  const span = Math.max(maxV - minV, 100);
+  const xOf = i => pad + (i / (vals.length - 1)) * (w - pad * 2);
+  const yOf = v => pad + (1 - (v - minV) / span) * (h - pad * 2);
+  const pts = vals.map((v, i) => `${xOf(i).toFixed(1)},${yOf(v).toFixed(1)}`).join(' ');
+  const y0 = yOf(0).toFixed(1);
+  const col = vals[vals.length - 1] >= 0 ? '#10b981' : '#f59e0b';
+  return `<svg viewBox="0 0 ${w} ${h}" style="width:100%;max-height:80px;margin:6px 0;">` +
+    `<line x1="${pad}" y1="${y0}" x2="${w - pad}" y2="${y0}" ` +
+    `stroke="#475569" stroke-dasharray="3,3" stroke-width="1"/>` +
+    `<polyline fill="none" stroke="${col}" stroke-width="2" points="${pts}"/></svg>`;
+}
+
+async function loadLedger() {
+  try {
+    const res = await fetch('/api/ledger');
+    const lg = await res.json();
+    if (lg.total_entries === 0) {
+      document.getElementById('ledgerBox').innerHTML =
+        '<span style="color:var(--muted);">' +
+        '購入シートの「台帳へ記録」を押すと実戦収支と自動精算が記録されます。</span>';
+      return;
+    }
+    const netCls = lg.net_profit_yen >= 0 ? 'ev-high' : '';
+    const hitPct = (lg.hit_rate * 100).toFixed(1);
+    const modeStr = (lg.by_mode || []).map(m =>
+      `${m.mode_key}: ROI ${m.roi_pct}% (${m.net_profit_yen >= 0 ? '+' : ''}¥${m.net_profit_yen})`
+    ).join(' / ');
+    const rows = (lg.recent_entries || []).slice(0, 6).map(r => {
+      let badge = '<span class="badge">未確定</span>';
+      if (r.status === 'hit') {
+        badge = `<span class="badge ok">的中 ¥${r.payout_yen.toLocaleString()}</span>`;
+      } else if (r.status === 'miss') {
+        badge = '<span class="badge ng">不的中</span>';
+      }
+      return `<tr><td>${r.race_id.slice(4)}</td><td>${r.bet_type} ${r.combination}</td>` +
+        `<td>¥${r.stake_yen.toLocaleString()}</td><td>${badge}</td></tr>`;
+    }).join('');
+    const modeHtml = modeStr
+      ? `<div style="font-size:0.78rem;color:var(--accent);margin-top:3px;">${modeStr}</div>`
+      : '';
+    document.getElementById('ledgerBox').innerHTML =
+      `精算済: <b>${lg.settled_bets}点</b> (的中率 ${hitPct}%) / 未確定: ${lg.pending_bets}点 ` +
+      `(¥${lg.pending_stake_yen.toLocaleString()})<br>` +
+      `<span class="${netCls}">実戦通算ROI: <b>${lg.roi_pct}%</b> ` +
+      `(純損益 ${lg.net_profit_yen >= 0 ? '+' : ''}¥${lg.net_profit_yen.toLocaleString()})</span>` +
+      modeHtml +
+      renderEquitySvg(lg.equity_curve) +
+      `<table><thead><tr><th>R</th><th>買い目</th><th>投資</th><th>状態</th></tr></thead>` +
+      `<tbody>${rows}</tbody></table>`;
+  } catch (e) {
+    document.getElementById('ledgerBox').textContent = '台帳読込エラー: ' + e.message;
+  }
+}
+
+async function recordLedger() {
+  if (!window._lastPortfolioSheet) await updatePortfolio();
+  if (!window._lastPortfolioSheet) return;
+  const sm = document.getElementById('scoreModeSelect').value;
+  const st = document.getElementById('statusText');
+  const res = await fetch('/api/ledger/record', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({sheet: window._lastPortfolioSheet, score_mode: sm})
+  });
+  const out = await res.json();
+  if (res.ok) {
+    await loadLedger();
+    st.textContent = `台帳記録完了 (${out.recorded_tickets}点・確定結果があれば自動精算済)`;
+  }
+}
+
+async function submitRealOdds() {
+  const raceId = document.getElementById('raceSelect').value;
+  const spec = document.getElementById('realOddsInput').value.trim();
+  if (!raceId || !spec) return;
+  const st = document.getElementById('statusText');
+  const res = await fetch('/api/market-odds', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({race_id: raceId, odds_spec: spec})
+  });
+  const out = await res.json();
+  if (!res.ok) {
+    st.textContent = '実オッズ入力エラー: ' + (out.error || '');
+    return;
+  }
+  await runPredict(true);
+  st.textContent = `連勝式実オッズ ${out.ingested_market_odds}件を反映し再評価しました`;
+}
 
 function renderWalkForwardSvg(folds) {
   if (!folds || folds.length === 0) return '';
@@ -311,6 +423,7 @@ async function updatePortfolio() {
   });
   const pf = await res.json();
   if (!res.ok) return;
+  window._lastPortfolioSheet = pf;
   const gateBadge = pf.ev_gate_passed
     ? '<span class="badge ok">EV基準クリア</span>'
     : '<span class="badge ng">EV閾値未満 (参考上位配分)</span>';
@@ -327,8 +440,11 @@ async function updatePortfolio() {
     `(<span class="${roiCls}">期待ROI ${pf.expected_roi_pct}%</span>)`;
   document.querySelector('#portfolioTable tbody').innerHTML = pf.items.map(it => {
     const evCls = it.estimated_ev >= 1.05 ? 'ev-high' : '';
+    const srcTag = it.odds_source === 'real'
+      ? ' <span class="badge ok">実</span>'
+      : (it.odds_source === 'win_real' ? ' <span class="badge">単実</span>' : '');
     return `<tr><td><b>${it.bet_type}</b></td><td>${it.combination}</td>` +
-      `<td>${(it.hit_prob * 100).toFixed(1)}%</td><td>${it.estimated_odds}倍</td>` +
+      `<td>${(it.hit_prob * 100).toFixed(1)}%</td><td>${it.estimated_odds}倍${srcTag}</td>` +
       `<td class="${evCls}">${it.estimated_ev.toFixed(2)}</td>` +
       `<td style="font-weight:700;color:var(--accent);">¥${it.stake_yen.toLocaleString()}</td>` +
       `<td>¥${it.expected_payout_yen.toLocaleString()}</td></tr>`;
@@ -415,6 +531,7 @@ async function init() {
 
   await loadWalkForward();
   await loadCrawlStatus();
+  await loadLedger();
 }
 
 async function loadCrawlStatus() {
@@ -448,6 +565,7 @@ async function runCrawlBatch() {
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || 'Crawl Error');
     await loadCrawlStatus();
+    await loadLedger();
     st.textContent = `取得完了: 新規+${out.newly_ingested_races}R ` +
       `(払戻+${out.ingested_payouts}件 / 済スキップ${out.skipped_already_done}R)`;
   } catch (e) {
@@ -494,11 +612,18 @@ async function runPredict(dryRun) {
     }).join('');
 
     document.querySelector('#exoticTable tbody').innerHTML = out.top_exotic_candidates.map(c => {
-      const estOdds = c.estimated_market_odds != null ? `${c.estimated_market_odds}倍` : '-';
-      const estEv = c.estimated_ev != null ? c.estimated_ev.toFixed(2) : '-';
-      const evCls = (c.estimated_ev != null && c.estimated_ev >= 1.05) ? 'ev-high' : '';
+      const hasReal = c.market_odds != null;
+      const dispOdds = hasReal
+        ? `<b>${c.market_odds}倍</b> <span class="badge ok">実</span>`
+        : (c.estimated_market_odds != null ? `${c.estimated_market_odds}倍` : '-');
+      const rawEv = hasReal ? c.expected_value : c.estimated_ev;
+      const skew = (c.mispricing_ratio != null && c.mispricing_ratio >= 1.12)
+        ? ` <span class="badge ok">歪${c.mispricing_ratio.toFixed(2)}x</span>`
+        : '';
+      const estEv = rawEv != null ? `${rawEv.toFixed(2)}${skew}` : '-';
+      const evCls = (rawEv != null && rawEv >= 1.05) ? 'ev-high' : '';
       return `<tr><td>${c.bet_type}</td><td>${c.horse_numbers.join('-')}</td>` +
-        `<td>${(c.hit_prob*100).toFixed(1)}%</td><td>${estOdds}</td>` +
+        `<td>${(c.hit_prob * 100).toFixed(1)}%</td><td>${dispOdds}</td>` +
         `<td class="${evCls}">${estEv}</td>` +
         `<td class="ev-high">${c.min_profitable_odds}倍以上</td></tr>`;
     }).join('');
@@ -728,6 +853,14 @@ class DashboardApp:
             prog = self.repository.get_crawl_progress_summary()
             return int(HTTPStatus.OK), "application/json; charset=utf-8", prog.model_dump_json()
 
+        if path == "/api/ledger":
+            ledger_sum = self.repository.get_bet_ledger_summary()
+            return (
+                int(HTTPStatus.OK),
+                "application/json; charset=utf-8",
+                ledger_sum.model_dump_json(),
+            )
+
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err
 
@@ -786,6 +919,11 @@ class DashboardApp:
                 race_entries = (
                     self.repository.get_race_entries(pipe_res.race_id) if pipe_res.race_id else []
                 )
+                mkt_odds_map = (
+                    self.repository.get_race_market_odds_map(pipe_res.race_id)
+                    if pipe_res.race_id
+                    else {}
+                )
                 sheet = build_ticket_portfolio_sheet(
                     pipeline_result=pipe_res,
                     total_budget=budget,
@@ -794,6 +932,7 @@ class DashboardApp:
                     max_tickets=max_tickets,
                     stern_gamma=stern_gamma,
                     entries=race_entries or None,
+                    market_odds_map=mkt_odds_map or None,
                 )
                 return (
                     int(HTTPStatus.OK),
@@ -883,6 +1022,77 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     batch_sum.model_dump_json(),
+                )
+
+            if path == "/api/market-odds":
+                race_id = str(payload.get("race_id", "")).strip()
+                spec = str(payload.get("odds_spec", "")).strip()
+                if not race_id or not spec:
+                    raise ValueError("race_id と odds_spec を指定してください。")
+                recs = parse_exotic_odds_spec(race_id=race_id, spec=spec)
+                saved = self.repository.ingest_market_odds(recs)
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    json.dumps(
+                        {"race_id": race_id, "ingested_market_odds": saved},
+                        ensure_ascii=False,
+                    ),
+                )
+
+            if path == "/api/ledger/record":
+                from keiba_ai.schemas import TicketPortfolioSheet
+
+                raw_sheet = payload.get("sheet")
+                score_mode = str(payload.get("score_mode", "benter")).strip()
+                if isinstance(raw_sheet, dict):
+                    sheet_obj = TicketPortfolioSheet.model_validate(raw_sheet)
+                else:
+                    race_id = str(payload.get("race_id", "")).strip()
+                    if not race_id:
+                        raise ValueError("sheet または race_id を指定してください。")
+                    budget = int(str(payload.get("total_budget", 5_000)))
+                    mode = str(payload.get("mode", "formation")).strip()
+                    sm_lit: ScoreMode = "pure" if score_mode == "pure" else "benter"
+                    pipe_res = self.pipeline.run_race(
+                        race_id=race_id,
+                        dry_run=True,
+                        score_mode=sm_lit,
+                    )
+                    r_entries = self.repository.get_race_entries(race_id)
+                    mkt_map = self.repository.get_race_market_odds_map(race_id)
+                    sheet_obj = build_ticket_portfolio_sheet(
+                        pipeline_result=pipe_res,
+                        total_budget=budget,
+                        mode=mode,
+                        min_expected_value=self.settings.min_expected_value,
+                        stern_gamma=self.predictor.stern_gamma_for_mode(sm_lit),
+                        entries=r_entries or None,
+                        market_odds_map=mkt_map or None,
+                    )
+                recorded = self.repository.record_portfolio_to_ledger(
+                    sheet=sheet_obj,
+                    score_mode=score_mode,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    json.dumps(
+                        {
+                            "race_id": sheet_obj.race_id,
+                            "recorded_tickets": recorded,
+                            "allocated_total": sheet_obj.allocated_total,
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+
+            if path == "/api/ledger/settle":
+                settled_cnt = self.repository.settle_pending_ledger_bets()
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    json.dumps({"settled_tickets": settled_cnt}, ensure_ascii=False),
                 )
 
             err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
