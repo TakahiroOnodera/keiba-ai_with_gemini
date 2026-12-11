@@ -19,6 +19,7 @@ from keiba_ai.backtest.simulator import (
 )
 from keiba_ai.backtest.walk_forward import run_walk_forward_backtest
 from keiba_ai.config import PROJECT_ROOT, Settings
+from keiba_ai.data.crawler import HistoricalJraCrawler, ingest_single_result_html
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
@@ -89,7 +90,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.1.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.2.0</span></h1>
   <div class="sub">
     Dual-Model (Pure ML オッズ非参照 × Benter 市場統合) × Stern連勝式 × Walk-Forward × Gemini API
   </div>
@@ -194,6 +195,18 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card">
         <h3 style="margin-top:0;">複合馬券 実払戻バックテスト (Stern補正・5券種)</h3>
         <div id="btExoticBox" style="font-size:0.88rem;">読込中...</div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top:0;">JRA 過去レースDB蓄積状況 & 再開対応クローラー</h3>
+        <div id="crawlStatusBox" style="font-size:0.84rem;margin-bottom:8px;">読込中...</div>
+        <div class="controls">
+          <input id="crawlStartInput" type="text" value="2021-08-01" style="width:96px;"
+            title="開始日 YYYY-MM-DD">
+          <input id="crawlMaxInput" type="number" value="24" min="1" max="500" style="width:66px;"
+            title="1バッチ取得上限レース数">
+          <button onclick="runCrawlBatch()" class="secondary">差分バッチ取得</button>
+        </div>
       </div>
 
       <div class="card">
@@ -395,6 +408,45 @@ async function init() {
   }
 
   await loadWalkForward();
+  await loadCrawlStatus();
+}
+
+async function loadCrawlStatus() {
+  try {
+    const res = await fetch('/api/crawl-status');
+    const cs = await res.json();
+    const yrs = Object.entries(cs.by_year || {})
+      .map(([y, c]) => `${y}:${c}R`).join(' / ');
+    const minD = cs.db_min_race_id ? cs.db_min_race_id.slice(0, 8) : '-';
+    const maxD = cs.db_max_race_id ? cs.db_max_race_id.slice(0, 8) : '-';
+    document.getElementById('crawlStatusBox').innerHTML =
+      `確定平地計: <b>${cs.db_total_completed_races.toLocaleString()}R</b> ` +
+      `(${minD} 〜 ${maxD}) / クローラー済: <b>${cs.crawled_done_count.toLocaleString()}R</b>` +
+      (yrs ? `<div style="color:var(--muted);margin-top:4px;font-size:0.78rem;">${yrs}</div>` : '');
+  } catch (e) {
+    document.getElementById('crawlStatusBox').textContent = '状態取得エラー: ' + e.message;
+  }
+}
+
+async function runCrawlBatch() {
+  const startDt = document.getElementById('crawlStartInput').value || '2021-08-01';
+  const maxR = parseInt(document.getElementById('crawlMaxInput').value || '24', 10);
+  const st = document.getElementById('statusText');
+  st.textContent = `過去レース差分取得中 (上限${maxR}R・レート制限遵守)...`;
+  try {
+    const res = await fetch('/api/crawl-batch', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({start_date: startDt, max_races: maxR})
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || 'Crawl Error');
+    await loadCrawlStatus();
+    st.textContent = `取得完了: 新規+${out.newly_ingested_races}R ` +
+      `(払戻+${out.ingested_payouts}件 / 済スキップ${out.skipped_already_done}R)`;
+  } catch (e) {
+    st.textContent = 'クローラーエラー: ' + e.message;
+  }
 }
 
 async function runPredict(dryRun) {
@@ -666,6 +718,10 @@ class DashboardApp:
                     self._bt_cache[wf_key] = empty_wf
             return int(HTTPStatus.OK), "application/json; charset=utf-8", self._bt_cache[wf_key]
 
+        if path == "/api/crawl-status":
+            prog = self.repository.get_crawl_progress_summary()
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", prog.model_dump_json()
+
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err
 
@@ -775,19 +831,48 @@ class DashboardApp:
                 race_id = str(payload.get("race_id", "")).strip()
                 if not race_id:
                     raise ValueError("race_id を指定してください。")
-                res_entries = self.html_fetcher.fetch_and_parse_result(url=url, race_id=race_id)
-                self.repository.ingest_entries(res_entries)
+                raw_html = self.html_fetcher.fetch_html_text(url)
+                parsed_res = ingest_single_result_html(
+                    repository=self.repository,
+                    feature_store=self.feature_store,
+                    html_text=raw_html,
+                    norm_race_id=race_id,
+                )
                 self._bt_cache.clear()
                 res_payload = {
                     "race_id": race_id,
-                    "race_name": res_entries[0].race_name,
-                    "course": res_entries[0].course,
-                    "ingested_completed_horses": len(res_entries),
+                    "race_name": parsed_res.race_name,
+                    "course": parsed_res.course,
+                    "ingested_completed_horses": len(parsed_res.pre_race_entries),
+                    "ingested_payouts": len(parsed_res.payouts),
                 }
                 return (
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     json.dumps(res_payload, ensure_ascii=False),
+                )
+
+            if path == "/api/crawl-batch":
+                start_date = str(payload.get("start_date", "2021-08-01")).strip()
+                raw_end = payload.get("end_date")
+                end_date = str(raw_end).strip() if raw_end else None
+                max_races = max(1, min(500, int(str(payload.get("max_races", 24)))))
+                interval_sec = max(2.0, float(str(payload.get("interval", 2.5))))
+                crawler = HistoricalJraCrawler(
+                    repository=self.repository,
+                    min_interval_sec=interval_sec,
+                )
+                batch_sum = crawler.crawl_period(
+                    start_date=start_date,
+                    end_date=end_date,
+                    max_races=max_races,
+                )
+                if batch_sum.newly_ingested_races > 0:
+                    self._bt_cache.clear()
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    batch_sum.model_dump_json(),
                 )
 
             err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)

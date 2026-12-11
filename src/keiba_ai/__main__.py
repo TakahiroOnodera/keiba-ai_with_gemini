@@ -25,12 +25,13 @@ from keiba_ai.backtest.simulator import (
 )
 from keiba_ai.backtest.walk_forward import run_walk_forward_backtest
 from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
+from keiba_ai.data.crawler import HistoricalJraCrawler, ingest_single_result_html
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import (
     RateLimitedHtmlFetcher,
-    parse_race_result_html_file,
+    decode_race_html,
     parse_shutuba_html_file,
 )
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
@@ -50,6 +51,8 @@ _SUBCOMMANDS = {
     "import-kaggle",
     "import-html",
     "import-result-html",
+    "crawl-history",
+    "crawl-status",
     "enrich",
     "dutching",
     "feature-importance",
@@ -437,6 +440,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="登録する時系列正規化レースID（例: YYYYMMDD+場コード2桁+R番号2桁）",
     )
 
+    # crawl-history サブコマンド
+    crawl_parser = subparsers.add_parser(
+        "crawl-history",
+        help="2021年8月以降の JRA 過去全レース結果・払戻・ラップを再開対応で段階取得する",
+    )
+    crawl_parser.add_argument(
+        "--start-date",
+        type=str,
+        default="2021-08-01",
+        help="クロール開始日 (YYYY-MM-DD)",
+    )
+    crawl_parser.add_argument(
+        "--end-date",
+        type=str,
+        default=None,
+        help="クロール終了日 (YYYY-MM-DD、省略時は本日)",
+    )
+    crawl_parser.add_argument(
+        "--max-races",
+        type=int,
+        default=100,
+        help="1回の実行で新規取得する最大レース数（0 以下で無制限連続実行）",
+    )
+    crawl_parser.add_argument(
+        "--interval",
+        type=float,
+        default=2.5,
+        help="HTTP リクエスト間の最小待機秒数（1.5秒以上）",
+    )
+
+    # crawl-status サブコマンド
+    subparsers.add_parser(
+        "crawl-status",
+        help="DuckDB 内の年別確定レース数とクローラーのチェックポイント進捗を表示する",
+    )
+
     # enrich サブコマンド
     enrich_parser = subparsers.add_parser(
         "enrich",
@@ -598,20 +637,39 @@ def run_cli(argv: list[str] | None = None) -> str:
         if args.command == "import-result-html":
             if args.url:
                 fetcher = RateLimitedHtmlFetcher()
-                res_entries = fetcher.fetch_and_parse_result(url=args.url, race_id=args.race_id)
+                raw_html = fetcher.fetch_html_text(args.url)
             else:
-                res_entries = parse_race_result_html_file(
-                    html_path=args.html,
-                    race_id=args.race_id,
-                )
-            ingested_res = repo.ingest_entries(res_entries)
+                raw_html = decode_race_html(args.html.read_bytes())
+            parsed_res = ingest_single_result_html(
+                repository=repo,
+                feature_store=DuckDBFeatureStore(repo),
+                html_text=raw_html,
+                norm_race_id=args.race_id,
+            )
             res_summary = {
                 "race_id": args.race_id,
-                "race_name": res_entries[0].race_name,
-                "course": res_entries[0].course,
-                "ingested_completed_horses": ingested_res,
+                "race_name": parsed_res.race_name,
+                "course": parsed_res.course,
+                "ingested_completed_horses": len(parsed_res.pre_race_entries),
+                "ingested_payouts": len(parsed_res.payouts),
+                "race_class_code": parsed_res.race_class_code,
             }
             return json.dumps(res_summary, ensure_ascii=False, indent=2)
+
+        if args.command == "crawl-status":
+            return repo.get_crawl_progress_summary().model_dump_json(indent=2)
+
+        if args.command == "crawl-history":
+            crawler = HistoricalJraCrawler(
+                repository=repo,
+                min_interval_sec=args.interval,
+            )
+            batch_sum = crawler.crawl_period(
+                start_date=args.start_date,
+                end_date=args.end_date,
+                max_races=args.max_races,
+            )
+            return batch_sum.model_dump_json(indent=2)
 
         if args.command == "enrich":
             if args.csv is not None:
