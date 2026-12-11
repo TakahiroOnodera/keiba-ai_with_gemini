@@ -180,6 +180,86 @@ class RacePayoutRecord(BaseModel):
     popularity: int | None = Field(default=None, ge=1, description="確定人気順位")
 
 
+class RaceTelemetryRecord(BaseModel):
+    """確定レースの実績テレメトリ（学習時のターゲットリークを防ぐため事前特徴量と分離保存）。"""
+
+    race_id: str = Field(description="時系列正規化済みレースID（YYYYMMDD+場2桁+R2桁）")
+    horse_number: int = Field(ge=1, le=18, description="馬番")
+    horse_name: str = Field(description="馬名")
+    realized_speed_fig: float = Field(
+        ge=40.0,
+        le=140.0,
+        description="当該レースで記録したクラス補正済み実績スピード指数",
+    )
+    realized_last3f: float = Field(gt=30.0, lt=46.0, description="当該レースの実績上がり3F（秒）")
+    realized_closing_kick: float = Field(
+        default=0.0,
+        description="当該レース全体上がり3Fに対する個体上がり優位秒数",
+    )
+    realized_corner_gain: float = Field(
+        default=0.0,
+        description="当該レースの3〜4角からゴールまでの相対着順押し上げ率",
+    )
+    realized_outside_loss: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="当該レース3〜4角での並走外回しロス深度",
+    )
+    realized_style: RunningStyle = Field(description="当該レース通過順から判定された実績脚質")
+    race_pace_diff: float | None = Field(
+        default=None,
+        description="当該レースの600m換算ペース差（前半3F - 後半3F、負値ほどハイペース）",
+    )
+    race_class_code: int = Field(
+        default=2,
+        ge=0,
+        le=7,
+        description="競走格コード (0:新馬/未勝利, 1:1勝, 2:2勝, 3:3勝, 4:OP/L, 5:G3, 6:G2, 7:G1)",
+    )
+    distance_m: int = Field(default=1800, ge=800, le=4000, description="競走距離 (m)")
+
+
+class CrawlProgressSummary(BaseModel):
+    """DuckDB 内の確定レース蓄積カバレッジおよび過去全レースクローラーのチェックポイント進捗。"""
+
+    db_total_completed_races: int = Field(ge=0, description="DB内の確定済み平地レース総数")
+    db_min_race_id: str | None = Field(default=None, description="最古の確定 race_id")
+    db_max_race_id: str | None = Field(default=None, description="最新の確定 race_id")
+    crawled_done_count: int = Field(ge=0, description="クローラーで取得完了したレース数")
+    crawled_skipped_obstacle_count: int = Field(ge=0, description="スキップした障害競走数")
+    crawled_failed_count: int = Field(ge=0, description="取得失敗記録のあるレース数")
+    latest_crawled_date: str | None = Field(
+        default=None,
+        description="クローラーが最後に完了した開催日 (YYYYMMDD)",
+    )
+    by_year: dict[str, int] = Field(
+        default_factory=dict,
+        description="開催年ごとの確定済みレース登録数",
+    )
+
+
+class CrawlBatchSummary(BaseModel):
+    """レート制限・チェックポイント再開対応クローラーの1バッチ実行サマリー。"""
+
+    start_date: str = Field(description="指定開始日 (YYYY-MM-DD)")
+    end_date: str = Field(description="指定終了日 (YYYY-MM-DD)")
+    discovered_races: int = Field(ge=0, description="カレンダー・一覧から検出した対象JRAレース数")
+    newly_ingested_races: int = Field(ge=0, description="今回新規にDB格納した平地レース数")
+    skipped_already_done: int = Field(ge=0, description="取得済みのためスキップしたレース数")
+    skipped_obstacle_races: int = Field(ge=0, description="障害競走のため除外したレース数")
+    failed_races: int = Field(ge=0, description="パース・通信エラー件数")
+    ingested_runners: int = Field(ge=0, description="今回新規格納した出走馬レコード数")
+    ingested_payouts: int = Field(ge=0, description="今回新規格納した確定払戻レコード数")
+    last_processed_date: str | None = Field(
+        default=None,
+        description="最後に処理した開催日 (YYYYMMDD)",
+    )
+    stopped_reason: str | None = Field(
+        default=None,
+        description="中断理由（None=全期間完了, max_races_reached, circuit_breaker 等）",
+    )
+
+
 class DutchingPlan(BaseModel):
     """複数買い目への均等払戻（合成オッズ・ダッチング）資金配分計画。"""
 
