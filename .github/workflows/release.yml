@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "pyproject.toml"
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --all-extras --dev
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run Ruff formatter check
+        run: uv run ruff format --check .
+
+      - name: Run mypy static type check
+        run: uv run mypy src tests
+
+      - name: Run pytest
+        run: uv run pytest
+
+  promote-and-release:
+    needs: lint-and-test
+    if: github.ref_name == 'develop'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout develop
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract version and CHANGELOG release notes
+        run: |
+          python3 - << 'PY'
+          import pathlib, re, tomllib
+
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          ver = data["project"]["version"]
+          pathlib.Path("/tmp/version.txt").write_text(ver, encoding="utf-8")
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+          m = re.search(pattern, changelog, flags=re.MULTILINE | re.DOTALL)
+          notes = m.group(1).strip() if m else f"Automated release v{ver}"
+          notes = re.sub(r"\n---\s*\Z", "", notes).strip()
+          pathlib.Path("/tmp/release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+
+      - name: Promote develop into main and publish GitHub Release
+        run: |
+          set -euo pipefail
+          VERSION=$(cat /tmp/version.txt)
+          TAG="v${VERSION}"
+          git fetch origin main develop
+
+          HAS_RELEASE=0
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            HAS_RELEASE=1
+          fi
+
+          AHEAD_COUNT=$(git rev-list --count "origin/main..origin/develop")
+          if [ "$AHEAD_COUNT" -gt 0 ]; then
+            PR_NUM=$(gh pr list --repo "$GITHUB_REPOSITORY" --head develop --base main --state open --json number --jq '.[0].number // empty')
+            if [ -z "$PR_NUM" ]; then
+              if [ "$HAS_RELEASE" -eq 0 ]; then
+                PR_TITLE="release(${TAG}): 自動本番リリース昇格"
+              else
+                PR_TITLE="chore: develop から main への自動同期マージ"
+              fi
+              PR_URL=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head develop --title "$PR_TITLE" --body-file /tmp/release_notes.md)
+              PR_NUM="${PR_URL##*/}"
+              echo "Created Release PR #$PR_NUM ($PR_URL)"
+            fi
+
+            MERGED=0
+            for attempt in 1 2 3 4 5; do
+              sleep 3
+              if gh pr merge "$PR_NUM" --repo "$GITHUB_REPOSITORY" --merge; then
+                MERGED=1
+                echo "Merged Release PR #$PR_NUM into main."
+                break
+              fi
+              echo "Attempt $attempt: waiting for mergeability..."
+            done
+
+            if [ "$MERGED" -eq 0 ]; then
+              gh pr merge "$PR_NUM" --repo "$GITHUB_REPOSITORY" --auto --merge
+              for wait_idx in 1 2 3 4 5 6; do
+                sleep 5
+                STATE=$(gh pr view "$PR_NUM" --repo "$GITHUB_REPOSITORY" --json state --jq '.state')
+                if [ "$STATE" = "MERGED" ]; then
+                  MERGED=1
+                  break
+                fi
+              done
+            fi
+          else
+            echo "main is already up-to-date with develop."
+            MERGED=1
+          fi
+
+          if [ "$HAS_RELEASE" -eq 0 ] && [ "$MERGED" -eq 1 ]; then
+            echo "Creating official GitHub Release ${TAG}..."
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target main --title "${TAG}" --notes-file /tmp/release_notes.md
+          else
+            echo "GitHub Release ${TAG} already exists or merge still pending; skipping tag creation."
+          fi

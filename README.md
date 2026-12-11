@@ -36,7 +36,9 @@ Kaggle JRA 公式データセット（`2018-01`〜`2021-07` 平地競走 **11,92
 ```text
 keiba-ai_with_gemini/
 ├── .env.example                          # 環境変数テンプレート
-├── .github/workflows/ci.yml              # GitHub Actions CI (uv + ruff + mypy + pytest)
+├── .github/workflows/
+│   ├── ci.yml                            # CI & 作業ブランチ→develop 自動PR作成・自動マージ
+│   └── release.yml                       # develop→main 自動昇格 & GitHub Release 自動発行
 ├── CHANGELOG.md                          # バージョン別変更履歴・定量検証エビデンス
 ├── LICENSE                               # MIT License
 ├── data/sample/
@@ -141,9 +143,11 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-## ブランチ運用ルール & ライセンス
+## ブランチ運用ルール & 自動マージ CI/CD・ライセンス
 
 - `main`: 安定版リリースブランチ（直接コミット禁止・GitHub Branch Protection 適用済み）
 - `develop`: 開発統合ブランチ（直接コミット禁止・GitHub Branch Protection 適用済み）
-- 作業時は `feat/*`、`fix/*`、`chore/*` 等の作業ブランチを作成し、Lint・型検査・テスト（`lint-and-test` CI）通過後に Pull Request 経由でマージしてください。
+- **自動 PR 作成 & 自動マージ運用**:
+  - `feat/*`、`fix/*`、`chore/*` ブランチを `git push` すると、`ci.yml` が `ruff`・`mypy`・`pytest`（`lint-and-test`）通過後に **`develop` への Pull Request 自動作成・自動マージ・リモートブランチ自動削除**まで無人実行します。
+  - 本番 `main` への昇格および `CHANGELOG.md` 連動の GitHub Release 発行は `gh workflow run release.yml --repo TakahiroOnodera/keiba-ai_with_gemini --ref develop` 1コマンドで自動完結します。
 - ライセンス: [MIT License](LICENSE) (`Copyright (c) 2026 TakahiroOnodera`)
