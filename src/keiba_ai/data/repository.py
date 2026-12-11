@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import re
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
@@ -929,7 +930,82 @@ class RaceDataRepository:
             finally:
                 cur.close()
 
-        return {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+        result_map = {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+        missing = [n for n in clean_names if n not in result_map]
+        if not missing:
+            return result_map
+
+        # 当日出馬表の略称騎手名（例: '川田'->'川田将雅', '▲吉村'->'吉村誠之助',
+        # 'Ｍデムーロ'/'ルメール'->'Ｍ．デムーロ'/'Ｃ．ルメール'）を過去履歴へ解決
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                for raw_q in missing:
+                    stem = re.sub(r"^[▲△☆◇★\s]+", "", raw_q)
+                    stem = re.sub(r"[．.・\s]+", "", stem)
+                    if len(stem) < 2:
+                        continue
+                    norm_expr = (
+                        "REPLACE(REPLACE(REPLACE(jockey_name, '．', ''), '.', ''), '・', '')"
+                    )
+                    if len(stem) >= 3:
+                        cand_row = cur.execute(
+                            f"""
+                            SELECT jockey_name
+                            FROM race_entries
+                            WHERE race_id < ?
+                              AND finish_position IS NOT NULL
+                              AND ({norm_expr} LIKE ? OR {norm_expr} LIKE ?)
+                            GROUP BY jockey_name
+                            ORDER BY MAX(race_id) DESC, COUNT(*) DESC
+                            LIMIT 1
+                            """,  # noqa: S608
+                            [before_race_id, f"{stem}%", f"%{stem}"],
+                        ).fetchone()
+                    else:
+                        cand_row = cur.execute(
+                            f"""
+                            SELECT jockey_name
+                            FROM race_entries
+                            WHERE race_id < ?
+                              AND finish_position IS NOT NULL
+                              AND {norm_expr} LIKE ?
+                            GROUP BY jockey_name
+                            ORDER BY MAX(race_id) DESC, COUNT(*) DESC
+                            LIMIT 1
+                            """,  # noqa: S608
+                            [before_race_id, f"{stem}%"],
+                        ).fetchone()
+                    if cand_row is None:
+                        continue
+                    resolved_name = str(cand_row[0])
+                    stat_row = cur.execute(
+                        """
+                        WITH ranked_one AS (
+                            SELECT
+                                finish_position,
+                                ROW_NUMBER() OVER (
+                                    ORDER BY race_id DESC, horse_number ASC
+                                ) AS rn
+                            FROM race_entries
+                            WHERE race_id < ?
+                              AND finish_position IS NOT NULL
+                              AND jockey_name = ?
+                        )
+                        SELECT
+                            COUNT(*) AS rides,
+                            COALESCE(SUM(CASE WHEN finish_position = 1 THEN 1 ELSE 0 END), 0)
+                        FROM ranked_one
+                        WHERE rn <= ?
+                        """,
+                        [before_race_id, resolved_name, max_rides],
+                    ).fetchone()
+                    if stat_row is not None and int(stat_row[0]) > 0:
+                        result_map[raw_q] = (int(stat_row[0]), int(stat_row[1]))
+            finally:
+                cur.close()
+
+        return result_map
 
     def ingest_telemetry(self, records: list[RaceTelemetryRecord]) -> int:
         """確定レースの実績テレメトリを事前特徴量とは分離して冪等保存する（スレッドセーフ）。"""

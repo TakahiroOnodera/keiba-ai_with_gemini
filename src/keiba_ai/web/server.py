@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -23,15 +24,18 @@ from keiba_ai.data.crawler import HistoricalJraCrawler, ingest_single_result_htm
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import (
+    LiveHtmlFetcherProtocol,
     RateLimitedHtmlFetcher,
     parse_exotic_odds_spec,
+    parse_live_day_race_items,
+    parse_shutuba_html,
     parse_shutuba_html_file,
 )
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races
-from keiba_ai.pipeline import HybridKeibaPipeline
+from keiba_ai.pipeline import HybridKeibaPipeline, execute_live_race_pipeline
 from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -94,9 +98,23 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.5.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.6.0</span></h1>
   <div class="sub">
-    34次元クラス補正ML × 連勝式実オッズ歪み検知 × 混戦度別フォーメーション × 実戦自動精算台帳
+    当日ワンクリック出馬表+実オッズ取得 × 34次元PIT補完 × 歪みフォーメーション × 自動精算台帳
+  </div>
+
+  <div class="card controls" style="border-color:rgba(56,189,248,0.45);">
+    <b style="color:var(--accent);">当日JRA直結:</b>
+    <input id="liveDateInput" type="date" style="width:132px;" title="JRA開催日">
+    <button onclick="loadLiveDayRaces()" class="secondary">開催レース一覧読込</button>
+    <select id="liveRaceSelect" onchange="onLiveRacePick()" style="min-width:190px;">
+      <option value="">(一覧読込または右欄へID直接入力)</option>
+    </select>
+    <input id="liveRaceInput" type="text"
+      placeholder="12桁 race_id (例: 202609050311) または出馬表URL"
+      style="width:240px;">
+    <button onclick="runLiveRace(true)" class="secondary">出馬表+実オッズ取得 & 定量予想</button>
+    <button onclick="runLiveRace(false)">一括取得 & Geminiフル予想</button>
   </div>
 
   <div class="card controls">
@@ -497,6 +515,8 @@ async function onScoreModeChange() {
 }
 
 async function init() {
+  const nowLocal = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+  document.getElementById('liveDateInput').value = nowLocal.toISOString().slice(0, 10);
   const res = await fetch('/api/races');
   const data = await res.json();
   const sel = document.getElementById('raceSelect');
@@ -678,6 +698,81 @@ async function runPredict(dryRun) {
   }
 }
 
+async function loadLiveDayRaces() {
+  const dt = document.getElementById('liveDateInput').value;
+  const st = document.getElementById('statusText');
+  st.textContent = `開催日 (${dt}) の JRA レース一覧を取得中...`;
+  try {
+    const res = await fetch(`/api/live-races?date=${encodeURIComponent(dt)}`);
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || '一覧取得失敗');
+    const sel = document.getElementById('liveRaceSelect');
+    if (!out.races || out.races.length === 0) {
+      sel.innerHTML = '<option value="">(該当開催なし)</option>';
+      st.textContent = `${out.kaisai_date}: JRA 開催レースが見つかりませんでした`;
+      return;
+    }
+    sel.innerHTML = out.races.map(r =>
+      `<option value="${r.site_race_id}">${r.label}</option>`
+    ).join('');
+    document.getElementById('liveRaceInput').value = out.races[0].site_race_id;
+    st.textContent = `${out.kaisai_date}: JRA ${out.races.length}レースを読込完了`;
+  } catch (e) {
+    st.textContent = '開催一覧エラー: ' + e.message;
+  }
+}
+
+function onLiveRacePick() {
+  const val = document.getElementById('liveRaceSelect').value;
+  if (val) document.getElementById('liveRaceInput').value = val;
+}
+
+async function runLiveRace(dryRun) {
+  const target = (
+    document.getElementById('liveRaceInput').value.trim() ||
+    document.getElementById('liveRaceSelect').value
+  );
+  if (!target) return;
+  const scoreMode = document.getElementById('scoreModeSelect').value;
+  const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
+  const pMode = document.getElementById('allocModeSelect').value;
+  const maxT = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
+  const st = document.getElementById('statusText');
+  st.textContent = '出馬表 + JRA 全券種実オッズ一括取得 & 34特徴量補完・歪み解析中...';
+  try {
+    const res = await fetch('/api/live-race', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        race: target,
+        score_mode: scoreMode,
+        dry_run: dryRun,
+        total_budget: budget,
+        portfolio_mode: pMode,
+        max_tickets: maxT
+      })
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || '当日取得エラー');
+    const rRes = await fetch('/api/races');
+    const rData = await rRes.json();
+    const sel = document.getElementById('raceSelect');
+    sel.innerHTML = rData.races.map(r =>
+      `<option value="${r.race_id}">` +
+      `${r.race_id} ${r.race_name} (${r.course}/${r.head_count}頭)</option>`
+    ).join('');
+    sel.value = out.norm_race_id;
+    await runPredict(dryRun);
+    const dtNote = out.official_odds_datetime ? ` / オッズ時刻 ${out.official_odds_datetime}` : '';
+    st.textContent =
+      `取得完了: ${out.race_name} (${out.course}) | ` +
+      `過去走 ${out.matched_horses}/${out.ingested_horses}頭・騎手 ${out.matched_jockeys}名 | ` +
+      `実オッズ ${out.ingested_market_odds.toLocaleString()}通り反映${dtNote}`;
+  } catch (e) {
+    st.textContent = '当日自動取得エラー: ' + e.message;
+  }
+}
+
 async function runEnrich() {
   const raceId = document.getElementById('raceSelect').value;
   const st = document.getElementById('statusText');
@@ -713,12 +808,15 @@ class DashboardApp:
         repository: RaceDataRepository | None = None,
         predictor: QuantitativePredictor | None = None,
         analyzer: GeminiRaceAnalyzer | None = None,
+        html_fetcher: LiveHtmlFetcherProtocol | None = None,
         auto_seed_samples: bool = True,
     ) -> None:
         self.settings = settings or Settings.from_env()
         self.repository = repository or RaceDataRepository(db_path=self.settings.duckdb_path)
         self.feature_store = DuckDBFeatureStore(self.repository)
-        self.html_fetcher = RateLimitedHtmlFetcher()
+        self.html_fetcher: LiveHtmlFetcherProtocol = html_fetcher or RateLimitedHtmlFetcher(
+            min_interval_sec=1.2
+        )
         self.predictor = predictor or QuantitativePredictor(
             model_path=PROJECT_ROOT / "models" / "lgbm_win.txt"
         )
@@ -881,6 +979,22 @@ class DashboardApp:
             prog = self.repository.get_crawl_progress_summary()
             return int(HTTPStatus.OK), "application/json; charset=utf-8", prog.model_dump_json()
 
+        if path == "/api/live-races":
+            jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+            raw_dt = query.get("date", [jst_today])[0]
+            kdt = raw_dt.strip().replace("-", "")
+            list_url = f"https://race.netkeiba.com/top/race_list_sub.html?kaisai_date={kdt}"
+            list_html = self.html_fetcher.fetch_html_text(list_url)
+            day_items = parse_live_day_race_items(list_html, kaisai_date=kdt)
+            body = json.dumps(
+                {
+                    "kaisai_date": kdt,
+                    "races": [it.model_dump() for it in day_items],
+                },
+                ensure_ascii=False,
+            )
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", body
+
         if path == "/api/ledger":
             ledger_sum = self.repository.get_bet_ledger_summary()
             return (
@@ -909,6 +1023,43 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     result.model_dump_json(),
+                )
+
+            if path == "/api/live-race":
+                race_target = str(payload.get("race", "")).strip()
+                if not race_target:
+                    raise ValueError(
+                        "race (12桁 site_race_id または出馬表 URL) を指定してください。"
+                    )
+                raw_override = payload.get("race_id")
+                norm_override = str(raw_override).strip() if raw_override else None
+                dry_run = bool(payload.get("dry_run", True))
+                raw_sm = str(payload.get("score_mode", "benter")).strip()
+                lr_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
+                budget = int(str(payload.get("total_budget", 5_000)))
+                p_mode = str(payload.get("portfolio_mode", "formation")).strip()
+                max_t = int(str(payload.get("max_tickets", 5)))
+                inc_exotic = bool(payload.get("include_exotic_odds", True))
+                live_out = execute_live_race_pipeline(
+                    repository=self.repository,
+                    feature_store=self.feature_store,
+                    pipeline=self.pipeline,
+                    predictor=self.predictor,
+                    settings=self.settings,
+                    fetcher=self.html_fetcher,
+                    race_or_url=race_target,
+                    norm_race_id_override=norm_override,
+                    score_mode=lr_sm,
+                    dry_run=dry_run,
+                    total_budget=budget,
+                    portfolio_mode=p_mode,
+                    max_tickets=max_t,
+                    include_exotic_odds=inc_exotic,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    live_out.model_dump_json(),
                 )
 
             if path == "/api/dutching":
@@ -986,7 +1137,8 @@ class DashboardApp:
                 race_id = str(payload.get("race_id", "")).strip()
                 if not race_id:
                     raise ValueError("race_id を指定してください。")
-                entries = self.html_fetcher.fetch_and_parse(url=url, race_id=race_id)
+                raw_shutuba = self.html_fetcher.fetch_html_text(url)
+                entries = parse_shutuba_html(html_text=raw_shutuba, race_id=race_id)
                 enriched, summary = self.feature_store.enrich_entries(entries)
                 self.repository.ingest_entries(enriched)
                 out_payload = {

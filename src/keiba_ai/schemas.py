@@ -739,3 +739,37 @@ class HybridPipelineResult(BaseModel):
         default=None,
         description="買い目戦略生成に実際に使用された Interactions API モデル名",
     )
+
+
+class LiveDayRaceItem(BaseModel):
+    """開催日レース一覧から抽出された当日 JRA レース選択候補。"""
+
+    site_race_id: str = Field(description="サイト固有12桁レースID (YYYY+場2+回2+日2+R2)")
+    norm_race_id: str = Field(description="時系列正規化12桁レースID (YYYYMMDD+場2+R2)")
+    venue_name: str = Field(description="開催競馬場名（例: 阪神 / 中山 / 東京）")
+    race_number: int = Field(ge=1, le=12, description="レース番号 (1〜12)")
+    race_name: str = Field(default="", description="レース名（取得できた場合）")
+    label: str = Field(description="UI表示用ラベル")
+
+
+class LiveRacePipelineResponse(BaseModel):
+    """当日レースの出馬表+実オッズ一括取得・34特徴量補完・予想・100円購入シート統合結果。"""
+
+    site_race_id: str = Field(description="取得元のサイト固有12桁レースID")
+    norm_race_id: str = Field(description="DB格納用の時系列正規化レースID")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="正規化コース名")
+    track_condition: str = Field(description="馬場状態")
+    official_odds_datetime: str | None = Field(
+        default=None,
+        description="取得したJRA実オッズの公式発表時刻（発売前は None）",
+    )
+    ingested_horses: int = Field(ge=1, description="取得・登録した出走頭数")
+    matched_horses: int = Field(ge=0, description="DB過去走履歴と一致した出走馬数")
+    matched_jockeys: int = Field(ge=0, description="DB過去騎乗履歴と一致した騎手数")
+    ingested_market_odds: int = Field(
+        ge=0,
+        description="一括取得した単勝・複勝・連勝式実オッズ総件数",
+    )
+    prediction: HybridPipelineResult = Field(description="ハイブリッド推論結果")
+    portfolio: TicketPortfolioSheet = Field(description="JRA 100円単位の推奨購入シート")

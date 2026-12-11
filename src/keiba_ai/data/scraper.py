@@ -6,6 +6,7 @@ UTF-8 / EUC-JP / Shift_JIS の自動文字コード判定に対応し、保存�
 
 from __future__ import annotations
 
+import json
 import re
 import time
 import urllib.error
@@ -13,12 +14,14 @@ import urllib.request
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Protocol
 
 from keiba_ai.data.kaggle_importer import parse_corner_outside_depths
 from keiba_ai.data.repository import normalize_column_name, normalize_running_style
 from keiba_ai.ml.exotic import format_combination_key
 from keiba_ai.schemas import (
     HorseEntry,
+    LiveDayRaceItem,
     MarketOddsRecord,
     RacePayoutRecord,
     RaceTelemetryRecord,
@@ -365,6 +368,7 @@ def parse_shutuba_html(
 
         raw_pos = row_map.get("finish_position", "").strip()
         finish_pos = int(raw_pos) if raw_pos.isdigit() else None
+        raw_jockey = re.sub(r"^[▲△☆◇★\s]+", "", row_map.get("jockey_name", "").strip())
 
         entries.append(
             HorseEntry(
@@ -375,7 +379,7 @@ def parse_shutuba_html(
                 bracket_number=bracket_val,
                 horse_number=int(raw_num),
                 horse_name=row_map.get("horse_name", "").strip(),
-                jockey_name=row_map.get("jockey_name", "").strip() or "未定",
+                jockey_name=raw_jockey or "未定",
                 weight_carried=weight_val,
                 odds=odds_val,
                 horse_weight=hw_val,
@@ -1011,3 +1015,257 @@ class RateLimitedHtmlFetcher:
         """レート制限を遵守して URL から確定レース結果 HTML を取得・パースする。"""
         html_text = self.fetch_html_text(url)
         return parse_race_result_html(html_text=html_text, race_id=race_id)
+
+
+class LiveHtmlFetcherProtocol(Protocol):
+    """当日レース・実オッズ取得用の HTML/JSON テキストフェッチャープロトコル。"""
+
+    def fetch_html_text(self, url: str) -> str: ...
+
+
+_JRA_API_ODDS_TYPES: dict[str, str] = {
+    "1": "単勝",
+    "2": "複勝",
+    "3": "枠連",
+    "4": "馬連",
+    "5": "ワイド",
+    "6": "馬単",
+    "7": "三連複",
+    "8": "三連単",
+}
+
+
+def extract_site_race_id(race_or_url: str) -> str:
+    """12桁のサイト固有 race_id または出馬表 URL から JRA の site_race_id を抽出・検証する。"""
+    raw = race_or_url.strip()
+    m_param = re.search(r"race_id=(\d{12})", raw)
+    if m_param:
+        sid = m_param.group(1)
+    else:
+        m_digits = re.search(r"(?<!\d)(\d{12})(?!\d)", raw)
+        if not m_digits:
+            raise ValueError(
+                f"12桁の site_race_id または race_id=... を含む URL を指定してください: {raw}"
+            )
+        sid = m_digits.group(1)
+
+    venue_code = sid[4:6]
+    race_no = sid[10:12]
+    if venue_code not in JRA_VENUE_MAP or not (1 <= int(race_no) <= 12):
+        raise ValueError(f"JRA 平地・開催場コード (01..10) 以外の race_id は対象外です: {sid}")
+    return sid
+
+
+def extract_kaisai_date_from_shutuba_html(html_text: str) -> str | None:
+    """出馬表 HTML の <title> またはヘッダー領域から開催日 (YYYYMMDD) を抽出する。"""
+    title_match = re.search(r"<title>(.*?)</title>", html_text, flags=re.DOTALL | re.IGNORECASE)
+    search_targets = [title_match.group(1)] if title_match else []
+    search_targets.append(html_text[:20000])
+    for chunk in search_targets:
+        dt_m = re.search(r"(\d{4})年\s*(\d{1,2})月\s*(\d{1,2})日", chunk)
+        if dt_m:
+            yr, mo, dy = int(dt_m.group(1)), int(dt_m.group(2)), int(dt_m.group(3))
+            if 1 <= mo <= 12 and 1 <= dy <= 31:
+                return f"{yr:04d}{mo:02d}{dy:02d}"
+    return None
+
+
+def parse_live_day_race_items(html_text: str, kaisai_date: str) -> list[LiveDayRaceItem]:
+    """開催日レース一覧 HTML から当日選択用の JRA レース候補リストを抽出する。"""
+    kdt = kaisai_date.strip().replace("-", "")
+    pairs = parse_race_ids_from_list_html(html_text, kaisai_date=kdt)
+    title_by_sid: dict[str, str] = {}
+    for m in re.finditer(
+        r"race_id=(\d{12})[^>]*>(.*?)</a>",
+        html_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    ):
+        sid = m.group(1)
+        inner = re.sub(r"<[^>]+>", " ", m.group(2))
+        inner = re.sub(r"\s+", " ", inner).strip()
+        m_title = re.search(r"(?:\d{1,2}R\s+)?([^\d\s][^\n]{1,24})", inner)
+        if m_title and sid not in title_by_sid:
+            cand = re.sub(r"\s*\d{1,2}:\d{2}.*$", "", m_title.group(1)).strip()
+            cand = re.sub(r"\s*[芝ダ障]\d{3,4}m.*$", "", cand).strip()
+            if cand and cand not in ("出馬表", "結果", "オッズ"):
+                title_by_sid[sid] = cand
+
+    items: list[LiveDayRaceItem] = []
+    for sid, norm_id in pairs:
+        venue_name = JRA_VENUE_MAP.get(sid[4:6], "JRA")
+        r_no = int(sid[10:12])
+        r_name = title_by_sid.get(sid, "")
+        suffix = f" {r_name}" if r_name else ""
+        items.append(
+            LiveDayRaceItem(
+                site_race_id=sid,
+                norm_race_id=norm_id,
+                venue_name=venue_name,
+                race_number=r_no,
+                race_name=r_name,
+                label=f"{venue_name}{r_no}R{suffix} ({sid})",
+            )
+        )
+    return items
+
+
+def _parse_positive_odds_token(raw_tok: object) -> float | None:
+    if raw_tok is None:
+        return None
+    cleaned = str(raw_tok).strip().replace(",", "")
+    if not re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
+        return None
+    val = float(cleaned)
+    if val < 1.0 or val >= 9999.0:
+        return None
+    return round(val, 2)
+
+
+def parse_netkeiba_jra_odds_json(
+    json_text: str,
+    norm_race_id: str,
+) -> tuple[dict[int, float], list[MarketOddsRecord], str | None]:
+    """JRA 実オッズ JSON API レスポンスから単勝辞書・市場実オッズ一覧・公式発表時刻を抽出する。"""
+    payload = json.loads(json_text)
+    if not isinstance(payload, dict):
+        return {}, [], None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return {}, [], None
+
+    raw_dt = data.get("official_datetime")
+    official_dt = str(raw_dt).strip() if raw_dt else None
+    odds_root = data.get("odds")
+    if not isinstance(odds_root, dict):
+        return {}, [], official_dt
+
+    win_by_num: dict[int, float] = {}
+    deduped: dict[tuple[str, str], MarketOddsRecord] = {}
+
+    for type_code, pool_map in odds_root.items():
+        bet_type = _JRA_API_ODDS_TYPES.get(str(type_code))
+        if bet_type is None or not isinstance(pool_map, dict):
+            continue
+        expected_len = _BET_TYPE_HORSES_COUNT[bet_type]
+        for raw_key, arr in pool_map.items():
+            key_str = str(raw_key).strip()
+            if len(key_str) != expected_len * 2 or not key_str.isdigit():
+                continue
+            if not isinstance(arr, list) or not arr:
+                continue
+            # 複勝・ワイドの範囲オッズ [min, max, pop] でも常に先頭の下限値 arr[0] を採用
+            odds_val = _parse_positive_odds_token(arr[0])
+            if odds_val is None:
+                continue
+            nums = [int(key_str[i : i + 2]) for i in range(0, len(key_str), 2)]
+            max_no = 8 if bet_type == "枠連" else 18
+            if any(n < 1 or n > max_no for n in nums):
+                continue
+            if bet_type != "枠連" and len(set(nums)) != len(nums):
+                continue
+
+            combo_key = format_combination_key(bet_type, nums)
+            if bet_type == "単勝":
+                win_by_num[nums[0]] = odds_val
+            deduped[(bet_type, combo_key)] = MarketOddsRecord(
+                race_id=norm_race_id,
+                bet_type=bet_type,
+                combination=combo_key,
+                odds=odds_val,
+            )
+
+    records = sorted(deduped.values(), key=lambda r: (r.bet_type, r.combination))
+    return win_by_num, records, official_dt
+
+
+@dataclass(frozen=True)
+class LiveRaceBundle:
+    """当日出馬表 HTML と複数券種実オッズ API から一括取得・統合されたレースデータ束。"""
+
+    site_race_id: str
+    norm_race_id: str
+    entries: list[HorseEntry]
+    market_odds: list[MarketOddsRecord]
+    official_odds_datetime: str | None
+
+
+def fetch_live_jra_race_bundle(
+    fetcher: LiveHtmlFetcherProtocol,
+    race_or_url: str,
+    norm_race_id_override: str | None = None,
+    include_exotic_odds: bool = True,
+    shutuba_url_template: str = "https://race.netkeiba.com/race/shutuba.html?race_id={site_race_id}",
+    odds_api_url_template: str = (
+        "https://race.netkeiba.com/api/api_get_jra_odds.html"
+        "?race_id={site_race_id}&type={odds_type}&action=init&compress=0"
+    ),
+) -> LiveRaceBundle:
+    """site_race_id または出馬表 URL から出馬表と主要券種の最新実オッズを一括取得する。"""
+    site_race_id = extract_site_race_id(race_or_url)
+    shutuba_url = (
+        race_or_url.strip()
+        if race_or_url.strip().startswith(("https://", "http://"))
+        and "shutuba" in race_or_url.lower()
+        else shutuba_url_template.format(site_race_id=site_race_id)
+    )
+    shutuba_html = fetcher.fetch_html_text(shutuba_url)
+
+    if norm_race_id_override and norm_race_id_override.strip():
+        norm_race_id = norm_race_id_override.strip()
+    else:
+        kaisai_dt = extract_kaisai_date_from_shutuba_html(shutuba_html)
+        if not kaisai_dt:
+            raise ValueError(
+                "出馬表 HTML から開催日を自動特定できません。--race-id を明示指定してください。"
+            )
+        resolved = normalize_jra_site_race_id(site_race_id, kaisai_dt)
+        if resolved is None:
+            raise ValueError(f"正規化 race_id への変換に失敗しました: {site_race_id}")
+        norm_race_id = resolved
+
+    probe_parser = _ShutubaTableHTMLParser()
+    probe_parser.feed(shutuba_html)
+    meta_joined = " ".join(probe_parser.race_meta_texts)
+    _, _, is_obstacle = extract_normalized_course(meta_joined)
+    if is_obstacle:
+        raise ValueError(
+            f"対象レース ({site_race_id}) は障害競走のため平地専用34特徴量モデルの対象外です。"
+        )
+
+    raw_entries = parse_shutuba_html(html_text=shutuba_html, race_id=norm_race_id)
+
+    odds_types = ("1", "4", "5", "6", "7") if include_exotic_odds else ("1",)
+    merged_win_odds: dict[int, float] = {}
+    merged_market_map: dict[tuple[str, str], MarketOddsRecord] = {}
+    official_dt: str | None = None
+
+    for otype in odds_types:
+        api_url = odds_api_url_template.format(site_race_id=site_race_id, odds_type=otype)
+        raw_json = fetcher.fetch_html_text(api_url)
+        w_map, m_recs, dt_val = parse_netkeiba_jra_odds_json(
+            json_text=raw_json,
+            norm_race_id=norm_race_id,
+        )
+        merged_win_odds.update(w_map)
+        for rec in m_recs:
+            merged_market_map[(rec.bet_type, rec.combination)] = rec
+        if dt_val and official_dt is None:
+            official_dt = dt_val
+
+    updated_entries = [
+        entry.model_copy(update={"odds": merged_win_odds[entry.horse_number]})
+        if entry.horse_number in merged_win_odds
+        else entry
+        for entry in raw_entries
+    ]
+    sorted_odds = sorted(
+        merged_market_map.values(),
+        key=lambda r: (r.bet_type, r.combination),
+    )
+    return LiveRaceBundle(
+        site_race_id=site_race_id,
+        norm_race_id=norm_race_id,
+        entries=updated_entries,
+        market_odds=sorted_odds,
+        official_odds_datetime=official_dt,
+    )
