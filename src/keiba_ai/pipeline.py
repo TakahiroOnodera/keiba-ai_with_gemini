@@ -5,15 +5,22 @@ from __future__ import annotations
 from pathlib import Path
 
 from keiba_ai.config import Settings
+from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.data.scraper import LiveHtmlFetcherProtocol, fetch_live_jra_race_bundle
 from keiba_ai.gemini.analyzer import (
     GeminiRaceAnalyzer,
     compute_playable_max_ev,
     is_uniform_dummy_odds,
 )
-from keiba_ai.ml.exotic import generate_top_exotic_candidates
+from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, generate_top_exotic_candidates
 from keiba_ai.ml.predictor import QuantitativePredictor
-from keiba_ai.schemas import HybridPipelineResult, InvestmentDecision, ScoreMode
+from keiba_ai.schemas import (
+    HybridPipelineResult,
+    InvestmentDecision,
+    LiveRacePipelineResponse,
+    ScoreMode,
+)
 
 
 class HybridKeibaPipeline:
@@ -116,3 +123,70 @@ class HybridKeibaPipeline:
             strategy=strategy,
             used_model=self._analyzer.last_used_model,
         )
+
+
+def execute_live_race_pipeline(
+    repository: RaceDataRepository,
+    feature_store: DuckDBFeatureStore,
+    pipeline: HybridKeibaPipeline,
+    predictor: QuantitativePredictor,
+    settings: Settings,
+    fetcher: LiveHtmlFetcherProtocol,
+    race_or_url: str,
+    norm_race_id_override: str | None = None,
+    score_mode: ScoreMode = "benter",
+    dry_run: bool = True,
+    total_budget: int = 5_000,
+    portfolio_mode: str = "formation",
+    max_tickets: int = 5,
+    include_exotic_odds: bool = True,
+) -> LiveRacePipelineResponse:
+    """当日出馬表+実オッズ取得 -> 34特徴量補完 -> 歪み推論 -> 100円シート生成を一括実行する。"""
+    bundle = fetch_live_jra_race_bundle(
+        fetcher=fetcher,
+        race_or_url=race_or_url,
+        norm_race_id_override=norm_race_id_override,
+        include_exotic_odds=include_exotic_odds,
+    )
+    enriched, enrich_sum = feature_store.enrich_entries(
+        bundle.entries,
+        overwrite_core_stats=True,
+    )
+    ingested_horses = repository.ingest_entries(enriched)
+    ingested_odds = repository.ingest_market_odds(bundle.market_odds)
+
+    prediction = pipeline.run_race(
+        race_id=bundle.norm_race_id,
+        dry_run=dry_run,
+        score_mode=score_mode,
+    )
+    eff_mode = (
+        "gemini"
+        if (not dry_run and prediction.strategy and prediction.strategy.tickets)
+        else portfolio_mode
+    )
+    mkt_map = repository.get_race_market_odds_map(bundle.norm_race_id)
+    portfolio = build_ticket_portfolio_sheet(
+        pipeline_result=prediction,
+        total_budget=total_budget,
+        mode=eff_mode,
+        max_tickets=max_tickets,
+        min_expected_value=settings.min_expected_value,
+        stern_gamma=predictor.stern_gamma_for_mode(score_mode),
+        entries=enriched,
+        market_odds_map=mkt_map or None,
+    )
+    return LiveRacePipelineResponse(
+        site_race_id=bundle.site_race_id,
+        norm_race_id=bundle.norm_race_id,
+        race_name=enriched[0].race_name,
+        course=enriched[0].course,
+        track_condition=enriched[0].track_condition,
+        official_odds_datetime=bundle.official_odds_datetime,
+        ingested_horses=ingested_horses,
+        matched_horses=enrich_sum.matched_horses,
+        matched_jockeys=enrich_sum.matched_jockeys,
+        ingested_market_odds=ingested_odds,
+        prediction=prediction,
+        portfolio=portfolio,
+    )

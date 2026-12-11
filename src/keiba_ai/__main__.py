@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from keiba_ai.backtest.simulator import (
@@ -34,13 +35,14 @@ from keiba_ai.data.scraper import (
     decode_race_html,
     parse_exotic_odds_html,
     parse_exotic_odds_spec,
+    parse_live_day_race_items,
     parse_shutuba_html_file,
 )
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races, train_and_evaluate_from_races
-from keiba_ai.pipeline import HybridKeibaPipeline
+from keiba_ai.pipeline import HybridKeibaPipeline, execute_live_race_pipeline
 from keiba_ai.schemas import ScoreMode
 from keiba_ai.web.server import DashboardApp, serve_dashboard
 
@@ -56,6 +58,8 @@ _SUBCOMMANDS = {
     "import-odds",
     "crawl-history",
     "crawl-status",
+    "live-races",
+    "live-race",
     "ledger-record",
     "ledger-status",
     "enrich",
@@ -494,6 +498,82 @@ def build_parser() -> argparse.ArgumentParser:
         help="DuckDB 内の年別確定レース数とクローラーのチェックポイント進捗を表示する",
     )
 
+    # live-races サブコマンド
+    lr_list_parser = subparsers.add_parser(
+        "live-races",
+        help="指定開催日の当日 JRA レース一覧（site_race_id・正規化ID・場名・R番号）を取得する",
+    )
+    lr_list_parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="開催日 (YYYY-MM-DD または YYYYMMDD、省略時は日本時間の本日)",
+    )
+    lr_list_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.2,
+        help="HTTP リクエスト最小間隔（1.0秒以上）",
+    )
+
+    # live-race サブコマンド
+    live_parser = subparsers.add_parser(
+        "live-race",
+        help="当日 race_id/URL 1つで出馬表+実オッズ取得〜34特徴量補完〜購入シート生成を一括実行",
+    )
+    live_parser.add_argument(
+        "--race",
+        type=str,
+        required=True,
+        help="12桁の site_race_id（例: 202609050311）または出馬表 URL",
+    )
+    live_parser.add_argument(
+        "--race-id",
+        type=str,
+        default=None,
+        help="時系列正規化 race_id の手動上書き（省略時は HTML タイトルの開催日から自動算出）",
+    )
+    live_parser.add_argument("--budget", type=int, default=5_000, help="総投資予算（円）")
+    live_parser.add_argument(
+        "--mode",
+        choices=["formation", "kelly", "dutching"],
+        default="formation",
+        help="購入シート配分方式",
+    )
+    live_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter / pure）",
+    )
+    live_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Gemini API を呼び出さず高速定量推論 + 100円購入シート算出のみを実行する",
+    )
+    live_parser.add_argument(
+        "--no-exotic-odds",
+        action="store_true",
+        help="連勝式実オッズ API (馬連・ワイド・馬単・三連複) の取得をスキップし単複のみ取得する",
+    )
+    live_parser.add_argument(
+        "--record-ledger",
+        action="store_true",
+        help="算出した 100円単位購入シートをそのまま実戦ベット台帳へ記録する",
+    )
+    live_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.2,
+        help="HTTP リクエスト最小間隔（1.0秒以上）",
+    )
+    live_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="学習済み LightGBM モデルファイルパス",
+    )
+
     # import-odds サブコマンド
     odds_parser = subparsers.add_parser(
         "import-odds",
@@ -743,6 +823,61 @@ def run_cli(argv: list[str] | None = None) -> str:
 
         if args.command == "crawl-status":
             return repo.get_crawl_progress_summary().model_dump_json(indent=2)
+
+        if args.command == "live-races":
+            jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+            kdt = (args.date or jst_today).strip().replace("-", "")
+            fetcher = RateLimitedHtmlFetcher(min_interval_sec=args.interval)
+            list_url = f"https://race.netkeiba.com/top/race_list_sub.html?kaisai_date={kdt}"
+            list_html = fetcher.fetch_html_text(list_url)
+            items = parse_live_day_race_items(list_html, kaisai_date=kdt)
+            return json.dumps(
+                {
+                    "kaisai_date": kdt,
+                    "races": [it.model_dump() for it in items],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+
+        if args.command == "live-race":
+            fetcher = RateLimitedHtmlFetcher(min_interval_sec=args.interval)
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            analyzer = GeminiRaceAnalyzer(settings=settings)
+            pipeline = HybridKeibaPipeline(
+                repository=repo,
+                predictor=predictor,
+                analyzer=analyzer,
+                settings=settings,
+            )
+            store = DuckDBFeatureStore(repo)
+            lr_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            live_resp = execute_live_race_pipeline(
+                repository=repo,
+                feature_store=store,
+                pipeline=pipeline,
+                predictor=predictor,
+                settings=settings,
+                fetcher=fetcher,
+                race_or_url=args.race,
+                norm_race_id_override=args.race_id,
+                score_mode=lr_sm,
+                dry_run=bool(args.dry_run),
+                total_budget=args.budget,
+                portfolio_mode=args.mode,
+                include_exotic_odds=not bool(args.no_exotic_odds),
+            )
+            if args.record_ledger:
+                rec_mode = (
+                    "gemini"
+                    if (not args.dry_run and live_resp.prediction.strategy is not None)
+                    else lr_sm
+                )
+                repo.record_portfolio_to_ledger(
+                    sheet=live_resp.portfolio,
+                    score_mode=rec_mode,
+                )
+            return live_resp.model_dump_json(indent=2)
 
         if args.command == "import-odds":
             if args.odds is not None:

@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-**34次元ドメイン特徴量（競走格クラス補正指数・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**連勝式実オッズ歪み検知 & 展開連動モンテカルロ & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.5.0`）。
+**34次元ドメイン特徴量（競走格クラス補正指数・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ Bill Benter 市場オッズ統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**連勝式実オッズ歪み検知 & 展開連動モンテカルロ & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.6.0`）。
 
 ## アーキテクチャ概要
 
@@ -68,7 +68,7 @@ keiba-ai_with_gemini/
 │   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (40 tests)
+└── tests/                                # ユニット・統合テストスイート (44 tests)
 ```
 
 ## セットアップ手順
@@ -113,6 +113,10 @@ python -m venv .venv
 ### 3. 出馬表・確定結果 HTML / 最小 CSV の取込 (`import-html` / `import-result-html` / `enrich`)・レース推論 (`predict`)
 
 ```powershell
+# 【レース当日ワンクリック運用】開催日レース一覧確認 -> 出馬表+全券種実オッズ一括取得 & 34特徴量補完 & 歪み予想 & 100円シート生成
+.\.venv\Scripts\python.exe -m keiba_ai live-races --date 2026-12-12
+.\.venv\Scripts\python.exe -m keiba_ai live-race --race 202609050311 --budget 5000 --mode formation --dry-run
+
 # 生出馬表 HTML（または --url）を DuckDB 過去走履歴で30特徴量自動補完しながら取込
 .\.venv\Scripts\python.exe -m keiba_ai import-html --html data/sample/sample_shutuba.html --race-id 202612280611
 
