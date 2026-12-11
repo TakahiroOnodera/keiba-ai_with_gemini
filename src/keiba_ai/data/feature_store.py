@@ -328,12 +328,32 @@ class DuckDBFeatureStore:
                 ):
                     updates["prev_class_diff"] = float(_as_int(raw_prev_cls, today_cls) - today_cls)
 
-                if not entry.qualitative_note.strip():
+                if (
+                    overwrite_core_stats and entry.qualitative_note.startswith("DB自動補完(")
+                ) or not entry.qualitative_note.strip():
                     prev_pos = latest.get("finish_position")
                     n_hist = len(prior_starts)
                     updates["qualitative_note"] = (
                         f"DB自動補完(過去{n_hist}走 / 前走{prev_pos}着 / 中{rest_days}日)"
                     )
+            elif overwrite_core_stats:
+                updates.update(
+                    {
+                        "speed_index": 88.0,
+                        "last_3f_avg": 35.5,
+                        "days_since_last_race": 35,
+                        "surface_aptitude_index": 0.0,
+                        "distance_aptitude_index": 0.0,
+                        "closing_kick_index": 0.0,
+                        "corner_gain_index": 0.0,
+                        "high_pace_aptitude": 0.0,
+                        "slow_pace_aptitude": 0.0,
+                        "prev_outside_loss": 0.0,
+                        "jockey_win_rate_delta": 0.0,
+                        "distance_change_m": 0.0,
+                        "prev_class_diff": 0.0,
+                    }
+                )
 
             enriched_list.append(entry.model_copy(update=updates) if updates else entry)
 
@@ -361,3 +381,24 @@ class DuckDBFeatureStore:
         )
         self._repository.ingest_entries(enriched)
         return summary
+
+    def rebuild_chronological_features(
+        self,
+        since_race_id: str = "",
+    ) -> dict[str, int]:
+        """指定プレフィックス以降の全レースを時系列昇順で走査し、ゼロリークPIT特徴量を再構築する。"""
+        race_ids = self._repository.list_race_ids_since(since_race_id=since_race_id)
+        total_runners = 0
+        matched_horses = 0
+        matched_jockeys = 0
+        for rid in race_ids:
+            rep = self.enrich_race_in_db(race_id=rid, overwrite_core_stats=True)
+            total_runners += rep.total_runners
+            matched_horses += rep.matched_horses
+            matched_jockeys += rep.matched_jockeys
+        return {
+            "rebuilt_races": len(race_ids),
+            "total_runners": total_runners,
+            "matched_horses": matched_horses,
+            "matched_jockeys": matched_jockeys,
+        }

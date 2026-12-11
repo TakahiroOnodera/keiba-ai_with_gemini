@@ -131,3 +131,90 @@ def test_real_odds_mispricing_and_ledger_auto_settlement_e2e(
     assert len(lg_post["by_mode"]) == 1
     assert lg_post["by_mode"][0]["mode_key"] == "benter"
     assert len(lg_post["equity_curve"]) == 1
+
+
+def test_out_of_order_pit_rebuild_and_custom_val_ratio(tmp_path: Path) -> None:
+    """逆順バックフィル後の PIT 一括再構築と train --val-ratio の検証境界同期を検証する。"""
+    db_file = tmp_path / "pit_rebuild.duckdb"
+    model_file = tmp_path / "custom_lgbm.txt"
+
+    # 1. 新しい日付 (202612010511) を先に取込 -> 時点では過去走0件のため speed_index=88.0
+    run_cli(
+        [
+            "--db",
+            str(db_file),
+            "import-result-html",
+            "--html",
+            str(SAMPLE_RESULT_HTML),
+            "--race-id",
+            "202612010511",
+        ]
+    )
+    repo = RaceDataRepository(db_path=db_file)
+    try:
+        before_entries = repo.get_race_entries("202612010511")
+        assert all(abs(e.speed_index - 88.0) < 1e-6 for e in before_entries)
+    finally:
+        repo.close()
+
+    # 2. 後から過去レース (202610150511) を逆順バックフィルし、rebuild-features を実行
+    run_cli(
+        [
+            "--db",
+            str(db_file),
+            "import-result-html",
+            "--html",
+            str(SAMPLE_RESULT_HTML),
+            "--race-id",
+            "202610150511",
+        ]
+    )
+    rb_out = json.loads(run_cli(["--db", str(db_file), "rebuild-features", "--since", "20261001"]))
+    assert rb_out["rebuilt_races"] == 2
+    assert rb_out["matched_horses"] >= 4
+
+    repo2 = RaceDataRepository(db_path=db_file)
+    try:
+        earlier_entries = repo2.get_race_entries("202610150511")
+        later_entries = repo2.get_race_entries("202612010511")
+        # 先行レースはリークゼロ（過去走なし 88.0）、後続レースは実績テレメトリ反映済み
+        assert all(abs(e.speed_index - 88.0) < 1e-6 for e in earlier_entries)
+        assert any(abs(e.speed_index - 88.0) > 0.5 for e in later_entries)
+    finally:
+        repo2.close()
+
+    # 3. カスタム --val-ratio 0.20 がモデル較正 JSON と backtest に引き継がれること
+    train_out = json.loads(
+        run_cli(
+            [
+                "--db",
+                str(db_file),
+                "train",
+                "--rounds",
+                "15",
+                "--val-ratio",
+                "0.20",
+                "--model-out",
+                str(model_file),
+            ]
+        )
+    )
+    assert train_out["num_val_races"] >= 1
+    fi_out = json.loads(run_cli(["feature-importance", "--model-file", str(model_file)]))
+    assert abs(fi_out["calibration"]["val_ratio"] - 0.20) < 1e-4
+
+    bt_val = json.loads(
+        run_cli(
+            [
+                "--db",
+                str(db_file),
+                "backtest",
+                "--skip-ingest",
+                "--split",
+                "val",
+                "--model-file",
+                str(model_file),
+            ]
+        )
+    )
+    assert bt_val["total_races"] == train_out["num_val_races"]

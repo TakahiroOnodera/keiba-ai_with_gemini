@@ -539,6 +539,34 @@ class RaceDataRepository:
                 cur.close()
         return [dict(zip(cols, row, strict=True)) for row in raw_rows]
 
+    def list_race_ids_since(self, since_race_id: str = "") -> list[str]:
+        """指定 race_id プレフィックス以降の全登録レースIDを時系列昇順で返す（スレッドセーフ）。"""
+        prefix = since_race_id.strip()
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                if prefix:
+                    rows = cur.execute(
+                        """
+                        SELECT DISTINCT race_id
+                        FROM race_entries
+                        WHERE race_id >= ?
+                        ORDER BY race_id ASC
+                        """,
+                        [prefix],
+                    ).fetchall()
+                else:
+                    rows = cur.execute(
+                        """
+                        SELECT DISTINCT race_id
+                        FROM race_entries
+                        ORDER BY race_id ASC
+                        """
+                    ).fetchall()
+            finally:
+                cur.close()
+        return [str(r[0]) for r in rows]
+
     def ingest_bulk_normalized_csv(self, csv_path: Path) -> int:
         """正規化済み標準ヘッダー CSV を DuckDB ネイティブローダーで高速一括取込する。"""
         col_list = ", ".join(_ALL_DB_COLUMNS)
