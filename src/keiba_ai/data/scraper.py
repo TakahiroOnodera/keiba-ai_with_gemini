@@ -19,6 +19,7 @@ _COURSE_PATTERN = re.compile(
     r"((?:東京|中山|京都|阪神|中京|新潟|福島|小倉|札幌|函館)?[芝ダ障]\d{3,4}m)"
 )
 _COND_PATTERN = re.compile(r"馬場[:：]?\s*(良|稍重|稍|重|不良)")
+_BODY_WEIGHT_PATTERN = re.compile(r"(\d{3})\s*(?:\(([+-]?\d+)\))?")
 
 
 def decode_race_html(raw_bytes: bytes) -> str:
@@ -143,6 +144,9 @@ def parse_shutuba_html(
     if target_headers is None:
         raise ValueError("HTML 内に馬番・馬名を含む有効な出馬表テーブルが見つかりませんでした。")
 
+    has_explicit_speed = "speed_index" in target_headers
+    has_explicit_last3f = "last_3f_avg" in target_headers
+
     entries: list[HorseEntry] = []
     for row in target_rows:
         if len(row) < len(target_headers):
@@ -155,11 +159,30 @@ def parse_shutuba_html(
         if not raw_num.isdigit():
             continue
 
+        raw_bracket = row_map.get("bracket_number", "").strip()
+        bracket_val = (
+            int(raw_bracket) if (raw_bracket.isdigit() and 1 <= int(raw_bracket) <= 8) else 0
+        )
+
+        hw_val = 470.0
+        hwd_val = 0.0
+        bw_match = _BODY_WEIGHT_PATTERN.search(row_map.get("horse_weight", ""))
+        if bw_match:
+            parsed_hw = float(bw_match.group(1))
+            if 330.0 <= parsed_hw <= 660.0:
+                hw_val = parsed_hw
+            if bw_match.group(2) is not None:
+                hwd_val = min(max(float(bw_match.group(2)), -50.0), 50.0)
+
         odds_val = _extract_float(row_map.get("odds", ""), 10.0)
         odds_val = max(odds_val, 1.1)
         weight_val = _extract_float(row_map.get("weight_carried", ""), 57.0)
-        last3f_val = _extract_float(row_map.get("last_3f_avg", ""), 34.5)
-        speed_val = _extract_float(row_map.get("speed_index", ""), 92.0)
+        last3f_val = (
+            _extract_float(row_map.get("last_3f_avg", ""), 35.5) if has_explicit_last3f else 35.5
+        )
+        speed_val = (
+            _extract_float(row_map.get("speed_index", ""), 88.0) if has_explicit_speed else 88.0
+        )
 
         raw_style = row_map.get("running_style", "").strip() or "stalk"
         style_val = normalize_running_style(raw_style)
@@ -175,11 +198,14 @@ def parse_shutuba_html(
                 race_name=race_name,
                 course=course,
                 track_condition=track_condition,
+                bracket_number=bracket_val,
                 horse_number=int(raw_num),
                 horse_name=row_map.get("horse_name", "").strip(),
                 jockey_name=row_map.get("jockey_name", "").strip() or "未定",
                 weight_carried=weight_val,
                 odds=odds_val,
+                horse_weight=hw_val,
+                horse_weight_diff=hwd_val,
                 last_3f_avg=last3f_val,
                 speed_index=speed_val,
                 running_style=style_val,  # type: ignore[arg-type]

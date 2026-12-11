@@ -15,6 +15,13 @@ import duckdb
 
 from keiba_ai.schemas import HorseEntry, RacePayoutRecord
 
+_MINIMAL_REQUIRED_COLUMNS = (
+    "race_id",
+    "horse_number",
+    "horse_name",
+    "odds",
+)
+
 _REQUIRED_COLUMNS = (
     "race_id",
     "race_name",
@@ -75,6 +82,7 @@ _COLUMN_ALIASES: dict[str, str] = {
     "着順": "finish_position",
     "確定着順": "finish_position",
     "馬体重": "horse_weight",
+    "馬体重(増減)": "horse_weight",
     "増減": "horse_weight_diff",
     "場体重増減": "horse_weight_diff",
     "休養日数": "days_since_last_race",
@@ -220,15 +228,20 @@ class RaceDataRepository:
             """
         )
 
-    def ingest_csv(self, csv_path: Path) -> int:
-        """英語・日本語ヘッダーの CSV を Pydantic で検証し、DuckDB に冪等登録する。"""
+    def ingest_csv(self, csv_path: Path, allow_minimal: bool = False) -> int:
+        """英語・日本語ヘッダーの CSV を Pydantic で検証し、DuckDB に冪等登録する。
+
+        allow_minimal=True 指定時は race_id・馬番・馬名・オッズのみの最小出馬表 CSV を受け付け、
+        欠損している過去走特徴量カラムには Feature Store 補完前の初期値を自動設定する。
+        """
         with csv_path.open("r", encoding="utf-8-sig", newline="") as fp:
             reader = csv.DictReader(fp)
             raw_fields = reader.fieldnames or []
             header_map = {raw: normalize_column_name(raw) for raw in raw_fields}
             canonical_fields = set(header_map.values())
 
-            missing = [col for col in _REQUIRED_COLUMNS if col not in canonical_fields]
+            req_cols = _MINIMAL_REQUIRED_COLUMNS if allow_minimal else _REQUIRED_COLUMNS
+            missing = [col for col in req_cols if col not in canonical_fields]
             if missing:
                 missing_str = ", ".join(missing)
                 raise ValueError(f"CSV に必須カラムが不足しています: {missing_str}")
@@ -241,6 +254,24 @@ class RaceDataRepository:
                     if canonical_col in _OPTIONAL_NUMERIC_COLUMNS and val == "":
                         continue
                     mapped[canonical_col] = val
+
+                if allow_minimal:
+                    if not str(mapped.get("race_name", "")).strip():
+                        mapped["race_name"] = "取得レース"
+                    if not str(mapped.get("course", "")).strip():
+                        mapped["course"] = "芝2000m"
+                    if not str(mapped.get("track_condition", "")).strip():
+                        mapped["track_condition"] = "良"
+                    if not str(mapped.get("jockey_name", "")).strip():
+                        mapped["jockey_name"] = "未定"
+                    if not str(mapped.get("weight_carried", "")).strip():
+                        mapped["weight_carried"] = 57.0
+                    if not str(mapped.get("last_3f_avg", "")).strip():
+                        mapped["last_3f_avg"] = 35.5
+                    if not str(mapped.get("speed_index", "")).strip():
+                        mapped["speed_index"] = 88.0
+                    if not str(mapped.get("running_style", "")).strip():
+                        mapped["running_style"] = "stalk"
 
                 mapped.setdefault("qualitative_note", "")
                 mapped["running_style"] = normalize_running_style(
@@ -595,6 +626,136 @@ class RaceDataRepository:
                 continue
             lookup[rid_str][(str(btype), str(combo))] = int(yen)
         return dict(lookup)
+
+    def fetch_prior_horse_history(
+        self,
+        horse_names: list[str],
+        before_race_id: str,
+        max_starts_per_horse: int = 8,
+    ) -> dict[str, list[dict[str, object]]]:
+        """指定 race_id より前の確定過去走履歴を馬名ごとに直近順で一括取得する（ゼロリーク）。"""
+        clean_names = sorted({n.strip() for n in horse_names if n.strip()})
+        if not clean_names:
+            return {}
+
+        placeholders = ", ".join(["?"] * len(clean_names))
+        query_params: list[object] = [
+            before_race_id,
+            *clean_names,
+            before_race_id,
+            *clean_names,
+            max_starts_per_horse,
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rel = cur.execute(
+                    f"""
+                    WITH target_races AS (
+                        SELECT DISTINCT race_id
+                        FROM race_entries
+                        WHERE race_id < ?
+                          AND finish_position IS NOT NULL
+                          AND horse_name IN ({placeholders})
+                    ),
+                    race_sizes AS (
+                        SELECT re.race_id, COUNT(*) AS head_count
+                        FROM race_entries re
+                        INNER JOIN target_races tr ON re.race_id = tr.race_id
+                        WHERE re.finish_position IS NOT NULL
+                        GROUP BY re.race_id
+                    ),
+                    ranked AS (
+                        SELECT
+                            re.horse_name,
+                            re.race_id,
+                            re.course,
+                            re.speed_index,
+                            re.last_3f_avg,
+                            re.running_style,
+                            re.finish_position,
+                            re.horse_weight,
+                            re.surface_aptitude_index,
+                            re.distance_aptitude_index,
+                            re.closing_kick_index,
+                            re.high_pace_aptitude,
+                            re.slow_pace_aptitude,
+                            re.corner_gain_index,
+                            re.prev_outside_loss,
+                            rs.head_count,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY re.horse_name
+                                ORDER BY re.race_id DESC
+                            ) AS rn
+                        FROM race_entries re
+                        INNER JOIN race_sizes rs ON re.race_id = rs.race_id
+                        WHERE re.race_id < ?
+                          AND re.finish_position IS NOT NULL
+                          AND re.horse_name IN ({placeholders})
+                    )
+                    SELECT *
+                    FROM ranked
+                    WHERE rn <= ?
+                    ORDER BY horse_name ASC, race_id DESC
+                    """,
+                    query_params,
+                )
+                cols = [d[0] for d in rel.description]
+                raw_rows = rel.fetchall()
+            finally:
+                cur.close()
+
+        grouped: dict[str, list[dict[str, object]]] = defaultdict(list)
+        for row in raw_rows:
+            rec = dict(zip(cols, row, strict=True))
+            grouped[str(rec["horse_name"])].append(rec)
+        return dict(grouped)
+
+    def fetch_prior_jockey_stats(
+        self,
+        jockey_names: list[str],
+        before_race_id: str,
+        max_rides: int = 300,
+    ) -> dict[str, tuple[int, int]]:
+        """指定 race_id より前の騎手ごとの直近騎乗数と勝利数 (rides, wins) を一括取得する。"""
+        clean_names = sorted({n.strip() for n in jockey_names if n.strip() and n.strip() != "未定"})
+        if not clean_names:
+            return {}
+
+        placeholders = ", ".join(["?"] * len(clean_names))
+        params: list[object] = [before_race_id, *clean_names, max_rides]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    f"""
+                    WITH ranked_rides AS (
+                        SELECT
+                            jockey_name,
+                            finish_position,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY jockey_name
+                                ORDER BY race_id DESC, horse_number ASC
+                            ) AS rn
+                        FROM race_entries
+                        WHERE race_id < ?
+                          AND finish_position IS NOT NULL
+                          AND jockey_name IN ({placeholders})
+                    )
+                    SELECT
+                        jockey_name,
+                        COUNT(*) AS rides,
+                        SUM(CASE WHEN finish_position = 1 THEN 1 ELSE 0 END) AS wins
+                    FROM ranked_rides
+                    WHERE rn <= ?
+                    GROUP BY jockey_name
+                    """,
+                    params,
+                ).fetchall()
+            finally:
+                cur.close()
+
+        return {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""

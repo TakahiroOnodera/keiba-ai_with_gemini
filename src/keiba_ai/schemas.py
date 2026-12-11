@@ -197,6 +197,20 @@ class KaggleImportSummary(BaseModel):
     )
 
 
+class FeatureEnrichmentSummary(BaseModel):
+    """DuckDB ローカル特徴量ストアによる過去走26特徴量・自動補完結果サマリー。"""
+
+    race_id: str = Field(description="補完対象のレースID")
+    total_runners: int = Field(ge=0, description="対象レースの出走頭数")
+    matched_horses: int = Field(ge=0, description="DB過去走履歴から特徴量を自動復元できた頭数")
+    matched_jockeys: int = Field(
+        ge=0, description="DB過去騎乗履歴から直近勝率を自動補完できた騎手数"
+    )
+    cold_start_horses: int = Field(
+        ge=0, description="DBに過去走が存在せず初期値を用いた初出走・未登録頭数"
+    )
+
+
 class FeatureImportanceItem(BaseModel):
     """LightGBM モデルの個別特徴量重要度レコード。"""
 

@@ -1,0 +1,249 @@
+"""DuckDB 過去走履歴を用いたポイント・イン・タイム（ゼロリーク）26特徴量・自動補完エンジン。
+
+手作業での指数計算や特徴量入力を不要にするため、出馬表の馬名・騎手名・開催コース・レースIDから
+当該レースより前 (race_id < target_race_id) の確定履歴のみを高速一括検索し、26次元推論に必要な
+全ドメイン特徴量（指数・上がり・脚質・休養日数・芝ダ/距離適性・展開耐性・外回しロス・騎手勝率）を自動合成する。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from datetime import date
+from typing import Final
+
+from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.schemas import FeatureEnrichmentSummary, HorseEntry, RunningStyle
+
+_DIST_PATTERN: Final[re.Pattern[str]] = re.compile(r"(\d{3,4})\s*m?")
+
+# 騎手勝率の経験ベイズ縮小推定ハイパーパラメータ（事前平均勝率 7.0%, 擬似試行回数 15戦）
+_JOCKEY_PRIOR_MEAN: Final[float] = 0.07
+_JOCKEY_PRIOR_STRENGTH: Final[float] = 15.0
+
+
+def parse_course_surface_and_bucket(course: str) -> tuple[str, str]:
+    """コース文字列（例: '中山芝2500m', '東京ダ1600m'）から馬場区分と距離帯バケットを抽出する。"""
+    surface = "芝" if "芝" in course else "ダ"
+    match = _DIST_PATTERN.search(course)
+    dist_m = int(match.group(1)) if match else 1800
+    if dist_m <= 1400:
+        bucket = "sprint"
+    elif dist_m <= 1700:
+        bucket = "mile"
+    elif dist_m <= 2100:
+        bucket = "mid"
+    else:
+        bucket = "long"
+    return surface, bucket
+
+
+def _parse_race_id_date(race_id: str) -> date | None:
+    """先頭8桁が YYYYMMDD 形式の正規化 race_id から日付オブジェクトを復元する。"""
+    prefix = race_id.strip()[:8]
+    if len(prefix) != 8 or not prefix.isdigit():
+        return None
+    try:
+        return date(int(prefix[:4]), int(prefix[4:6]), int(prefix[6:8]))
+    except ValueError:
+        return None
+
+
+def _estimate_realized_speed(history_row: dict[str, object]) -> float:
+    """過去走の事前指数と確定着順パーセンタイルから当該走の実績スピード指数を事後更新推定する。"""
+    pre_speed = float(history_row.get("speed_index") or 88.0)
+    pos = int(history_row.get("finish_position") or 8)
+    head_count = max(int(history_row.get("head_count") or 14), pos, 2)
+    percentile = (head_count - pos) / max(head_count - 1, 1)
+    realized = 0.65 * pre_speed + 0.35 * (78.0 + 32.0 * percentile)
+    return min(max(realized, 50.0), 130.0)
+
+
+def _weighted_recent_mean(values: list[float], decay: float = 0.75) -> float:
+    """直近走ほど重みを大きくした指数減衰加重平均を計算する（values[0] が最新走）。"""
+    if not values:
+        return 0.0
+    weights = [decay**idx for idx in range(len(values))]
+    w_sum = sum(weights)
+    return sum(v * w for v, w in zip(values, weights, strict=True)) / max(w_sum, 1e-9)
+
+
+class DuckDBFeatureStore:
+    """DuckDB リポジトリ上の過去確定履歴から26次元特徴量を自動補完する Feature Store。"""
+
+    def __init__(self, repository: RaceDataRepository) -> None:
+        self._repository = repository
+
+    def enrich_entries(
+        self,
+        entries: list[HorseEntry],
+        overwrite_core_stats: bool = False,
+    ) -> tuple[list[HorseEntry], FeatureEnrichmentSummary]:
+        """出走馬リストに対して当該レースより前の過去走・騎手履歴から特徴量を一括自動補完する。
+
+        Args:
+            entries: 補完対象の出走馬リスト（同一 race_id）。
+            overwrite_core_stats: True の場合、出馬表の speed_index / last_3f_avg / running_style も
+                DB過去走実績からの再合成値で上書きする（生 HTML / 最小 CSV 取込時に有効）。
+        """
+        if not entries:
+            return [], FeatureEnrichmentSummary(
+                race_id="",
+                total_runners=0,
+                matched_horses=0,
+                matched_jockeys=0,
+                cold_start_horses=0,
+            )
+
+        race_id = entries[0].race_id
+        target_dt = _parse_race_id_date(race_id)
+        horse_names = [e.horse_name for e in entries]
+        jockey_names = [e.jockey_name for e in entries]
+
+        horse_hist_map = self._repository.fetch_prior_horse_history(
+            horse_names=horse_names,
+            before_race_id=race_id,
+            max_starts_per_horse=8,
+        )
+        jockey_stats_map = self._repository.fetch_prior_jockey_stats(
+            jockey_names=jockey_names,
+            before_race_id=race_id,
+            max_rides=300,
+        )
+
+        enriched_list: list[HorseEntry] = []
+        matched_horses = 0
+        matched_jockeys = 0
+
+        for entry in entries:
+            updates: dict[str, object] = {}
+            target_surface, target_bucket = parse_course_surface_and_bucket(entry.course)
+
+            # 1. 騎手直近勝率の経験ベイズ補完
+            j_stat = jockey_stats_map.get(entry.jockey_name)
+            if j_stat is not None:
+                rides, wins = j_stat
+                matched_jockeys += 1
+                if overwrite_core_stats or abs(entry.jockey_win_rate - _JOCKEY_PRIOR_MEAN) < 1e-6:
+                    eb_wr = (wins + _JOCKEY_PRIOR_MEAN * _JOCKEY_PRIOR_STRENGTH) / (
+                        rides + _JOCKEY_PRIOR_STRENGTH
+                    )
+                    updates["jockey_win_rate"] = round(min(max(eb_wr, 0.0), 1.0), 4)
+
+            # 2. 競走馬の過去走プロファイル補完
+            prior_starts = horse_hist_map.get(entry.horse_name, [])
+            if prior_starts:
+                matched_horses += 1
+                latest = prior_starts[0]
+                recent_5 = prior_starts[:5]
+                realized_figs = [_estimate_realized_speed(r) for r in recent_5]
+
+                is_placeholder_speed = abs(entry.speed_index - 88.0) < 1e-6
+                if overwrite_core_stats or is_placeholder_speed:
+                    updates["speed_index"] = round(_weighted_recent_mean(realized_figs), 2)
+
+                    raw_3fs = [float(r.get("last_3f_avg") or 35.5) for r in recent_5]
+                    updates["last_3f_avg"] = round(
+                        min(max(_weighted_recent_mean(raw_3fs), 31.0), 44.5),
+                        2,
+                    )
+
+                    styles = [str(r.get("running_style") or "stalk") for r in recent_5]
+                    top_style_str = Counter(styles).most_common(1)[0][0]
+                    if top_style_str in ("escape", "lead", "stalk", "closer"):
+                        updates["running_style"] = RunningStyle(top_style_str)
+
+                # 休養日数の自動算出
+                prev_dt = _parse_race_id_date(str(latest.get("race_id") or ""))
+                if target_dt is not None and prev_dt is not None and target_dt >= prev_dt:
+                    rest_days = min(max((target_dt - prev_dt).days, 0), 1500)
+                    if overwrite_core_stats or entry.days_since_last_race == 35:
+                        updates["days_since_last_race"] = rest_days
+                else:
+                    rest_days = entry.days_since_last_race
+
+                # 当日馬体重未発表時の前走馬体重フォールバック
+                if abs(entry.horse_weight - 470.0) < 1e-6 and abs(entry.horse_weight_diff) < 1e-6:
+                    prev_hw = float(latest.get("horse_weight") or 470.0)
+                    if 330.0 <= prev_hw <= 660.0:
+                        updates["horse_weight"] = prev_hw
+
+                # 芝・ダート適性および距離帯適性の算出
+                same_surf_figs = [
+                    _estimate_realized_speed(r) - 90.0
+                    for r in prior_starts
+                    if parse_course_surface_and_bucket(str(r.get("course") or ""))[0]
+                    == target_surface
+                ]
+                if same_surf_figs and (
+                    overwrite_core_stats or abs(entry.surface_aptitude_index) < 1e-6
+                ):
+                    updates["surface_aptitude_index"] = round(
+                        _weighted_recent_mean(same_surf_figs), 3
+                    )
+
+                same_dist_figs = [
+                    _estimate_realized_speed(r) - 90.0
+                    for r in prior_starts
+                    if parse_course_surface_and_bucket(str(r.get("course") or ""))[1]
+                    == target_bucket
+                ]
+                if same_dist_figs and (
+                    overwrite_core_stats or abs(entry.distance_aptitude_index) < 1e-6
+                ):
+                    updates["distance_aptitude_index"] = round(
+                        _weighted_recent_mean(same_dist_figs), 3
+                    )
+
+                # 展開・ラップ・コーナー隊列特徴量の自動引き継ぎ
+                carry_fields = (
+                    "closing_kick_index",
+                    "high_pace_aptitude",
+                    "slow_pace_aptitude",
+                    "corner_gain_index",
+                )
+                for field_name in carry_fields:
+                    curr_val = float(getattr(entry, field_name))
+                    if overwrite_core_stats or abs(curr_val) < 1e-6:
+                        hist_vals = [float(r.get(field_name) or 0.0) for r in recent_5]
+                        updates[field_name] = round(_weighted_recent_mean(hist_vals), 4)
+
+                if overwrite_core_stats or abs(entry.prev_outside_loss) < 1e-6:
+                    updates["prev_outside_loss"] = round(
+                        max(float(latest.get("prev_outside_loss") or 0.0), 0.0),
+                        2,
+                    )
+
+                if not entry.qualitative_note.strip():
+                    prev_pos = latest.get("finish_position")
+                    n_hist = len(prior_starts)
+                    updates["qualitative_note"] = (
+                        f"DB自動補完(過去{n_hist}走 / 前走{prev_pos}着 / 中{rest_days}日)"
+                    )
+
+            enriched_list.append(entry.model_copy(update=updates) if updates else entry)
+
+        summary = FeatureEnrichmentSummary(
+            race_id=race_id,
+            total_runners=len(entries),
+            matched_horses=matched_horses,
+            matched_jockeys=matched_jockeys,
+            cold_start_horses=len(entries) - matched_horses,
+        )
+        return enriched_list, summary
+
+    def enrich_race_in_db(
+        self,
+        race_id: str,
+        overwrite_core_stats: bool = False,
+    ) -> FeatureEnrichmentSummary:
+        """すでに DuckDB に格納されている指定レースの出走馬を過去履歴で補完し上書き保存する。"""
+        entries = self._repository.get_race_entries(race_id)
+        if not entries:
+            raise ValueError(f"指定された race_id の出走データが存在しません: {race_id}")
+        enriched, summary = self.enrich_entries(
+            entries,
+            overwrite_core_stats=overwrite_core_stats,
+        )
+        self._repository.ingest_entries(enriched)
+        return summary

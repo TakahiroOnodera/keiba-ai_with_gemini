@@ -24,6 +24,7 @@ from keiba_ai.backtest.simulator import (
     run_exotic_backtest,
 )
 from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
+from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import RateLimitedHtmlFetcher, parse_shutuba_html_file
@@ -41,6 +42,7 @@ _SUBCOMMANDS = {
     "backtest-exotic",
     "import-kaggle",
     "import-html",
+    "enrich",
     "dutching",
     "feature-importance",
     "serve",
@@ -93,6 +95,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         help="Gemini API を呼び出さずローカル定量EV・連勝式理論確率計算のみを実行する",
+    )
+    predict_parser.add_argument(
+        "--enrich",
+        action="store_true",
+        help="最小CSV取込・DuckDB過去走履歴による26特徴量の自動補完を実行してから推論する",
     )
 
     # train サブコマンド
@@ -314,6 +321,34 @@ def build_parser() -> argparse.ArgumentParser:
         default="202612280611",
         help="登録するレースID",
     )
+    html_parser.add_argument(
+        "--no-enrich",
+        action="store_true",
+        help="DuckDB 過去走 Feature Store による26特徴量の自動補完を無効化する",
+    )
+
+    # enrich サブコマンド
+    enrich_parser = subparsers.add_parser(
+        "enrich",
+        help="最小構成CSVまたは登録済みレースに対し DuckDB 過去走履歴から26特徴量を自動補完する",
+    )
+    enrich_parser.add_argument(
+        "--race-id",
+        type=str,
+        required=True,
+        help="補完対象のレースID（例: 202612280611）",
+    )
+    enrich_parser.add_argument(
+        "--csv",
+        type=Path,
+        default=None,
+        help="事前に取り込む最小構成（race_id,馬番,馬名,オッズ等）の出馬表 CSV パス",
+    )
+    enrich_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="既存のスピード指数・上がり3F・脚質も DB 過去走実績から再合成して上書きする",
+    )
 
     # dutching サブコマンド
     dutch_parser = subparsers.add_parser(
@@ -430,14 +465,35 @@ def run_cli(argv: list[str] | None = None) -> str:
                 entries = fetcher.fetch_and_parse(url=args.url, race_id=args.race_id)
             else:
                 entries = parse_shutuba_html_file(html_path=args.html, race_id=args.race_id)
+
+            matched_horses = 0
+            matched_jockeys = 0
+            if not args.no_enrich:
+                store = DuckDBFeatureStore(repo)
+                entries, enrich_sum = store.enrich_entries(entries)
+                matched_horses = enrich_sum.matched_horses
+                matched_jockeys = enrich_sum.matched_jockeys
+
             ingested = repo.ingest_entries(entries)
             html_summary = {
                 "race_id": args.race_id,
                 "race_name": entries[0].race_name,
                 "course": entries[0].course,
                 "ingested_horses": ingested,
+                "matched_horses": matched_horses,
+                "matched_jockeys": matched_jockeys,
             }
             return json.dumps(html_summary, ensure_ascii=False, indent=2)
+
+        if args.command == "enrich":
+            if args.csv is not None:
+                repo.ingest_csv(args.csv, allow_minimal=True)
+            store = DuckDBFeatureStore(repo)
+            enrich_summary = store.enrich_race_in_db(
+                race_id=args.race_id,
+                overwrite_core_stats=args.overwrite,
+            )
+            return enrich_summary.model_dump_json(indent=2)
 
         if args.command == "predict":
             if args.gemini_model:
@@ -453,7 +509,9 @@ def run_cli(argv: list[str] | None = None) -> str:
                 settings=settings,
             )
             if not args.skip_ingest:
-                pipeline.ingest_csv(args.csv)
+                repo.ingest_csv(args.csv, allow_minimal=bool(args.enrich))
+            if args.enrich:
+                DuckDBFeatureStore(repo).enrich_race_in_db(race_id=args.race_id)
             pred_result = pipeline.run_race(race_id=args.race_id, dry_run=args.dry_run)
             return pred_result.model_dump_json(indent=2)
 
