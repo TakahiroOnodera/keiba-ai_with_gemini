@@ -281,6 +281,21 @@ def _extract_float(text: str, default: float) -> float:
     return float(match.group(0)) if match else default
 
 
+def _clean_trainer_name(raw_text: str) -> str:
+    """厩舎表記（例: '[西]中内田充正', '栗東 池添'）から所属記号を除いた調教師名を返す。"""
+    cleaned = re.sub(r"^(?:\[?[東西地外]\]?|美浦|栗東|地方|海外)[\s・]*", "", raw_text.strip())
+    return re.sub(r"\s+", "", cleaned)
+
+
+def _clean_sex_age(raw_text: str) -> str:
+    """性齢セル文字列（例: '牡 3', '牝4'）から正規化性齢（'牡3' 等）を抽出する。"""
+    m = re.search(r"([牡牝セ騸])\s*(\d{1,2})", raw_text)
+    if not m:
+        return ""
+    sex = "セ" if m.group(1) == "騸" else m.group(1)
+    return f"{sex}{int(m.group(2))}"
+
+
 def parse_shutuba_html(
     html_text: str,
     race_id: str,
@@ -369,6 +384,8 @@ def parse_shutuba_html(
         raw_pos = row_map.get("finish_position", "").strip()
         finish_pos = int(raw_pos) if raw_pos.isdigit() else None
         raw_jockey = re.sub(r"^[▲△☆◇★\s]+", "", row_map.get("jockey_name", "").strip())
+        clean_trainer = _clean_trainer_name(row_map.get("trainer_name", ""))
+        clean_sa = _clean_sex_age(row_map.get("sex_age", ""))
 
         entries.append(
             HorseEntry(
@@ -380,6 +397,8 @@ def parse_shutuba_html(
                 horse_number=int(raw_num),
                 horse_name=row_map.get("horse_name", "").strip(),
                 jockey_name=raw_jockey or "未定",
+                trainer_name=clean_trainer,
+                sex_age=clean_sa,
                 weight_carried=weight_val,
                 odds=odds_val,
                 horse_weight=hw_val,
@@ -586,6 +605,9 @@ def parse_race_result_html(
         odds_val = max(_extract_float(str(rmap.get("odds", "")), 10.0), 1.0)
         weight_val = _extract_float(str(rmap.get("weight_carried", "")), 57.0)
         closing_kick = round(min(max(ref_race_3f - last3f_val, -5.0), 5.0), 3)
+        raw_jockey = re.sub(r"^[▲△☆◇★\s]+", "", str(rmap.get("jockey_name", "")).strip())
+        clean_trainer = _clean_trainer_name(str(rmap.get("trainer_name", "")))
+        clean_sa = _clean_sex_age(str(rmap.get("sex_age", "")))
 
         entries.append(
             HorseEntry(
@@ -596,7 +618,9 @@ def parse_race_result_html(
                 bracket_number=bracket_val,
                 horse_number=num_val,
                 horse_name=str(rmap.get("horse_name", "")).strip(),
-                jockey_name=str(rmap.get("jockey_name", "")).strip() or "不明",
+                jockey_name=raw_jockey or "不明",
+                trainer_name=clean_trainer,
+                sex_age=clean_sa,
                 weight_carried=weight_val,
                 odds=odds_val,
                 horse_weight=hw_val,

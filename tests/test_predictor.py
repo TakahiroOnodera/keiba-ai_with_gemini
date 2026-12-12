@@ -65,7 +65,7 @@ def test_time_split_trainer_and_model_persistence(tmp_path: Path) -> None:
     assert metrics.num_train_races == 6
     assert metrics.num_val_races == 2
     assert 0.0 <= metrics.val_top1_accuracy <= 1.0
-    assert len(FEATURE_NAMES) == 34
+    assert len(FEATURE_NAMES) == 36
     assert len(metrics.feature_importances) == len(FEATURE_NAMES)
     assert sum(item.gain_pct for item in metrics.feature_importances) == pytest.approx(
         100.0, abs=0.2
@@ -193,7 +193,7 @@ def test_class_and_shock_features_extraction() -> None:
         *base_entries[1:],
     ]
     mat = build_feature_matrix(shocked)
-    assert mat.shape[1] == 34
+    assert mat.shape[1] == 36
     idx_jd = FEATURE_NAMES.index("jockey_win_rate_delta")
     idx_dk = FEATURE_NAMES.index("distance_change_km")
     idx_cd = FEATURE_NAMES.index("prev_class_diff")

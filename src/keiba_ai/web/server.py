@@ -35,7 +35,11 @@ from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races
-from keiba_ai.pipeline import HybridKeibaPipeline, execute_live_race_pipeline
+from keiba_ai.pipeline import (
+    HybridKeibaPipeline,
+    execute_live_race_pipeline,
+    scan_live_day_races,
+)
 from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -98,9 +102,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.6.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.7.0</span></h1>
   <div class="sub">
-    当日ワンクリック出馬表+実オッズ取得 × 34次元PIT補完 × 歪みフォーメーション × 自動精算台帳
+    36次元条件付きBenter較正 × 当日高EVスクリーナー × 連勝実オッズ歪み検知 × 自動精算台帳
   </div>
 
   <div class="card controls" style="border-color:rgba(56,189,248,0.45);">
@@ -112,9 +116,28 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     </select>
     <input id="liveRaceInput" type="text"
       placeholder="12桁 race_id (例: 202609050311) または出馬表URL"
-      style="width:240px;">
+      style="width:220px;">
     <button onclick="runLiveRace(true)" class="secondary">出馬表+実オッズ取得 & 定量予想</button>
     <button onclick="runLiveRace(false)">一括取得 & Geminiフル予想</button>
+    <button onclick="runScanDay()" class="secondary"
+      title="選択日の後半特別・メイン戦(9R〜12R)を自動巡回し高EV歪みレースを選別">後半戦(9-12R)高EVスキャン</button>
+    <button onclick="runSettleDay()" class="secondary"
+      title="選択日の確定済み結果・払戻を一括取得し台帳を自動精算">当日結果回収&台帳精算</button>
+  </div>
+
+  <div id="scanCard" class="card" style="display:none;border-color:rgba(16,185,129,0.45);">
+    <h3 style="margin-top:0;">当日お宝・オッズ歪みレース自動スクリーニング結果 (クリックで切替)</h3>
+    <div id="scanSummary" style="font-size:0.85rem;color:var(--muted);margin-bottom:6px;"></div>
+    <table id="scanTable">
+      <thead>
+        <tr>
+          <th>判定</th><th>開催R</th><th>レース名 (コース)</th>
+          <th>最大実EV</th><th>最大歪み</th><th>構造</th>
+          <th>純粋ML1位</th><th>最有力買い目</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
   </div>
 
   <div class="card controls">
@@ -773,6 +796,92 @@ async function runLiveRace(dryRun) {
   }
 }
 
+async function selectScannedRace(normRaceId, siteRaceId) {
+  document.getElementById('liveRaceInput').value = siteRaceId;
+  const sel = document.getElementById('raceSelect');
+  sel.value = normRaceId;
+  await runPredict(true);
+}
+
+async function runScanDay() {
+  const dt = document.getElementById('liveDateInput').value;
+  const scoreMode = document.getElementById('scoreModeSelect').value;
+  const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
+  const st = document.getElementById('statusText');
+  st.textContent = `${dt} の後半戦 (9R〜12R) をレート制限遵守で一括高EVスキャン中...`;
+  try {
+    const res = await fetch('/api/scan-day', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        date: dt,
+        min_race_no: 9,
+        max_race_no: 12,
+        score_mode: scoreMode,
+        total_budget: budget
+      })
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || 'スキャン失敗');
+    const rRes = await fetch('/api/races');
+    const rData = await rRes.json();
+    const sel = document.getElementById('raceSelect');
+    sel.innerHTML = rData.races.map(r =>
+      `<option value="${r.race_id}">` +
+      `${r.race_id} ${r.race_name} (${r.course}/${r.head_count}頭)</option>`
+    ).join('');
+    document.getElementById('scanCard').style.display = 'block';
+    document.getElementById('scanSummary').innerHTML =
+      `対象日: <b>${out.kaisai_date}</b> | スキャン完了: <b>${out.scanned_races}R</b> | ` +
+      `参戦推奨お宝レース: <b class="ev-high">${out.invest_recommended_count}R</b>`;
+    document.querySelector('#scanTable tbody').innerHTML = out.rankings.map(it => {
+      const bCls = it.should_invest ? 'ok' : 'ng';
+      const bTxt = it.should_invest ? '参戦推奨' : '見送り';
+      const evCls = it.playable_max_ev >= 1.05 ? 'ev-high' : '';
+      return `<tr style="cursor:pointer;" ` +
+        `onclick="selectScannedRace('${it.norm_race_id}','${it.site_race_id}')">` +
+        `<td><span class="badge ${bCls}">${bTxt}</span></td>` +
+        `<td><b>${it.venue_name}${it.race_number}R</b></td>` +
+        `<td>${it.race_name} (${it.course}/${it.head_count}頭)</td>` +
+        `<td class="${evCls}">${it.playable_max_ev.toFixed(2)}</td>` +
+        `<td>${it.max_mispricing_ratio.toFixed(2)}x</td>` +
+        `<td>${it.formation_label}</td>` +
+        `<td>#${it.top_pick_horse_number} ${it.top_pick_horse_name}</td>` +
+        `<td>${it.best_ticket_summary}</td></tr>`;
+    }).join('');
+    if (out.rankings.length > 0) {
+      sel.value = out.rankings[0].norm_race_id;
+      await runPredict(true);
+    }
+    st.textContent =
+      `一括スキャン完了: ${out.scanned_races}R中 参戦推奨 ${out.invest_recommended_count}R を抽出`;
+  } catch (e) {
+    st.textContent = '一括スキャンエラー: ' + e.message;
+  }
+}
+
+async function runSettleDay() {
+  const dt = document.getElementById('liveDateInput').value;
+  const st = document.getElementById('statusText');
+  st.textContent = `${dt} の確定レース結果・払戻を一括回収して台帳精算中...`;
+  try {
+    const res = await fetch('/api/crawl-batch', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({start_date: dt, end_date: dt, max_races: 36, interval: 2.0})
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || '結果回収失敗');
+    await fetch('/api/ledger/settle', {method: 'POST'});
+    await loadCrawlStatus();
+    await loadLedger();
+    st.textContent =
+      `当日精算完了: +${out.newly_ingested_races}R (払戻 +${out.ingested_payouts}件) 反映`;
+  } catch (e) {
+    st.textContent = '当日精算エラー: ' + e.message;
+  }
+}
+
 async function runEnrich() {
   const raceId = document.getElementById('raceSelect').value;
   const st = document.getElementById('statusText');
@@ -1060,6 +1169,37 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     live_out.model_dump_json(),
+                )
+
+            if path == "/api/scan-day":
+                jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+                raw_dt = str(payload.get("date", jst_today)).strip() or jst_today
+                min_r = max(1, min(12, int(str(payload.get("min_race_no", 9)))))
+                max_r = max(1, min(12, int(str(payload.get("max_race_no", 12)))))
+                venue_f = str(payload.get("venue_filter", "")).strip()
+                raw_sm = str(payload.get("score_mode", "benter")).strip()
+                sc_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
+                budget = int(str(payload.get("total_budget", 5_000)))
+                inc_exotic = bool(payload.get("include_exotic_odds", True))
+                scan_out = scan_live_day_races(
+                    repository=self.repository,
+                    feature_store=self.feature_store,
+                    pipeline=self.pipeline,
+                    predictor=self.predictor,
+                    settings=self.settings,
+                    fetcher=self.html_fetcher,
+                    kaisai_date=raw_dt,
+                    min_race_no=min_r,
+                    max_race_no=max_r,
+                    venue_filter=venue_f,
+                    score_mode=sc_sm,
+                    total_budget=budget,
+                    include_exotic_odds=inc_exotic,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    scan_out.model_dump_json(),
                 )
 
             if path == "/api/dutching":

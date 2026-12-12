@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 import lightgbm as lgb
@@ -73,6 +74,8 @@ FEATURE_NAMES: tuple[str, ...] = (
     "distance_change_km",
     "prev_class_diff",
     "shortening_front_synergy",
+    "horse_age",
+    "is_female",
 )
 
 FEATURE_LABELS_JA: dict[str, str] = {
@@ -110,7 +113,47 @@ FEATURE_LABELS_JA: dict[str, str] = {
     "distance_change_km": "距離延長・短縮ショック (km)",
     "prev_class_diff": "前走競走格差 (相手緩和/昇級壁)",
     "shortening_front_synergy": "距離短縮×先行押し切りシナジー",
+    "horse_age": "馬齢 (歳・3歳成長/高齢減衰)",
+    "is_female": "牝馬フラグ",
 }
+
+_SEX_AGE_REGEX = re.compile(r"([牡牝セ騸])\s*(\d{1,2})")
+
+
+def _extract_horse_age_and_female(entry: HorseEntry) -> tuple[float, float]:
+    """性齢フィールドまたはメモから (馬齢, 牝馬フラグ) を抽出する。"""
+    src = entry.sex_age or entry.qualitative_note
+    m = _SEX_AGE_REGEX.search(src)
+    if m:
+        sex_ch = m.group(1)
+        age_val = float(min(max(int(m.group(2)), 2), 12))
+        return age_val, (1.0 if sex_ch == "牝" else 0.0)
+
+    rname = entry.race_name
+    if "2歳" in rname or "新馬" in rname:
+        fallback_age = 2.0
+    elif "3歳" in rname and "以上" not in rname and "上" not in rname:
+        fallback_age = 3.0
+    else:
+        fallback_age = 4.0
+    fallback_fem = 1.0 if ("牝" in rname and "牡" not in rname) else 0.0
+    return fallback_age, fallback_fem
+
+
+def compute_race_history_maturity(entries: list[HorseEntry]) -> float:
+    """レース内の過去走履歴保有馬比率 (0.0=全員初出走新馬 〜 1.0=全員経験馬) を算出する。"""
+    if not entries:
+        return 0.0
+    experienced = sum(
+        1
+        for e in entries
+        if abs(e.speed_index - 88.0) > 1e-4
+        or abs(e.surface_aptitude_index) > 1e-4
+        or abs(e.distance_aptitude_index) > 1e-4
+        or "直近" in e.qualitative_note
+        or "過去" in e.qualitative_note
+    )
+    return experienced / len(entries)
 
 
 def _infer_course_tightness(course: str) -> float:
@@ -173,6 +216,7 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
         shortening_synergy = max(0.0, -entry.distance_change_m / 400.0) * (
             1.0 if is_front_runner > 0.5 else 0.3
         )
+        horse_age, is_female = _extract_horse_age_and_female(entry)
 
         rows.append(
             [
@@ -210,6 +254,8 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
                 float(dist_km),
                 float(entry.prev_class_diff),
                 float(shortening_synergy),
+                float(horse_age),
+                float(is_female),
             ]
         )
     return np.asarray(rows, dtype=np.float64)
@@ -291,6 +337,7 @@ def train_lightgbm_binary_model(
     features: np.ndarray,
     labels: np.ndarray,
     num_boost_round: int = 80,
+    sample_weights: np.ndarray | None = None,
 ) -> lgb.Booster:
     """過去レース特徴量と1着フラグ (0/1) から正則化付き LightGBM 二値分類モデルを学習する。"""
     n_samples = int(features.shape[0])
@@ -298,6 +345,7 @@ def train_lightgbm_binary_model(
     train_set = lgb.Dataset(
         features,
         label=labels,
+        weight=sample_weights,
         feature_name=list(FEATURE_NAMES),
     )
     params: dict[str, object] = {
@@ -321,6 +369,7 @@ def train_lightgbm_lambdarank_model(
     relevance_labels: np.ndarray,
     group_sizes: list[int],
     num_boost_round: int = 80,
+    sample_weights: np.ndarray | None = None,
 ) -> lgb.Booster:
     """レース単位のグループ化と着順関連度 (0..5) を用いて LambdaMART ランキングモデルを学習する。"""
     n_samples = int(features.shape[0])
@@ -329,6 +378,7 @@ def train_lightgbm_lambdarank_model(
         features,
         label=np.asarray(relevance_labels, dtype=np.int32),
         group=group_sizes,
+        weight=sample_weights,
         feature_name=list(FEATURE_NAMES),
     )
     params: dict[str, object] = {
@@ -372,9 +422,13 @@ class QuantitativePredictor:
         pure_logit_scale: float = 1.0,
         pure_stern_gamma: float = 1.0,
         val_ratio: float = 0.25,
+        fund_alpha_cold: float | None = None,
+        market_beta_cold: float | None = None,
     ) -> None:
         self._fund_alpha = fund_alpha
         self._market_beta = market_beta
+        self._fund_alpha_cold = fund_alpha if fund_alpha_cold is None else fund_alpha_cold
+        self._market_beta_cold = market_beta if market_beta_cold is None else market_beta_cold
         self._stern_gamma = stern_gamma
         self._binary_weight = binary_weight
         self._rank_weight = rank_weight
@@ -405,6 +459,12 @@ class QuantitativePredictor:
                     calib_data = json.loads(calib_path.read_text(encoding="utf-8"))
                     self._fund_alpha = float(calib_data.get("fund_alpha", fund_alpha))
                     self._market_beta = float(calib_data.get("market_beta", market_beta))
+                    self._fund_alpha_cold = float(
+                        calib_data.get("fund_alpha_cold", self._fund_alpha)
+                    )
+                    self._market_beta_cold = float(
+                        calib_data.get("market_beta_cold", self._market_beta)
+                    )
                     self._stern_gamma = float(calib_data.get("stern_gamma", stern_gamma))
                     if "ensemble_binary_weight" in calib_data:
                         self._binary_weight = float(calib_data["ensemble_binary_weight"])
@@ -459,6 +519,8 @@ class QuantitativePredictor:
             "pure_stern_gamma": round(self._pure_stern_gamma, 4),
             "fund_alpha": round(self._fund_alpha, 4),
             "market_beta": round(self._market_beta, 4),
+            "fund_alpha_cold": round(self._fund_alpha_cold, 4),
+            "market_beta_cold": round(self._market_beta_cold, 4),
             "stern_gamma": round(self._stern_gamma, 4),
             "val_ratio": round(self._val_ratio, 4),
         }
@@ -517,16 +579,18 @@ class QuantitativePredictor:
         mode="pure" の場合は勝率算出から市場オッズを100%遮断し、純粋ML勝率を win_prob とする。
         mode="benter" の場合は純粋ML勝率と市場オッズ暗示確率を Benter ロジット統合する。
         """
-        fund_probs, _ = self.score_fundamental_probs(entries)
         pure_probs, raw_logits = self.score_pure_probs(entries)
 
         if mode == "pure" or self._booster is None:
             win_probs = pure_probs
         else:
             eps = 1e-6
+            maturity = compute_race_history_maturity(entries)
+            eff_alpha = maturity * self._fund_alpha + (1.0 - maturity) * self._fund_alpha_cold
+            eff_beta = maturity * self._market_beta + (1.0 - maturity) * self._market_beta_cold
             inv_odds = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
             market_probs = inv_odds / np.sum(inv_odds)
-            blended_log = self._fund_alpha * np.log(fund_probs + eps) + self._market_beta * np.log(
+            blended_log = eff_alpha * np.log(pure_probs + eps) + eff_beta * np.log(
                 market_probs + eps
             )
             win_probs = softmax_probabilities(blended_log)

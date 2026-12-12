@@ -138,6 +138,9 @@ def format_race_context(
     for entry in sorted(entries, key=lambda e: e.horse_number):
         sc = score_by_num[entry.horse_number]
         jwr_str = f"{entry.jockey_win_rate:.1%}"
+        twr_str = f"{entry.trainer_win_rate:.1%}"
+        sa_lbl = f"{entry.sex_age}, " if entry.sex_age else ""
+        tr_lbl = f", 厩舎:{entry.trainer_name}[{twr_str}]" if entry.trainer_name else ""
         hw_str = f"{entry.horse_weight:.0f}kg[{entry.horse_weight_diff:+.0f}]"
         kick_str = f"{entry.last_3f_avg:.1f}s(対R差:{entry.closing_kick_index:+.2f}s)"
         pace_str = f"{entry.high_pace_aptitude:+.1f}/{entry.slow_pace_aptitude:+.1f}"
@@ -148,7 +151,7 @@ def format_race_context(
         )
         lines.append(
             f"{entry.horse_number}番 {entry.horse_name} "
-            f"(枠:{entry.bracket_number}, 騎手:{entry.jockey_name}[勝率{jwr_str}], "
+            f"({sa_lbl}枠:{entry.bracket_number}, 騎手:{entry.jockey_name}[勝率{jwr_str}]{tr_lbl}, "
             f"斤量:{entry.weight_carried}kg, 馬体重:{hw_str}, "
             f"脚質:{entry.running_style.value}, 休養:{entry.days_since_last_race}日) | "
             f"クラス補正指数:{entry.speed_index:.1f}, 上3F:{kick_str}, "

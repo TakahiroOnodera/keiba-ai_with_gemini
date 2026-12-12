@@ -207,7 +207,7 @@ def test_cli_import_kaggle_train_and_out_of_sample_backtest(
 
     fi_res = json.loads(run_cli(["feature-importance", "--model-file", str(model_path)]))
     assert fi_res["is_trained"] is True
-    assert len(fi_res["features"]) == 34
+    assert len(fi_res["features"]) == 36
 
 
 def test_kaggle_import_with_odds_payout_extraction(
