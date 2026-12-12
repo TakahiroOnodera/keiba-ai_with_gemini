@@ -127,6 +127,14 @@ class HorseEntry(BaseModel):
         le=7.0,
         description="前走競走格コード - 今走競走格コード（正値=格下戦・相手緩和 / 負値=昇級初戦）",
     )
+    trainer_name: str = Field(
+        default="",
+        description="調教師・厩舎名（Point-in-Time 調教師勝率自動算出用）",
+    )
+    sex_age: str = Field(
+        default="",
+        description="性齢表記（例: 牡3 / 牝4 / セ5）",
+    )
 
 
 class ScoredHorse(BaseModel):
@@ -527,6 +535,14 @@ class TrainingMetrics(BaseModel):
         default=1.00,
         description="最尤推定された市場オッズ暗示確率のロジット重み",
     )
+    benter_alpha_cold: float = Field(
+        default=0.15,
+        description="過去走履歴が少ない新馬・未勝利戦向けの条件付き Benter α 重み",
+    )
+    benter_beta_cold: float = Field(
+        default=1.00,
+        description="過去走履歴が少ない新馬・未勝利戦向けの条件付き Benter β 重み",
+    )
     stern_gamma: float = Field(
         default=1.00,
         description="2・3着条件付き確率に対する Stern ガンマ減衰係数の最尤推定値",
@@ -773,3 +789,39 @@ class LiveRacePipelineResponse(BaseModel):
     )
     prediction: HybridPipelineResult = Field(description="ハイブリッド推論結果")
     portfolio: TicketPortfolioSheet = Field(description="JRA 100円単位の推奨購入シート")
+
+
+class DayRaceScanItem(BaseModel):
+    """開催日一括スクリーナーにおける1レース分の期待値・オッズ歪みランキング項目。"""
+
+    site_race_id: str = Field(description="サイト固有12桁レースID")
+    norm_race_id: str = Field(description="時系列正規化レースID")
+    venue_name: str = Field(description="開催競馬場名")
+    race_number: int = Field(ge=1, le=12, description="レース番号")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="正規化コース名")
+    track_condition: str = Field(description="馬場状態")
+    head_count: int = Field(ge=1, description="出走頭数")
+    should_invest: bool = Field(description="参戦推奨ゲート通過フラグ")
+    playable_max_ev: float = Field(ge=0.0, description="買えるオッズ帯の最大期待値")
+    max_mispricing_ratio: float = Field(ge=0.0, description="最大クロスプール実オッズ歪み倍率")
+    race_structure: str = Field(description="自動判定されたレース構造区分")
+    formation_label: str = Field(description="推奨フォーメーション名")
+    top_pick_horse_number: int = Field(ge=1, le=18, description="純粋ML最上位または推奨軸馬番")
+    top_pick_horse_name: str = Field(description="軸馬名")
+    best_ticket_summary: str = Field(description="最有力推奨馬券サマリー")
+    recommended_stake_yen: int = Field(ge=0, description="推奨シートの総配分金額（円）")
+
+
+class DayRaceScanReport(BaseModel):
+    """開催日全対象レースの高期待値・オッズ歪み自動スクリーニング結果。"""
+
+    kaisai_date: str = Field(description="対象開催日 (YYYYMMDD)")
+    score_mode: str = Field(description="適用した推論モード (benter / pure)")
+    scanned_races: int = Field(ge=0, description="正常スキャン完了レース数")
+    skipped_races: int = Field(ge=0, description="障害・中止等でスキップしたレース数")
+    invest_recommended_count: int = Field(ge=0, description="参戦推奨と判定されたお宝レース数")
+    rankings: list[DayRaceScanItem] = Field(
+        default_factory=list,
+        description="参戦推奨・期待値・歪み倍率降順のレースランキング",
+    )

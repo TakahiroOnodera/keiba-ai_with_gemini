@@ -18,9 +18,11 @@ from keiba_ai.schemas import FeatureEnrichmentSummary, HorseEntry, RunningStyle
 
 _DIST_PATTERN: Final[re.Pattern[str]] = re.compile(r"(\d{3,4})\s*m?")
 
-# 騎手勝率の経験ベイズ縮小推定ハイパーパラメータ（事前平均勝率 7.0%, 擬似試行回数 15戦）
+# 騎手・調教師勝率の経験ベイズ縮小推定ハイパーパラメータ
 _JOCKEY_PRIOR_MEAN: Final[float] = 0.07
 _JOCKEY_PRIOR_STRENGTH: Final[float] = 15.0
+_TRAINER_PRIOR_MEAN: Final[float] = 0.07
+_TRAINER_PRIOR_STRENGTH: Final[float] = 20.0
 
 
 def parse_course_distance_m(course: str, default_m: int = 1800) -> int:
@@ -137,6 +139,12 @@ class DuckDBFeatureStore:
             before_race_id=race_id,
             max_rides=300,
         )
+        trainer_names = [e.trainer_name for e in entries if e.trainer_name.strip()]
+        trainer_stats_map = self._repository.fetch_prior_trainer_stats(
+            trainer_names=trainer_names,
+            before_race_id=race_id,
+            max_starts=400,
+        )
 
         enriched_list: list[HorseEntry] = []
         matched_horses = 0
@@ -146,7 +154,7 @@ class DuckDBFeatureStore:
             updates: dict[str, object] = {}
             target_surface, target_bucket = parse_course_surface_and_bucket(entry.course)
 
-            # 1. 騎手直近勝率の経験ベイズ補完
+            # 1. 騎手・調教師直近勝率の経験ベイズ補完
             j_stat = jockey_stats_map.get(entry.jockey_name)
             if j_stat is not None:
                 rides, wins = j_stat
@@ -156,6 +164,21 @@ class DuckDBFeatureStore:
                         rides + _JOCKEY_PRIOR_STRENGTH
                     )
                     updates["jockey_win_rate"] = round(min(max(eb_wr, 0.0), 1.0), 4)
+
+            if entry.trainer_name:
+                t_stat = trainer_stats_map.get(entry.trainer_name)
+                if t_stat is not None:
+                    t_starts, t_wins = t_stat
+                    if (
+                        overwrite_core_stats
+                        or abs(entry.trainer_win_rate - _TRAINER_PRIOR_MEAN) < 1e-6
+                    ):
+                        eb_twr = (t_wins + _TRAINER_PRIOR_MEAN * _TRAINER_PRIOR_STRENGTH) / (
+                            t_starts + _TRAINER_PRIOR_STRENGTH
+                        )
+                        updates["trainer_win_rate"] = round(min(max(eb_twr, 0.0), 1.0), 4)
+                elif overwrite_core_stats:
+                    updates["trainer_win_rate"] = _TRAINER_PRIOR_MEAN
 
             # 2. 競走馬の過去走プロファイル補完
             prior_starts = horse_hist_map.get(entry.horse_name, [])

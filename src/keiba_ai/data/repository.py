@@ -68,6 +68,8 @@ _OPTIONAL_NUMERIC_COLUMNS = (
     "jockey_win_rate_delta",
     "distance_change_m",
     "prev_class_diff",
+    "trainer_name",
+    "sex_age",
 )
 
 # 日本語 CSV カラム名 -> 標準スキーマ名へのエイリアスマップ
@@ -116,6 +118,10 @@ _COLUMN_ALIASES: dict[str, str] = {
     "鞍上強化差": "jockey_win_rate_delta",
     "距離増減": "distance_change_m",
     "前走格差": "prev_class_diff",
+    "調教師": "trainer_name",
+    "調教師名": "trainer_name",
+    "厩舎": "trainer_name",
+    "性齢": "sex_age",
 }
 
 _RUNNING_STYLE_ALIASES: dict[str, str] = {
@@ -157,6 +163,8 @@ _ALL_DB_COLUMNS = (
     "jockey_win_rate_delta",
     "distance_change_m",
     "prev_class_diff",
+    "trainer_name",
+    "sex_age",
 )
 
 
@@ -218,6 +226,8 @@ class RaceDataRepository:
                 jockey_win_rate_delta DOUBLE DEFAULT 0.0,
                 distance_change_m DOUBLE DEFAULT 0.0,
                 prev_class_diff DOUBLE DEFAULT 0.0,
+                trainer_name VARCHAR DEFAULT '',
+                sex_age VARCHAR DEFAULT '',
                 PRIMARY KEY (race_id, horse_number)
             )
             """
@@ -239,6 +249,8 @@ class RaceDataRepository:
             ("jockey_win_rate_delta", "DOUBLE DEFAULT 0.0"),
             ("distance_change_m", "DOUBLE DEFAULT 0.0"),
             ("prev_class_diff", "DOUBLE DEFAULT 0.0"),
+            ("trainer_name", "VARCHAR DEFAULT ''"),
+            ("sex_age", "VARCHAR DEFAULT ''"),
         )
         for col_name, col_def in extra_cols:
             self._conn.execute(
@@ -417,6 +429,8 @@ class RaceDataRepository:
                 e.jockey_win_rate_delta,
                 e.distance_change_m,
                 e.prev_class_diff,
+                e.trainer_name,
+                e.sex_age,
             )
             for e in entries
         ]
@@ -490,6 +504,8 @@ class RaceDataRepository:
             jockey_win_rate_delta=float(row[27] or 0.0),
             distance_change_m=float(row[28] or 0.0),
             prev_class_diff=float(row[29] or 0.0),
+            trainer_name=str(row[30] or "") if len(row) > 30 else "",
+            sex_age=str(row[31] or "") if len(row) > 31 else "",
         )
 
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
@@ -605,6 +621,16 @@ class RaceDataRepository:
                 jwrd_expr = _opt_expr("jockey_win_rate_delta", "DOUBLE", "0.0")
                 dcm_expr = _opt_expr("distance_change_m", "DOUBLE", "0.0")
                 pcd_expr = _opt_expr("prev_class_diff", "DOUBLE", "0.0")
+                trn_expr = (
+                    "COALESCE(CAST(trainer_name AS VARCHAR), '')"
+                    if "trainer_name" in present_cols
+                    else "CAST('' AS VARCHAR)"
+                )
+                sa_expr = (
+                    "COALESCE(CAST(sex_age AS VARCHAR), '')"
+                    if "sex_age" in present_cols
+                    else "CAST('' AS VARCHAR)"
+                )
 
                 cur.execute(
                     f"""
@@ -639,7 +665,9 @@ class RaceDataRepository:
                         {pol_expr} AS prev_outside_loss,
                         {jwrd_expr} AS jockey_win_rate_delta,
                         {dcm_expr} AS distance_change_m,
-                        {pcd_expr} AS prev_class_diff
+                        {pcd_expr} AS prev_class_diff,
+                        {trn_expr} AS trainer_name,
+                        {sa_expr} AS sex_age
                     FROM tmp_raw_csv
                     """  # noqa: S608
                 )
@@ -1002,6 +1030,114 @@ class RaceDataRepository:
                     ).fetchone()
                     if stat_row is not None and int(stat_row[0]) > 0:
                         result_map[raw_q] = (int(stat_row[0]), int(stat_row[1]))
+            finally:
+                cur.close()
+
+        return result_map
+
+    def fetch_prior_trainer_stats(
+        self,
+        trainer_names: list[str],
+        before_race_id: str,
+        max_starts: int = 400,
+    ) -> dict[str, tuple[int, int]]:
+        """指定 race_id より前の調教師ごとの直近出走数と勝利数 (starts, wins) を一括取得する。"""
+        clean_names = sorted(
+            {n.strip() for n in trainer_names if n.strip() and n.strip() not in ("未定", "不明")}
+        )
+        if not clean_names:
+            return {}
+
+        placeholders = ", ".join(["?"] * len(clean_names))
+        params: list[object] = [before_race_id, *clean_names, max_starts]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    f"""
+                    WITH ranked_starts AS (
+                        SELECT
+                            trainer_name,
+                            finish_position,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY trainer_name
+                                ORDER BY race_id DESC, horse_number ASC
+                            ) AS rn
+                        FROM race_entries
+                        WHERE race_id < ?
+                          AND finish_position IS NOT NULL
+                          AND trainer_name != ''
+                          AND trainer_name IN ({placeholders})
+                    )
+                    SELECT
+                        trainer_name,
+                        COUNT(*) AS starts,
+                        SUM(CASE WHEN finish_position = 1 THEN 1 ELSE 0 END) AS wins
+                    FROM ranked_starts
+                    WHERE rn <= ?
+                    GROUP BY trainer_name
+                    """,  # noqa: S608
+                    params,
+                ).fetchall()
+            finally:
+                cur.close()
+
+        result_map = {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+        missing = [n for n in clean_names if n not in result_map]
+        if not missing:
+            return result_map
+
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                for raw_t in missing:
+                    stem = re.sub(r"^(?:\[?[東西地外]\]?|美浦|栗東|地方|海外)[\s・]*", "", raw_t)
+                    stem = re.sub(r"[．.・\s]+", "", stem)
+                    if len(stem) < 2:
+                        continue
+                    norm_expr = (
+                        "REPLACE(REPLACE(REPLACE(trainer_name, '．', ''), '.', ''), '・', '')"
+                    )
+                    cand_row = cur.execute(
+                        f"""
+                        SELECT trainer_name
+                        FROM race_entries
+                        WHERE race_id < ?
+                          AND finish_position IS NOT NULL
+                          AND trainer_name != ''
+                          AND {norm_expr} LIKE ?
+                        GROUP BY trainer_name
+                        ORDER BY MAX(race_id) DESC, COUNT(*) DESC
+                        LIMIT 1
+                        """,  # noqa: S608
+                        [before_race_id, f"{stem}%"],
+                    ).fetchone()
+                    if cand_row is None:
+                        continue
+                    resolved_t = str(cand_row[0])
+                    stat_row = cur.execute(
+                        """
+                        WITH ranked_t AS (
+                            SELECT
+                                finish_position,
+                                ROW_NUMBER() OVER (
+                                    ORDER BY race_id DESC, horse_number ASC
+                                ) AS rn
+                            FROM race_entries
+                            WHERE race_id < ?
+                              AND finish_position IS NOT NULL
+                              AND trainer_name = ?
+                        )
+                        SELECT
+                            COUNT(*) AS starts,
+                            COALESCE(SUM(CASE WHEN finish_position = 1 THEN 1 ELSE 0 END), 0)
+                        FROM ranked_t
+                        WHERE rn <= ?
+                        """,
+                        [before_race_id, resolved_t, max_starts],
+                    ).fetchone()
+                    if stat_row is not None and int(stat_row[0]) > 0:
+                        result_map[raw_t] = (int(stat_row[0]), int(stat_row[1]))
             finally:
                 cur.close()
 

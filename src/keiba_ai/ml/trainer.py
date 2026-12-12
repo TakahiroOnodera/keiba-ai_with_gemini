@@ -13,6 +13,7 @@ from scipy.optimize import minimize, minimize_scalar
 from keiba_ai.ml.predictor import (
     QuantitativePredictor,
     build_feature_matrix,
+    compute_race_history_maturity,
     extract_ensemble_feature_importances,
     finish_position_to_relevance,
     softmax_probabilities,
@@ -126,10 +127,12 @@ def _fit_fundamental_ensemble(
 def _fit_benter_calibration(
     pure_predictor: QuantitativePredictor,
     calib_races: list[list[HorseEntry]],
+    alpha_bounds: tuple[float, float] = (0.10, 1.25),
+    beta_bounds: tuple[float, float] = (0.45, 1.20),
 ) -> tuple[float, float]:
-    """較正分割上でアンサンブル勝率と市場確率の Benter 係数 (alpha, beta) を最尤推定する。"""
+    """較正分割上で温度較正済み純粋ML勝率と市場確率の Benter 係数 (alpha, beta) を最尤推定する。"""
     if len(calib_races) < 5:
-        return 0.20, 1.00
+        return 0.22, 0.92
 
     eps = 1e-6
     race_fund_logs: list[np.ndarray] = []
@@ -137,17 +140,17 @@ def _fit_benter_calibration(
     race_winners: list[np.ndarray] = []
 
     for entries in calib_races:
-        fund_p, _ = pure_predictor.score_fundamental_probs(entries)
+        pure_p, _ = pure_predictor.score_pure_probs(entries)
         inv_o = np.array([1.0 / max(e.odds, 1.01) for e in entries], dtype=np.float64)
         mkt_p = inv_o / np.sum(inv_o)
         win_mask = np.array([1.0 if e.finish_position == 1 else 0.0 for e in entries])
         if np.sum(win_mask) > 0:
-            race_fund_logs.append(np.log(fund_p + eps))
+            race_fund_logs.append(np.log(pure_p + eps))
             race_mkt_logs.append(np.log(mkt_p + eps))
             race_winners.append(win_mask)
 
     if not race_winners:
-        return 0.20, 1.00
+        return 0.22, 0.92
 
     def _neg_log_likelihood(params: np.ndarray) -> float:
         alpha, beta = float(params[0]), float(params[1])
@@ -159,13 +162,13 @@ def _fit_benter_calibration(
 
     res = minimize(
         _neg_log_likelihood,
-        x0=np.array([0.25, 0.95]),
-        bounds=[(0.15, 1.5), (0.70, 1.25)],
+        x0=np.array([0.28, 0.85]),
+        bounds=[alpha_bounds, beta_bounds],
         method="L-BFGS-B",
     )
     if res.success:
         return float(res.x[0]), float(res.x[1])
-    return 0.20, 1.00
+    return 0.22, 0.92
 
 
 def _fit_pure_logit_scale(
@@ -271,10 +274,17 @@ def train_ensemble_predictor_from_races(
     train_x_list: list[np.ndarray] = []
     train_y_bin_list: list[np.ndarray] = []
     train_y_rank_list: list[np.ndarray] = []
+    train_w_list: list[np.ndarray] = []
     group_sizes: list[int] = []
+
+    years_present = [int(rid[:4]) for rid in subtrain_ids if len(rid) >= 4 and rid[:4].isdigit()]
+    max_yr = max(years_present) if years_present else 2026
 
     for rid in subtrain_ids:
         entries = completed_races[rid]
+        n_ent = len(entries)
+        yr_val = int(rid[:4]) if (len(rid) >= 4 and rid[:4].isdigit()) else max_yr
+        recency_w = max(0.35, 0.85 ** max(0, max_yr - yr_val))
         train_x_list.append(build_feature_matrix(entries))
         bin_labels = np.array(
             [1.0 if e.finish_position == 1 else 0.0 for e in entries],
@@ -286,22 +296,26 @@ def train_ensemble_predictor_from_races(
         )
         train_y_bin_list.append(bin_labels)
         train_y_rank_list.append(rank_labels)
-        group_sizes.append(len(entries))
+        train_w_list.append(np.full(n_ent, recency_w, dtype=np.float64))
+        group_sizes.append(n_ent)
 
     train_x = np.vstack(train_x_list)
     train_y_bin = np.concatenate(train_y_bin_list)
     train_y_rank = np.concatenate(train_y_rank_list)
+    train_weights = np.concatenate(train_w_list)
 
     binary_booster = train_lightgbm_binary_model(
         features=train_x,
         labels=train_y_bin,
         num_boost_round=num_boost_round,
+        sample_weights=train_weights,
     )
     rank_booster = train_lightgbm_lambdarank_model(
         features=train_x,
         relevance_labels=train_y_rank,
         group_sizes=group_sizes,
         num_boost_round=num_boost_round,
+        sample_weights=train_weights,
     )
 
     calib_entries_list = [completed_races[rid] for rid in calib_ids]
@@ -342,11 +356,27 @@ def train_ensemble_predictor_from_races(
         score_mode="pure",
     )
 
-    # 第2段階: Benter 条件付きロジット係数 (alpha, beta) の最尤推定
+    # 第2段階: 履歴充実度連動・条件付き Benter 係数 (mature vs cold) の最尤推定
+    mature_calib = [r for r in calib_sources if compute_race_history_maturity(r) >= 0.5]
+    cold_calib = [r for r in calib_sources if compute_race_history_maturity(r) < 0.5]
+
     fund_alpha, market_beta = _fit_benter_calibration(
-        pure_predictor=pure_ens_predictor,
-        calib_races=calib_entries_list,
+        pure_predictor=calibrated_pure_predictor,
+        calib_races=mature_calib if len(mature_calib) >= 15 else calib_sources,
+        alpha_bounds=(0.12, 1.25),
+        beta_bounds=(0.45, 1.15),
     )
+    if len(cold_calib) >= 15:
+        fund_alpha_cold, market_beta_cold = _fit_benter_calibration(
+            pure_predictor=calibrated_pure_predictor,
+            calib_races=cold_calib,
+            alpha_bounds=(0.05, 0.85),
+            beta_bounds=(0.60, 1.25),
+        )
+    else:
+        fund_alpha_cold = round(max(0.08, fund_alpha * 0.45), 5)
+        market_beta_cold = round(min(1.05, market_beta + 0.12), 5)
+
     benter_predictor = QuantitativePredictor(
         booster=binary_booster,
         rank_booster=rank_booster,
@@ -354,6 +384,8 @@ def train_ensemble_predictor_from_races(
         rank_weight=rnk_weight,
         fund_alpha=fund_alpha,
         market_beta=market_beta,
+        fund_alpha_cold=fund_alpha_cold,
+        market_beta_cold=market_beta_cold,
         pure_logit_scale=pure_logit_scale,
     )
 
@@ -367,6 +399,8 @@ def train_ensemble_predictor_from_races(
         rank_weight=rnk_weight,
         fund_alpha=fund_alpha,
         market_beta=market_beta,
+        fund_alpha_cold=fund_alpha_cold,
+        market_beta_cold=market_beta_cold,
         stern_gamma=stern_gamma,
         pure_logit_scale=pure_logit_scale,
         pure_stern_gamma=pure_stern_gamma,
@@ -441,6 +475,8 @@ def train_ensemble_predictor_from_races(
                     "pure_stern_gamma": round(pure_stern_gamma, 5),
                     "fund_alpha": round(fund_alpha, 5),
                     "market_beta": round(market_beta, 5),
+                    "fund_alpha_cold": round(fund_alpha_cold, 5),
+                    "market_beta_cold": round(market_beta_cold, 5),
                     "stern_gamma": round(stern_gamma, 5),
                     "val_ratio": round(val_ratio, 5),
                     "feature_importances": [item.model_dump() for item in importances],
@@ -468,6 +504,8 @@ def train_ensemble_predictor_from_races(
         pure_stern_gamma=round(pure_stern_gamma, 4),
         benter_alpha=round(fund_alpha, 4),
         benter_beta=round(market_beta, 4),
+        benter_alpha_cold=round(fund_alpha_cold, 4),
+        benter_beta_cold=round(market_beta_cold, 4),
         stern_gamma=round(stern_gamma, 4),
         feature_importances=importances,
         model_path=saved_path_str,
