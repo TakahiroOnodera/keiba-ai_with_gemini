@@ -206,7 +206,10 @@ class MarketOddsRecord(BaseModel):
         description="券種（単勝 / 複勝 / 枠連 / 馬連 / ワイド / 馬単 / 三連複 / 三連単）"
     )
     combination: str = Field(description="正規化済み買い目キー（例: '1-4'）")
-    odds: float = Field(gt=1.0, description="実オッズ（範囲表記の場合は保守的下限オッズ）")
+    odds: float = Field(
+        ge=1.0,
+        description="実オッズ（範囲表記は下限値・JRA元返し1.0倍許容）",
+    )
 
 
 class RacePayoutRecord(BaseModel):
@@ -311,7 +314,7 @@ class BetLedgerEntry(BaseModel):
     bet_type: str = Field(description="券種")
     combination: str = Field(description="正規化済み買い目キー")
     stake_yen: int = Field(ge=100, description="記録購入金額（100円単位）")
-    odds_at_bet: float = Field(gt=1.0, description="記録時点のオッズ")
+    odds_at_bet: float = Field(ge=1.0, description="記録時点のオッズ")
     odds_source: str = Field(
         default="estimated", description="オッズ種別 (real / win_real / estimated)"
     )
@@ -379,7 +382,7 @@ class PortfolioTicketItem(BaseModel):
     combination: str = Field(description="正規化済み買い目表記（例: '5' または '3-5'）")
     horse_numbers: list[int] = Field(description="対象馬番リスト")
     hit_prob: float = Field(ge=0.0, le=1.0, description="理論的中確率")
-    estimated_odds: float = Field(gt=1.0, description="単勝実オッズまたは推定市場オッズ")
+    estimated_odds: float = Field(ge=1.0, description="単勝実オッズまたは推定市場オッズ")
     estimated_ev: float = Field(ge=0.0, description="推定期待値 (hit_prob × estimated_odds)")
     stake_yen: int = Field(ge=100, description="JRA 100円単位の推奨購入金額（円）")
     expected_payout_yen: int = Field(ge=100, description="当該買い目的中時の概算払戻金額（円）")

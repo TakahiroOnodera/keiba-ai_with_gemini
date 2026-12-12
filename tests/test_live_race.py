@@ -76,7 +76,7 @@ def test_parse_netkeiba_jra_odds_json_multi_pool_and_lower_bound() -> None:
                         "03": ["---.-", "0", "99"],
                     },
                     "2": {
-                        "01": ["1.4", "1.8", "1"],
+                        "01": ["1.0", "1.8", "1"],
                         "02": ["2.9", "4.4", "4"],
                     },
                     "4": {"0201": ["18.6", "0", "5"]},
@@ -95,6 +95,7 @@ def test_parse_netkeiba_jra_odds_json_multi_pool_and_lower_bound() -> None:
     assert win_map == {1: 3.2, 2: 12.5}
     by_key = {(r.bet_type, r.combination): r.odds for r in recs}
     assert by_key[("単勝", "1")] == 3.2
+    assert by_key[("複勝", "1")] == 1.0  # JRA元返し 1.0倍下限許容
     assert by_key[("複勝", "2")] == 2.9  # 範囲オッズ [2.9, 4.4] の下限値
     assert by_key[("馬連", "1-2")] == 18.6  # 順不同ソート正規化
     assert by_key[("ワイド", "1-2")] == 5.4  # 範囲オッズ [5.4, 6.2] の下限値
