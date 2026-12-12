@@ -4,6 +4,18 @@
 
 ---
 
+## [1.7.0] - 2026-12-12
+
+### 追加・モデル刷新 (Added & 36-Feature Conditional Benter Upgrade)
+- **36次元特徴量拡張（調教師名・性齢 HTML 抽出 & Point-in-Time 調教師勝率算出）(`scraper.py`, `repository.py`, `feature_store.py`, `predictor.py`)**
+  - 出馬表・確定結果 HTML から厩舎（`[西]中内田充正` / `栗東 池添` 等の略称前方一致解決対応）および性齢（`牡3`・`牝4`・`セ5`）を自動抽出し、経験ベイズ `trainer_win_rate` に加えて `horse_age`（3歳成長力・高齢減衰）・`is_female`（牝馬フラグ）を追加した **36次元ドメイン特徴量** へ拡張
+- **履歴充実度連動・条件付き Benter 較正 & 時代減衰サンプル重み学習 (`trainer.py`, `predictor.py`)**
+  - レース内の過去走保有馬比率 `maturity` に応じて古馬・特別戦用の $(\alpha_{\text{mature}}, \beta_{\text{mature}})$ と新馬・未勝利戦用の $(\alpha_{\text{cold}}, \beta_{\text{cold}})$ を分離最尤推定・線形補間し、新馬戦ノイズによる $\alpha$ の下限張り付きを解消。さらに学習年度に応じた指数減衰サンプル重み（Time-Decay Weight）を導入
+- **開催日全レース高期待値・オッズ歪み自動スクリーナー & 当日確定結果一括精算 (`scan-day` CLI, `POST /api/scan-day`, Web Dashboard)**
+  - 指定開催日の対象レース群（後半9R〜12R等）をレート制限遵守で一括巡回し、プレイアブル最大実オッズEV・クロスプール歪み倍率・推奨フォーメーションの降順でお宝レースを自動選別するスクリーナーおよび当日確定結果一括精算ボタンを追加
+
+---
+
 ## [1.6.0] - 2026-12-12
 
 ### 追加・モデル更新 (Added & Full-Year 2026 Retrained)

@@ -7,7 +7,12 @@ from pathlib import Path
 from keiba_ai.config import Settings
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
-from keiba_ai.data.scraper import LiveHtmlFetcherProtocol, fetch_live_jra_race_bundle
+from keiba_ai.data.scraper import (
+    CrawlCircuitBreakerError,
+    LiveHtmlFetcherProtocol,
+    fetch_live_jra_race_bundle,
+    parse_live_day_race_items,
+)
 from keiba_ai.gemini.analyzer import (
     GeminiRaceAnalyzer,
     compute_playable_max_ev,
@@ -16,6 +21,8 @@ from keiba_ai.gemini.analyzer import (
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, generate_top_exotic_candidates
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.schemas import (
+    DayRaceScanItem,
+    DayRaceScanReport,
     HybridPipelineResult,
     InvestmentDecision,
     LiveRacePipelineResponse,
@@ -189,4 +196,124 @@ def execute_live_race_pipeline(
         ingested_market_odds=ingested_odds,
         prediction=prediction,
         portfolio=portfolio,
+    )
+
+
+def scan_live_day_races(
+    repository: RaceDataRepository,
+    feature_store: DuckDBFeatureStore,
+    pipeline: HybridKeibaPipeline,
+    predictor: QuantitativePredictor,
+    settings: Settings,
+    fetcher: LiveHtmlFetcherProtocol,
+    kaisai_date: str,
+    min_race_no: int = 9,
+    max_race_no: int = 12,
+    venue_filter: str = "",
+    score_mode: ScoreMode = "benter",
+    total_budget: int = 5_000,
+    include_exotic_odds: bool = True,
+    day_list_url_template: str = (
+        "https://race.netkeiba.com/top/race_list_sub.html?kaisai_date={kaisai_date}"
+    ),
+) -> DayRaceScanReport:
+    """指定開催日の対象レース群を一括巡回し、実オッズ期待値・歪み倍率降順のランキングを返す。"""
+    kdt = kaisai_date.strip().replace("-", "")
+    list_html = fetcher.fetch_html_text(day_list_url_template.format(kaisai_date=kdt))
+    day_items = parse_live_day_race_items(list_html, kaisai_date=kdt)
+
+    v_clean = venue_filter.strip()
+    targets = [
+        it
+        for it in day_items
+        if min_race_no <= it.race_number <= max_race_no
+        and (not v_clean or v_clean in it.venue_name)
+    ]
+
+    scan_items: list[DayRaceScanItem] = []
+    skipped = 0
+
+    for item in targets:
+        try:
+            resp = execute_live_race_pipeline(
+                repository=repository,
+                feature_store=feature_store,
+                pipeline=pipeline,
+                predictor=predictor,
+                settings=settings,
+                fetcher=fetcher,
+                race_or_url=item.site_race_id,
+                norm_race_id_override=item.norm_race_id,
+                score_mode=score_mode,
+                dry_run=True,
+                total_budget=total_budget,
+                portfolio_mode="formation",
+                include_exotic_odds=include_exotic_odds,
+            )
+        except CrawlCircuitBreakerError:
+            raise
+        except Exception:
+            skipped += 1
+            continue
+
+        pred = resp.prediction
+        sheet = resp.portfolio
+        max_ev = compute_playable_max_ev(pred.scored_horses, pred.top_exotic_candidates)
+        skew_vals = [
+            c.mispricing_ratio for c in pred.top_exotic_candidates if c.mispricing_ratio is not None
+        ]
+        max_skew = max(skew_vals) if skew_vals else 1.0
+
+        pure_top = min(pred.scored_horses, key=lambda h: h.pure_rank)
+        if sheet.items:
+            top_t = max(sheet.items, key=lambda t: t.estimated_ev)
+            src_lbl = "実" if top_t.odds_source == "real" else "推"
+            best_summary = (
+                f"{top_t.bet_type} {top_t.combination} "
+                f"({src_lbl}{top_t.estimated_odds}倍 / EV {top_t.estimated_ev:.2f})"
+            )
+        elif pred.top_exotic_candidates:
+            c0 = pred.top_exotic_candidates[0]
+            nums_s = "-".join(str(n) for n in c0.horse_numbers)
+            o_val = c0.market_odds if c0.market_odds is not None else c0.estimated_market_odds
+            ev_val = c0.expected_value if c0.expected_value is not None else c0.estimated_ev
+            best_summary = f"{c0.bet_type} {nums_s} ({o_val or '-'}倍 / EV {(ev_val or 0.0):.2f})"
+        else:
+            best_summary = "推奨買い目なし"
+
+        scan_items.append(
+            DayRaceScanItem(
+                site_race_id=item.site_race_id,
+                norm_race_id=resp.norm_race_id,
+                venue_name=item.venue_name,
+                race_number=item.race_number,
+                race_name=resp.race_name,
+                course=resp.course,
+                track_condition=resp.track_condition,
+                head_count=resp.ingested_horses,
+                should_invest=pred.decision.should_invest,
+                playable_max_ev=round(max_ev, 4),
+                max_mispricing_ratio=round(max_skew, 3),
+                race_structure=sheet.race_structure,
+                formation_label=sheet.formation_label,
+                top_pick_horse_number=pure_top.horse_number,
+                top_pick_horse_name=pure_top.horse_name,
+                best_ticket_summary=best_summary,
+                recommended_stake_yen=sheet.allocated_total,
+            )
+        )
+
+    ranked = sorted(
+        scan_items,
+        key=lambda x: (x.should_invest, x.playable_max_ev, x.max_mispricing_ratio),
+        reverse=True,
+    )
+    invest_cnt = sum(1 for x in ranked if x.should_invest)
+    return DayRaceScanReport(
+        kaisai_date=kdt,
+        score_mode=score_mode,
+        scanned_races=len(ranked),
+        skipped_races=skipped,
+        invest_recommended_count=invest_cnt,
+        rankings=ranked,
     )

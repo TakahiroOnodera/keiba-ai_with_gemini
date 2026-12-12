@@ -334,5 +334,109 @@ def test_live_race_one_click_api_e2e(tmp_path: Path) -> None:
         saved_entries = repo.get_race_entries("202612120911")
         odds_by_num = {e.horse_number: e.odds for e in saved_entries}
         assert odds_by_num == {1: 2.4, 2: 5.8, 3: 4.2, 4: 9.5}
+
+        # POST /api/scan-day 一括スクリーニングの動作確認
+        sc_code, _, sc_body = app.handle_post(
+            "/api/scan-day",
+            {"date": "2026-12-12", "min_race_no": 9, "max_race_no": 12, "score_mode": "benter"},
+        )
+        assert sc_code == 200
+        sc_data = json.loads(sc_body)
+        assert sc_data["scanned_races"] == 1
+        assert sc_data["rankings"][0]["site_race_id"] == "202609050311"
+        assert sc_data["rankings"][0]["playable_max_ev"] > 0.0
     finally:
         app.close()
+
+
+def test_trainer_pit_enrichment_sex_age_features_and_conditional_benter(tmp_path: Path) -> None:
+    """厩舎名・性齢のHTML抽出、調教師勝率PIT解決、36特徴量、および成熟度連動Benter補間を検証する。"""
+    from keiba_ai.data.feature_store import DuckDBFeatureStore
+    from keiba_ai.data.scraper import parse_shutuba_html
+    from keiba_ai.ml.predictor import (
+        FEATURE_NAMES,
+        QuantitativePredictor,
+        build_feature_matrix,
+        compute_race_history_maturity,
+    )
+
+    html = """
+    <html>
+      <head><title>阪神JF 出馬表 | 2026年12月13日 阪神11R</title></head>
+      <body>
+        <h1 class="RaceName">阪神JF(G1)</h1>
+        <div class="RaceData01">芝右 外1600m / 馬場:良</div>
+        <table>
+          <tr>
+            <th>枠</th><th>馬番</th><th>馬名</th><th>性齢</th>
+            <th>斤量</th><th>騎手</th><th>厩舎</th>
+          </tr>
+          <tr>
+            <td>1</td><td>1</td><td>スターフィリー</td><td>牝2</td>
+            <td>55.0</td><td>川田</td><td>栗東 中内田</td>
+          </tr>
+          <tr>
+            <td>2</td><td>2</td><td>ダートコルト</td><td>牡3</td>
+            <td>56.0</td><td>坂井</td><td>[西]矢作芳人</td>
+          </tr>
+        </table>
+      </body>
+    </html>
+    """
+    entries = parse_shutuba_html(html, race_id="202612130911")
+    assert entries[0].sex_age == "牝2"
+    assert entries[0].trainer_name == "中内田"
+    assert entries[1].sex_age == "牡3"
+    assert entries[1].trainer_name == "矢作芳人"
+
+    mat = build_feature_matrix(entries)
+    idx_age = FEATURE_NAMES.index("horse_age")
+    idx_fem = FEATURE_NAMES.index("is_female")
+    assert float(mat[0, idx_age]) == 2.0
+    assert float(mat[0, idx_fem]) == 1.0
+    assert float(mat[1, idx_age]) == 3.0
+    assert float(mat[1, idx_fem]) == 0.0
+
+    repo = RaceDataRepository(db_path=tmp_path / "trainer_pit.duckdb")
+    try:
+        repo.ingest_entries(
+            [
+                HorseEntry(
+                    race_id=f"2026100{i}0911",
+                    race_name="2歳新馬",
+                    course="阪神芝1600m",
+                    track_condition="良",
+                    horse_number=1,
+                    horse_name=f"過去管理馬{i}",
+                    jockey_name="川田将雅",
+                    trainer_name="中内田充正",
+                    sex_age="牝2",
+                    weight_carried=55.0,
+                    odds=1.8,
+                    last_3f_avg=33.7,
+                    speed_index=97.0,
+                    running_style=RunningStyle.LEAD,
+                    finish_position=1,
+                )
+                for i in range(1, 6)
+            ]
+        )
+        store = DuckDBFeatureStore(repo)
+        enriched, _ = store.enrich_entries(entries, overwrite_core_stats=True)
+        # 5戦5勝 + 事前平均0.07 (強度20) -> (5 + 1.4)/25 = 0.256 > 0.07
+        assert enriched[0].trainer_win_rate > 0.20
+
+        # 全員初出走 (maturity=0.0) と全員経験馬 (maturity=1.0) での条件付き Benter 識別検証
+        assert compute_race_history_maturity(entries) == 0.0
+        exp_entries = [e.model_copy(update={"speed_index": 95.0}) for e in entries]
+        assert compute_race_history_maturity(exp_entries) == 1.0
+
+        pred = QuantitativePredictor(
+            fund_alpha=0.60,
+            market_beta=0.70,
+            fund_alpha_cold=0.10,
+            market_beta_cold=1.00,
+        )
+        assert pred.calibration_params["fund_alpha_cold"] == 0.10
+    finally:
+        repo.close()

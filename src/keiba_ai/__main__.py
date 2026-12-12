@@ -42,7 +42,11 @@ from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races, train_and_evaluate_from_races
-from keiba_ai.pipeline import HybridKeibaPipeline, execute_live_race_pipeline
+from keiba_ai.pipeline import (
+    HybridKeibaPipeline,
+    execute_live_race_pipeline,
+    scan_live_day_races,
+)
 from keiba_ai.schemas import ScoreMode
 from keiba_ai.web.server import DashboardApp, serve_dashboard
 
@@ -60,6 +64,7 @@ _SUBCOMMANDS = {
     "crawl-status",
     "live-races",
     "live-race",
+    "scan-day",
     "ledger-record",
     "ledger-status",
     "enrich",
@@ -574,6 +579,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="学習済み LightGBM モデルファイルパス",
     )
 
+    # scan-day サブコマンド
+    scan_parser = subparsers.add_parser(
+        "scan-day",
+        help="開催日の対象レースを一括スキャンし、高期待値・オッズ歪みレースをランキング抽出する",
+    )
+    scan_parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="対象開催日 (YYYY-MM-DD または YYYYMMDD、省略時は日本時間の本日)",
+    )
+    scan_parser.add_argument("--min-race", type=int, default=9, help="開始レース番号 (1〜12)")
+    scan_parser.add_argument("--max-race", type=int, default=12, help="終了レース番号 (1〜12)")
+    scan_parser.add_argument("--venue", type=str, default="", help="開催場フィルタ（例: 阪神）")
+    scan_parser.add_argument("--budget", type=int, default=5_000, help="想定予算（円）")
+    scan_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter / pure）",
+    )
+    scan_parser.add_argument(
+        "--no-exotic-odds",
+        action="store_true",
+        help="連勝式実オッズ API を省略し単複オッズのみで高速スキャンする",
+    )
+    scan_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.2,
+        help="HTTP リクエスト最小間隔（1.0秒以上）",
+    )
+    scan_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="学習済み LightGBM モデルファイルパス",
+    )
+
     # import-odds サブコマンド
     odds_parser = subparsers.add_parser(
         "import-odds",
@@ -878,6 +922,37 @@ def run_cli(argv: list[str] | None = None) -> str:
                     score_mode=rec_mode,
                 )
             return live_resp.model_dump_json(indent=2)
+
+        if args.command == "scan-day":
+            jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+            kdt = (args.date or jst_today).strip().replace("-", "")
+            fetcher = RateLimitedHtmlFetcher(min_interval_sec=args.interval)
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            analyzer = GeminiRaceAnalyzer(settings=settings)
+            pipeline = HybridKeibaPipeline(
+                repository=repo,
+                predictor=predictor,
+                analyzer=analyzer,
+                settings=settings,
+            )
+            store = DuckDBFeatureStore(repo)
+            sc_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            scan_rep = scan_live_day_races(
+                repository=repo,
+                feature_store=store,
+                pipeline=pipeline,
+                predictor=predictor,
+                settings=settings,
+                fetcher=fetcher,
+                kaisai_date=kdt,
+                min_race_no=max(1, min(12, args.min_race)),
+                max_race_no=max(1, min(12, args.max_race)),
+                venue_filter=args.venue,
+                score_mode=sc_sm,
+                total_budget=args.budget,
+                include_exotic_odds=not bool(args.no_exotic_odds),
+            )
+            return scan_rep.model_dump_json(indent=2)
 
         if args.command == "import-odds":
             if args.odds is not None:
