@@ -20,18 +20,23 @@ from keiba_ai.gemini.analyzer import (
 )
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, generate_top_exotic_candidates
 from keiba_ai.ml.predictor import QuantitativePredictor
+from keiba_ai.review.engine import apply_feedback_to_scored_horses
 from keiba_ai.schemas import (
     DayRaceScanItem,
     DayRaceScanReport,
+    HorseEntry,
     HybridPipelineResult,
     InvestmentDecision,
     LiveRacePipelineResponse,
+    PredictionSnapshotRecord,
+    RaceStrategyReport,
+    ScoredHorse,
     ScoreMode,
 )
 
 
 class HybridKeibaPipeline:
-    """定量スコアと Gemini 定性推論を一貫実行するファサードクラス。"""
+    """定量スコア・過去回顧フィードバック・Gemini 定性推論を一貫実行するファサードクラス。"""
 
     def __init__(
         self,
@@ -49,13 +54,49 @@ class HybridKeibaPipeline:
         """出馬表 CSV を DuckDB リポジトリへ取り込む。"""
         return self._repository.ingest_csv(csv_path)
 
+    def _record_pre_race_snapshot(
+        self,
+        entries: list[HorseEntry],
+        scored_horses: list[ScoredHorse],
+        decision: InvestmentDecision,
+        strategy: RaceStrategyReport | None,
+        score_mode: ScoreMode,
+    ) -> None:
+        if not entries or not scored_horses:
+            return
+        first = entries[0]
+        name_by_num = {e.horse_number: e.horse_name for e in entries}
+        if strategy is not None and strategy.top_pick_horse_number in name_by_num:
+            top_num = strategy.top_pick_horse_number
+        elif is_uniform_dummy_odds(entries):
+            top_num = min(scored_horses, key=lambda s: s.pure_rank).horse_number
+        else:
+            top_num = scored_horses[0].horse_number
+        snap = PredictionSnapshotRecord(
+            race_id=first.race_id,
+            race_name=first.race_name,
+            course=first.course,
+            track_condition=first.track_condition,
+            score_mode=score_mode,
+            should_invest=decision.should_invest,
+            pace_scenario=decision.pace_scenario,
+            top_pick_horse_number=top_num,
+            top_pick_horse_name=name_by_num.get(top_num, ""),
+            scored_horses=scored_horses,
+            strategy=strategy,
+        )
+        is_completed = any(e.finish_position is not None for e in entries)
+        self._repository.save_prediction_snapshot(snap, is_completed_race=is_completed)
+
     def run_race(
         self,
         race_id: str,
         dry_run: bool = False,
         score_mode: ScoreMode = "benter",
+        enable_feedback_ev: bool | None = None,
+        record_snapshot: bool = True,
     ) -> HybridPipelineResult:
-        """指定レースの定量スコアリング・参戦判定・買い目構築を実行する。
+        """指定レースの定量スコアリング・回顧FB反映・参戦判定・買い目構築を実行する。
 
         dry_run=True の場合は Gemini API を呼び出さず、ローカル定量EV評価のみを実行する。
         score_mode="pure" の場合は市場オッズを一切参照しない純粋MLアンサンブル勝率を使用する。
@@ -64,7 +105,25 @@ class HybridKeibaPipeline:
         if not entries:
             raise ValueError(f"指定された race_id の出走データが存在しません: {race_id}")
 
-        scored_horses = self._predictor.score_race(entries, mode=score_mode)
+        base_scored = self._predictor.score_race(entries, mode=score_mode)
+        eff_fb_ev = (
+            self._settings.enable_feedback_ev_adjustment
+            if enable_feedback_ev is None
+            else enable_feedback_ev
+        )
+        scored_horses, feedback_bundle = apply_feedback_to_scored_horses(
+            repository=self._repository,
+            entries=entries,
+            scored_horses=base_scored,
+            enable_ev_adjustment=eff_fb_ev,
+            max_logit_delta=self._settings.max_feedback_logit_delta,
+        )
+        active_fb = (
+            feedback_bundle
+            if (feedback_bundle.matched_horse_signals or feedback_bundle.course_lessons)
+            else None
+        )
+
         market_odds_map = self._repository.get_race_market_odds_map(race_id)
         exotic_candidates = generate_top_exotic_candidates(
             scored_horses=scored_horses,
@@ -86,6 +145,14 @@ class HybridKeibaPipeline:
                 pace_scenario="dry_run",
                 skip_reason=None if passes_ev else "ドライラン: プレイアブル最大期待値が閾値未満",
             )
+            if record_snapshot:
+                self._record_pre_race_snapshot(
+                    entries=entries,
+                    scored_horses=scored_horses,
+                    decision=decision,
+                    strategy=None,
+                    score_mode=score_mode,
+                )
             return HybridPipelineResult(
                 race_id=race_id,
                 race_name=race_name,
@@ -94,6 +161,7 @@ class HybridKeibaPipeline:
                 top_exotic_candidates=exotic_candidates,
                 decision=decision,
                 strategy=None,
+                applied_feedback=active_fb,
             )
 
         decision = self._analyzer.evaluate_investment_gate(
@@ -101,8 +169,17 @@ class HybridKeibaPipeline:
             scored_horses,
             exotic_candidates=exotic_candidates,
             score_mode=score_mode,
+            feedback_bundle=active_fb,
         )
         if not decision.should_invest:
+            if record_snapshot:
+                self._record_pre_race_snapshot(
+                    entries=entries,
+                    scored_horses=scored_horses,
+                    decision=decision,
+                    strategy=None,
+                    score_mode=score_mode,
+                )
             return HybridPipelineResult(
                 race_id=race_id,
                 race_name=race_name,
@@ -111,6 +188,7 @@ class HybridKeibaPipeline:
                 top_exotic_candidates=exotic_candidates,
                 decision=decision,
                 strategy=None,
+                applied_feedback=active_fb,
             )
 
         strategy = self._analyzer.synthesize_race_strategy(
@@ -119,7 +197,16 @@ class HybridKeibaPipeline:
             decision,
             exotic_candidates=exotic_candidates,
             score_mode=score_mode,
+            feedback_bundle=active_fb,
         )
+        if record_snapshot:
+            self._record_pre_race_snapshot(
+                entries=entries,
+                scored_horses=scored_horses,
+                decision=decision,
+                strategy=strategy,
+                score_mode=score_mode,
+            )
         return HybridPipelineResult(
             race_id=race_id,
             race_name=race_name,
@@ -129,6 +216,7 @@ class HybridKeibaPipeline:
             decision=decision,
             strategy=strategy,
             used_model=self._analyzer.last_used_model,
+            applied_feedback=active_fb,
         )
 
 
@@ -147,6 +235,7 @@ def execute_live_race_pipeline(
     portfolio_mode: str = "formation",
     max_tickets: int = 5,
     include_exotic_odds: bool = True,
+    enable_feedback_ev: bool | None = None,
 ) -> LiveRacePipelineResponse:
     """当日出馬表+実オッズ取得 -> 34特徴量補完 -> 歪み推論 -> 100円シート生成を一括実行する。"""
     bundle = fetch_live_jra_race_bundle(
@@ -166,6 +255,7 @@ def execute_live_race_pipeline(
         race_id=bundle.norm_race_id,
         dry_run=dry_run,
         score_mode=score_mode,
+        enable_feedback_ev=enable_feedback_ev,
     )
     eff_mode = (
         "gemini"
@@ -263,6 +353,7 @@ def scan_live_day_races(
             c.mispricing_ratio for c in pred.top_exotic_candidates if c.mispricing_ratio is not None
         ]
         max_skew = max(skew_vals) if skew_vals else 1.0
+        watch_cnt = sum(1 for h in pred.scored_horses if h.feedback_signal == "next_out_value")
 
         pure_top = min(pred.scored_horses, key=lambda h: h.pure_rank)
         if sheet.items:
@@ -300,6 +391,7 @@ def scan_live_day_races(
                 top_pick_horse_name=pure_top.horse_name,
                 best_ticket_summary=best_summary,
                 recommended_stake_yen=sheet.allocated_total,
+                feedback_watch_count=watch_cnt,
             )
         )
 

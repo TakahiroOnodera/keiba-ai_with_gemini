@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-**36次元ドメイン特徴量（競走格クラス補正指数・調教師/騎手PIT勝率・馬齢/牝馬・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **時代減衰重み付き LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ 履歴充実度連動・条件付き Benter 市場統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**当日全レース高EV歪みスクリーナー (`scan-day`) & 連勝式実オッズ歪み検知 & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.7.0`）。
+**36次元ドメイン特徴量（競走格クラス補正指数・調教師/騎手PIT勝率・馬齢/牝馬・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **時代減衰重み付き LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ 履歴充実度連動・条件付き Benter 市場統合）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**当日全レース高EV歪みスクリーナー (`scan-day`) & 連勝式実オッズ歪み検知 & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**・**2段階 AI 自動レース回顧 & ゼロリーク次走反省フィードバック閉ループ**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.8.0`）。
 
 ## アーキテクチャ概要
 
@@ -15,11 +15,12 @@
    - **Stern × 展開連動モンテカルロ連勝式テンソルエンジン & 混戦度別フォーメーション配分 (`exotic.py`)**: 解析的 Stern テンソルと潜在ペース乱数による 5,000 回モンテカルロ模擬レースを統合し、ハイペース崩壊時の差し・追込セット台頭（展開共分散）を捕捉。さらに勝率シャノン・エントロピー（混戦度）と純粋ML市場乖離から「1強・軸固定流し」「穴妙味・複勝&ワイド狙撃」「大混戦・ワイド&馬連BOX」を自動分岐し、JRA 100円単位の購入シートを算出
 3. **単勝・複合馬券・ウォークフォワード時系列バックテスト層 (`src/keiba_ai/backtest/`)**
    - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）、複合馬券マルチチケット・バックテスト（`run_exotic_backtest`）、および複数期間にわたり学習ウィンドウを段階拡大して未知期間の安定性を検証する **Expanding-Window ウォークフォワード検証（`run_walk_forward_backtest`）** を実装
-4. **定性推論・意思決定層 (`src/keiba_ai/gemini/`)**
+4. **定性推論・意思決定層 & 2段階 AI 自動回顧・反省フィードバック層 (`src/keiba_ai/gemini/`, `src/keiba_ai/review/`)**
    - **参戦判定ゲート (`gemini-decision-1` / Decisions API `v1beta`)**: 0出力トークンで参戦推奨確率（`noul`）と想定ペース（`choice`）を較正判定。超人気薄外れ値の単勝ノイズを除外する **Playable EV フィルタ（`odds <= 40.0` かつ `win_prob >= 4%`）** と組み合わせ、期待値の薄いレースを自動見送り（「ケン」判定）
    - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動サニタイズ & フェイルオーバー)**: 30次元特徴量・単勝EV・Stern 補正合成EVを入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替。幻覚馬番の自動サニタイズと配分比率100%正規化バリデータを備えた推奨買い目を生成
+   - **2段階 AI 自動レース回顧 & ゼロリーク次走フィードバックループ (`review/engine.py`)**: 事前予想スナップショット（`prediction_snapshots`）と確定実績テレメトリ（前後半ペース差・3〜4角外回しロス・上がり優位度・枠順/脚質バイアス）を結果取込時に即時突合し、APIコスト0で敗因分類・**次走妙味馬 (`next_out_value`)**・**次走過剰人気警戒馬 (`overbet_trap`)** を抽出。実戦台帳登録レースでは自動で Gemini Interactions API 深掘り回顧とコース別反省ルール（`course_lesson`）へ昇格し、次回出走時（`source_race_id < target_race_id`・2走以内）の Gemini プロンプト自動注入と上限付き微小EV補正（ON/OFF可）へ循環反映
 5. **ローカル Web クオンツダッシュボード & 実戦自動精算ベット台帳 (`src/keiba_ai/web/`, `bet_ledger`)**
-   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/portfolio`, `/api/market-odds`, `/api/ledger`, `/api/ledger/record`, `/api/walk-forward`, `/api/crawl-status`, `/api/crawl-batch` 等）により、**連勝式実オッズ入力による券種間歪み狙撃**・**総予算からの JRA 100円単位購入シート自動配分**・**ワンクリック台帳記録 & レース結果取込時の自動払戻精算（エクイティカーブ描画）** をブラウザ上で一括運用可能
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/portfolio`, `/api/market-odds`, `/api/ledger`, `/api/reviews`, `/api/review-race`, `/api/walk-forward`, `/api/crawl-status`, `/api/crawl-batch` 等）により、**連勝式実オッズ入力による券種間歪み狙撃**・**総予算からの JRA 100円単位購入シート自動配分**・**ワンクリック台帳記録 & レース結果取込時の自動払戻精算・自動回顧** をブラウザ上で一括運用可能
 
 ## 大規模 JRA 実データ・ウォークフォワード検証実績 (`v1.0.0`)
 
@@ -49,15 +50,15 @@ keiba-ai_with_gemini/
 │   └── sample_race_result.html           # 確定レース結果・払戻金 HTML インポート検証用サンプル
 ├── pyproject.toml                        # パッケージ依存関係・CLI エントリ・Ruff(S)・Mypy・Pytest 設定
 ├── src/keiba_ai/
-│   ├── __main__.py                       # 統合 CLI (keiba-ai: predict / train / backtest / backtest-exotic / walk-forward / import-kaggle / import-html / import-result-html / enrich / dutching / feature-importance / serve)
+│   ├── __main__.py                       # 統合 CLI (keiba-ai: predict / train / backtest / backtest-exotic / walk-forward / import-kaggle / import-html / import-result-html / review-race / review-status / enrich / dutching / feature-importance / serve)
 │   ├── config.py                         # 環境変数ローダー（SecretStr による API キー保護）
 │   ├── schemas.py                        # Pydantic v2 ドメインモデル定義（配分比率100%自動正規化）
-│   ├── pipeline.py                       # ハイブリッド推論オーケストレーター
+│   ├── pipeline.py                       # ハイブリッド推論オーケストレーター（回顧FB反映 & 事前スナップショット保存）
 │   ├── data/
 │   │   ├── crawler.py                    # 2021年8月〜現在 JRA過去全レース再開対応・レート制限クローラー
 │   │   ├── feature_store.py              # DuckDB ポイント・イン・タイム特徴量自動補完ストア
 │   │   ├── kaggle_importer.py            # Kaggle JRA 4テーブル統合（結果・払戻・ラップ・通過順）ETL
-│   │   ├── repository.py                 # DuckDB 出走表・払戻・テレメトリ・チェックポイントリポジトリ
+│   │   ├── repository.py                 # DuckDB 出走表・払戻・テレメトリ・回顧・チェックポイントリポジトリ
 │   │   └── scraper.py                    # 出馬表 & 全券種払戻・ラップ・隊列 HTML パーサー
 │   ├── ml/
 │   │   ├── predictor.py                  # 30次元展開・開催場統合特徴量生成・アンサンブル推論器
@@ -66,9 +67,10 @@ keiba-ai_with_gemini/
 │   ├── backtest/
 │   │   ├── simulator.py                  # 単勝 & 公式払戻マルチ券種 ROI バックテスター
 │   │   └── walk_forward.py               # Expanding-Window ウォークフォワード時系列検証
+│   ├── review/engine.py                  # 2段階AI自動回顧（定量テレメトリ突合 + Gemini深掘り）& 次走FB注入エンジン
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (45 tests)
+└── tests/                                # ユニット・統合テストスイート (48 tests)
 ```
 
 ## セットアップ手順

@@ -40,6 +40,7 @@ from keiba_ai.pipeline import (
     execute_live_race_pipeline,
     scan_live_day_races,
 )
+from keiba_ai.review.engine import run_race_review
 from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -102,9 +103,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.7.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.8.0</span></h1>
   <div class="sub">
-    36次元条件付きBenter較正 × 当日高EVスクリーナー × 連勝実オッズ歪み検知 × 自動精算台帳
+    36次元条件付きBenter較正 × 当日高EVスクリーナー × 連勝実オッズ歪み検知 × AI自動回顧&反省ループ
   </div>
 
   <div class="card controls" style="border-color:rgba(56,189,248,0.45);">
@@ -122,7 +123,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <button onclick="runScanDay()" class="secondary"
       title="選択日の後半特別・メイン戦(9R〜12R)を自動巡回し高EV歪みレースを選別">後半戦(9-12R)高EVスキャン</button>
     <button onclick="runSettleDay()" class="secondary"
-      title="選択日の確定済み結果・払戻を一括取得し台帳を自動精算">当日結果回収&台帳精算</button>
+      title="選択日の確定済み結果・払戻を一括取得し台帳精算と自動回顧を実行">当日結果回収&自動回顧</button>
   </div>
 
   <div id="scanCard" class="card" style="display:none;border-color:rgba(16,185,129,0.45);">
@@ -148,9 +149,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
         <option value="pure">Pure ML 完全オッズ非参照 (純粋実力・穴馬発掘)</option>
       </select>
     </label>
+    <label style="font-size:0.84rem;" title="過去回顧シグナルによる上限付き微小勝率・EV補正">
+      <input id="fbEvToggle" type="checkbox" checked onchange="runPredict(true)"> 回顧FB微小EV補正
+    </label>
     <button onclick="runPredict(true)" class="secondary">高速定量分析 (Dry-Run)</button>
-    <button onclick="runEnrich()" class="secondary">DB履歴30特徴量自動補完</button>
+    <button onclick="runEnrich()" class="secondary">DB履歴特徴量自動補完</button>
     <button onclick="runPredict(false)">Gemini フル推論実行</button>
+    <button onclick="runRaceReview(true)" class="secondary"
+      title="選択中の確定レースをAPIコスト0で定量回顧・次走タグ抽出">定量自動回顧</button>
+    <button onclick="runRaceReview(false)"
+      title="Gemini Interactions APIで敗因と反省ルールを深掘り生成">Gemini深掘り回顧</button>
     <span id="statusText" style="color:var(--muted);font-size:0.85rem;"></span>
   </div>
 
@@ -200,12 +208,12 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">単勝定量スコア・オッズ非参照純粋ML評価 vs 市場乖離シグナル</h3>
+        <h3 style="margin-top:0;">単勝定量スコア・純粋ML評価 vs 市場乖離 & 回顧次走シグナル</h3>
         <table id="horseTable">
           <thead>
             <tr>
               <th>馬番</th><th>馬名</th><th>単勝(人気)</th>
-              <th>純粋ML勝率(順位)</th><th>市場乖離シグナル</th>
+              <th>純粋ML勝率(順位)</th><th>市場乖離 / 回顧FB</th>
               <th>適用勝率</th><th>期待値 EV</th>
             </tr>
           </thead>
@@ -238,6 +246,11 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card">
         <h3 style="margin-top:0;">実戦ベット台帳 & 自動精算スコアボード</h3>
         <div id="ledgerBox" style="font-size:0.85rem;">読込中...</div>
+      </div>
+
+      <div class="card" style="border-color:rgba(16,185,129,0.45);">
+        <h3 style="margin-top:0;">AI自動回顧 & 次走反省ループ (敗因診断・次走特注馬)</h3>
+        <div id="reviewBox" style="font-size:0.84rem;">読込中...</div>
       </div>
 
       <div class="card">
@@ -577,6 +590,76 @@ async function init() {
   await loadWalkForward();
   await loadCrawlStatus();
   await loadLedger();
+  await loadReviews();
+}
+
+async function loadReviews() {
+  try {
+    const res = await fetch('/api/reviews?limit=6');
+    const rv = await res.json();
+    if (!rv.total_reviewed_races) {
+      document.getElementById('reviewBox').innerHTML =
+        '<span style="color:var(--muted);">確定レース取込時に自動回顧が実行され、' +
+        '敗因診断・コース教訓・次走特注馬が蓄積されます。</span>';
+      return;
+    }
+    const cats = Object.entries(rv.failure_breakdown || {})
+      .map(([k, v]) => `${k}:${v}`).join(' / ');
+    const sigRows = (rv.recent_value_signals || []).slice(0, 5).map(s => {
+      const tags = (s.tags || []).join('・');
+      return `<tr><td><b>${s.horse_name}</b></td>` +
+        `<td>${s.source_race_id.slice(4)} (${s.finish_position}着)</td>` +
+        `<td><span class="badge ok">${tags || '次走妙味'}</span></td></tr>`;
+    }).join('');
+    const revItems = (rv.recent_reviews || []).slice(0, 3).map(r => {
+      const mTag = r.review_mode === 'gemini'
+        ? '<span class="badge ok">Gemini</span>'
+        : '<span class="badge">定量</span>';
+      const lessonHtml = r.course_lesson
+        ? `<div style="color:var(--accent);font-size:0.78rem;">教訓: ${r.course_lesson}</div>`
+        : '';
+      return `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border);">` +
+        `${mTag} <b>${r.race_name}</b> (${r.course}) [${r.failure_category}]<br>` +
+        `<span style="color:var(--muted);font-size:0.8rem;">${r.executive_summary}</span>` +
+        lessonHtml + `</div>`;
+    }).join('');
+    const sigTable = sigRows
+      ? `<table><thead><tr><th>次走特注馬</th><th>抽出R</th><th>要因</th></tr></thead>` +
+        `<tbody>${sigRows}</tbody></table>`
+      : '';
+    const catHtml = cats
+      ? `<div style="font-size:0.77rem;color:var(--muted);margin-top:3px;">${cats}</div>`
+      : '';
+    document.getElementById('reviewBox').innerHTML =
+      `回顧済: <b>${rv.total_reviewed_races}R</b> (Gemini深掘り: ${rv.gemini_reviewed_races}R) / ` +
+      `次走妙味: <b class="ev-high">${rv.active_value_horse_signals}頭</b> ` +
+      `(警戒: ${rv.active_trap_horse_signals}頭)` +
+      catHtml +
+      sigTable + revItems;
+  } catch (e) {
+    document.getElementById('reviewBox').textContent = '回顧読込エラー: ' + e.message;
+  }
+}
+
+async function runRaceReview(dryRun) {
+  const raceId = document.getElementById('raceSelect').value;
+  if (!raceId) return;
+  const st = document.getElementById('statusText');
+  st.textContent = dryRun ? '定量自動回顧を実行中...' : 'Gemini 深掘り回顧を実行中...';
+  try {
+    const res = await fetch('/api/review-race', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({race_id: raceId, dry_run: dryRun})
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || '回顧エラー');
+    await loadReviews();
+    st.textContent = `回顧完了 (${out.review_mode}): ${out.failure_category} / ` +
+      `次走シグナル ${out.horse_signals.length}頭抽出`;
+  } catch (e) {
+    st.textContent = '回顧エラー: ' + e.message;
+  }
 }
 
 async function loadCrawlStatus() {
@@ -611,6 +694,7 @@ async function runCrawlBatch() {
     if (!res.ok) throw new Error(out.error || 'Crawl Error');
     await loadCrawlStatus();
     await loadLedger();
+    await loadReviews();
     st.textContent = `取得完了: 新規+${out.newly_ingested_races}R ` +
       `(払戻+${out.ingested_payouts}件 / 済スキップ${out.skipped_already_done}R)`;
   } catch (e) {
@@ -641,13 +725,19 @@ async function runRebuildFeatures() {
 async function runPredict(dryRun) {
   const raceId = document.getElementById('raceSelect').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
+  const fbEv = document.getElementById('fbEvToggle').checked;
   const st = document.getElementById('statusText');
   st.textContent = dryRun ? '定量計算中...' : 'Gemini API 推論中...';
   try {
     const res = await fetch('/api/predict', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({race_id: raceId, dry_run: dryRun, score_mode: scoreMode})
+      body: JSON.stringify({
+        race_id: raceId,
+        dry_run: dryRun,
+        score_mode: scoreMode,
+        enable_feedback_ev: fbEv
+      })
     });
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || 'API Error');
@@ -664,6 +754,13 @@ async function runPredict(dryRun) {
         divHtml = `<span class="badge ok">穴妙味 +${div}</span>`;
       } else if (div <= -2) {
         divHtml = `<span class="badge ng">過剰人気 ${div}</span>`;
+      }
+      if (h.feedback_signal === 'next_out_value') {
+        const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
+        divHtml += ` <span class="badge ok" title="${tip}">★次走特注</span>`;
+      } else if (h.feedback_signal === 'overbet_trap') {
+        const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
+        divHtml += ` <span class="badge ng" title="${tip}">⚠恵まれ警戒</span>`;
       }
       const pProb = ((h.pure_win_prob ?? h.win_prob) * 100).toFixed(1);
       const pRank = h.pure_rank ?? '-';
@@ -697,6 +794,15 @@ async function runPredict(dryRun) {
     let html = `<p><span class="badge ${d.should_invest ? 'ok' : 'ng'}">` +
       `${d.should_invest ? '参戦推奨' : '見送り (ケン)'}</span> ` +
       `参戦確率: ${(d.invest_probability*100).toFixed(1)}% / ペース: ${d.pace_scenario}</p>`;
+    if (out.applied_feedback) {
+      const fb = out.applied_feedback;
+      const sigCnt = (fb.matched_horse_signals || []).length;
+      const lesCnt = (fb.course_lessons || []).length;
+      html += `<div style="font-size:0.8rem;color:var(--accent);margin-bottom:8px;">` +
+        `自動回顧FB注入済: 出走馬シグナル ${sigCnt}件 / 同コース反省教訓 ${lesCnt}件` +
+        (fb.applied_ev_adjustment ? ' (微小EV補正ON)' : ' (プロンプト注入のみ)') +
+        `</div>`;
+    }
     if (out.strategy) {
       const s = out.strategy;
       const mName = out.used_model || 'Gemini';
@@ -757,6 +863,7 @@ async function runLiveRace(dryRun) {
   );
   if (!target) return;
   const scoreMode = document.getElementById('scoreModeSelect').value;
+  const fbEv = document.getElementById('fbEvToggle').checked;
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
   const pMode = document.getElementById('allocModeSelect').value;
   const maxT = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
@@ -772,7 +879,8 @@ async function runLiveRace(dryRun) {
         dry_run: dryRun,
         total_budget: budget,
         portfolio_mode: pMode,
-        max_tickets: maxT
+        max_tickets: maxT,
+        enable_feedback_ev: fbEv
       })
     });
     const out = await res.json();
@@ -838,9 +946,12 @@ async function runScanDay() {
       const bCls = it.should_invest ? 'ok' : 'ng';
       const bTxt = it.should_invest ? '参戦推奨' : '見送り';
       const evCls = it.playable_max_ev >= 1.05 ? 'ev-high' : '';
+      const wBadge = (it.feedback_watch_count || 0) > 0
+        ? ` <span class="badge ok">★特注${it.feedback_watch_count}</span>`
+        : '';
       return `<tr style="cursor:pointer;" ` +
         `onclick="selectScannedRace('${it.norm_race_id}','${it.site_race_id}')">` +
-        `<td><span class="badge ${bCls}">${bTxt}</span></td>` +
+        `<td><span class="badge ${bCls}">${bTxt}</span>${wBadge}</td>` +
         `<td><b>${it.venue_name}${it.race_number}R</b></td>` +
         `<td>${it.race_name} (${it.course}/${it.head_count}頭)</td>` +
         `<td class="${evCls}">${it.playable_max_ev.toFixed(2)}</td>` +
@@ -863,7 +974,7 @@ async function runScanDay() {
 async function runSettleDay() {
   const dt = document.getElementById('liveDateInput').value;
   const st = document.getElementById('statusText');
-  st.textContent = `${dt} の確定レース結果・払戻を一括回収して台帳精算中...`;
+  st.textContent = `${dt} の確定レース結果・払戻を一括回収して台帳精算・自動回顧中...`;
   try {
     const res = await fetch('/api/crawl-batch', {
       method: 'POST',
@@ -875,8 +986,9 @@ async function runSettleDay() {
     await fetch('/api/ledger/settle', {method: 'POST'});
     await loadCrawlStatus();
     await loadLedger();
+    await loadReviews();
     st.textContent =
-      `当日精算完了: +${out.newly_ingested_races}R (払戻 +${out.ingested_payouts}件) 反映`;
+      `当日精算・回顧完了: +${out.newly_ingested_races}R (払戻 +${out.ingested_payouts}件) 反映`;
   } catch (e) {
     st.textContent = '当日精算エラー: ' + e.message;
   }
@@ -1112,6 +1224,25 @@ class DashboardApp:
                 ledger_sum.model_dump_json(),
             )
 
+        if path == "/api/reviews":
+            target_rid = query.get("race_id", [""])[0].strip()
+            if target_rid:
+                rev_one = self.repository.get_race_review(target_rid)
+                body_one = (
+                    rev_one.model_dump_json()
+                    if rev_one is not None
+                    else json.dumps({"review": None}, ensure_ascii=False)
+                )
+                return int(HTTPStatus.OK), "application/json; charset=utf-8", body_one
+            raw_lim = query.get("limit", ["10"])[0]
+            lim = max(1, min(100, int(raw_lim)))
+            rev_sum = self.repository.get_review_loop_summary(limit_recent=lim)
+            return (
+                int(HTTPStatus.OK),
+                "application/json; charset=utf-8",
+                rev_sum.model_dump_json(),
+            )
+
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err
 
@@ -1123,10 +1254,13 @@ class DashboardApp:
                 dry_run = bool(payload.get("dry_run", True))
                 raw_sm = str(payload.get("score_mode", "benter")).strip()
                 pred_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
+                raw_fb = payload.get("enable_feedback_ev")
+                fb_ev = bool(raw_fb) if raw_fb is not None else None
                 result = self.pipeline.run_race(
                     race_id=race_id,
                     dry_run=dry_run,
                     score_mode=pred_sm,
+                    enable_feedback_ev=fb_ev,
                 )
                 return (
                     int(HTTPStatus.OK),
@@ -1149,6 +1283,8 @@ class DashboardApp:
                 p_mode = str(payload.get("portfolio_mode", "formation")).strip()
                 max_t = int(str(payload.get("max_tickets", 5)))
                 inc_exotic = bool(payload.get("include_exotic_odds", True))
+                raw_fb = payload.get("enable_feedback_ev")
+                fb_ev_live = bool(raw_fb) if raw_fb is not None else None
                 live_out = execute_live_race_pipeline(
                     repository=self.repository,
                     feature_store=self.feature_store,
@@ -1164,11 +1300,33 @@ class DashboardApp:
                     portfolio_mode=p_mode,
                     max_tickets=max_t,
                     include_exotic_odds=inc_exotic,
+                    enable_feedback_ev=fb_ev_live,
                 )
                 return (
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     live_out.model_dump_json(),
+                )
+
+            if path == "/api/review-race":
+                race_id = str(payload.get("race_id", "")).strip()
+                if not race_id:
+                    raise ValueError("race_id を指定してください。")
+                dry_run = bool(payload.get("dry_run", False))
+                auto_flag = bool(payload.get("auto", False))
+                prefer_gem: bool | None = False if dry_run else (None if auto_flag else True)
+                rev_out = run_race_review(
+                    repository=self.repository,
+                    race_id=race_id,
+                    predictor=self.predictor,
+                    analyzer=self.analyzer,
+                    settings=self.settings,
+                    prefer_gemini=prefer_gem,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    rev_out.model_dump_json(),
                 )
 
             if path == "/api/scan-day":
@@ -1306,14 +1464,19 @@ class DashboardApp:
                     feature_store=self.feature_store,
                     html_text=raw_html,
                     norm_race_id=race_id,
+                    settings=self.settings,
+                    analyzer=self.analyzer,
                 )
                 self._bt_cache.clear()
+                saved_rev = self.repository.get_race_review(race_id)
                 res_payload = {
                     "race_id": race_id,
                     "race_name": parsed_res.race_name,
                     "course": parsed_res.course,
                     "ingested_completed_horses": len(parsed_res.pre_race_entries),
                     "ingested_payouts": len(parsed_res.payouts),
+                    "review_mode": saved_rev.review_mode if saved_rev else None,
+                    "review_failure_category": saved_rev.failure_category if saved_rev else None,
                 }
                 return (
                     int(HTTPStatus.OK),
@@ -1330,6 +1493,8 @@ class DashboardApp:
                 crawler = HistoricalJraCrawler(
                     repository=self.repository,
                     min_interval_sec=interval_sec,
+                    settings=self.settings,
+                    analyzer=self.analyzer,
                 )
                 batch_sum = crawler.crawl_period(
                     start_date=start_date,

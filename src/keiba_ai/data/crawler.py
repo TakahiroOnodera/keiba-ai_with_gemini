@@ -11,6 +11,7 @@ import sys
 from datetime import UTC, date, datetime
 from typing import Protocol
 
+from keiba_ai.config import Settings
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import (
@@ -21,6 +22,8 @@ from keiba_ai.data.scraper import (
     parse_kaisai_dates_from_calendar_html,
     parse_race_ids_from_list_html,
 )
+from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
+from keiba_ai.review.engine import run_race_review
 from keiba_ai.schemas import CrawlBatchSummary
 
 
@@ -36,8 +39,11 @@ def ingest_single_result_html(
     html_text: str,
     norm_race_id: str,
     site_race_id: str | None = None,
+    settings: Settings | None = None,
+    analyzer: GeminiRaceAnalyzer | None = None,
+    auto_review: bool = True,
 ) -> ParsedFullRaceResult:
-    """1レース分の確定結果 HTML をゼロリーク事前補完 + テレメトリ + 払戻へ分離して DB 格納する。"""
+    """1レース分の確定結果 HTML を事前補完・テレメトリ・払戻・自動回顧へ分離して DB 格納する。"""
     parsed = parse_full_race_result_html(
         html_text=html_text,
         race_id=norm_race_id,
@@ -53,6 +59,14 @@ def ingest_single_result_html(
         if parsed.payouts:
             repository.ingest_payouts(parsed.payouts)
             repository.settle_pending_ledger_bets()
+        if auto_review:
+            run_race_review(
+                repository=repository,
+                race_id=norm_race_id,
+                analyzer=analyzer,
+                settings=settings,
+                prefer_gemini=None,
+            )
     return parsed
 
 
@@ -77,6 +91,8 @@ class HistoricalJraCrawler:
         repository: RaceDataRepository,
         fetcher: HtmlTextProviderProtocol | None = None,
         min_interval_sec: float = 2.5,
+        settings: Settings | None = None,
+        analyzer: GeminiRaceAnalyzer | None = None,
         calendar_url_template: str = (
             "https://race.netkeiba.com/top/calendar.html?year={year}&month={month}"
         ),
@@ -95,6 +111,8 @@ class HistoricalJraCrawler:
             )
         self._repository = repository
         self._feature_store = DuckDBFeatureStore(repository)
+        self._settings = settings
+        self._analyzer = analyzer
         self._fetcher: HtmlTextProviderProtocol = fetcher or RateLimitedHtmlFetcher(
             min_interval_sec=min_interval_sec
         )
@@ -219,6 +237,8 @@ class HistoricalJraCrawler:
                                 html_text=raw_html,
                                 norm_race_id=norm_rid,
                                 site_race_id=site_rid,
+                                settings=self._settings,
+                                analyzer=self._analyzer,
                             )
                             last_date = kaisai_dt
                             if parsed.is_obstacle:

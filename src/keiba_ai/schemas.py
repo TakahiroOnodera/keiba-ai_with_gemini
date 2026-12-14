@@ -166,6 +166,18 @@ class ScoredHorse(BaseModel):
         default=0,
         description="市場人気順位 - 純粋ML順位（正値ほど市場が過小評価している妙味穴馬）",
     )
+    feedback_signal: str | None = Field(
+        default=None,
+        description="過去回顧ループからの次走シグナル種別 (next_out_value / overbet_trap)",
+    )
+    feedback_note: str = Field(
+        default="",
+        description="過去回顧ループからの次走特注・過剰人気警戒根拠",
+    )
+    feedback_prob_delta: float = Field(
+        default=0.0,
+        description="回顧ループの上限付き微小補正による推定勝率変化量",
+    )
 
 
 class ExoticTicketCandidate(BaseModel):
@@ -206,7 +218,10 @@ class MarketOddsRecord(BaseModel):
         description="券種（単勝 / 複勝 / 枠連 / 馬連 / ワイド / 馬単 / 三連複 / 三連単）"
     )
     combination: str = Field(description="正規化済み買い目キー（例: '1-4'）")
-    odds: float = Field(gt=1.0, description="実オッズ（範囲表記の場合は保守的下限オッズ）")
+    odds: float = Field(
+        ge=1.0,
+        description="実オッズ（範囲表記は下限値・JRA元返し1.0倍許容）",
+    )
 
 
 class RacePayoutRecord(BaseModel):
@@ -311,7 +326,7 @@ class BetLedgerEntry(BaseModel):
     bet_type: str = Field(description="券種")
     combination: str = Field(description="正規化済み買い目キー")
     stake_yen: int = Field(ge=100, description="記録購入金額（100円単位）")
-    odds_at_bet: float = Field(gt=1.0, description="記録時点のオッズ")
+    odds_at_bet: float = Field(ge=1.0, description="記録時点のオッズ")
     odds_source: str = Field(
         default="estimated", description="オッズ種別 (real / win_real / estimated)"
     )
@@ -379,7 +394,7 @@ class PortfolioTicketItem(BaseModel):
     combination: str = Field(description="正規化済み買い目表記（例: '5' または '3-5'）")
     horse_numbers: list[int] = Field(description="対象馬番リスト")
     hit_prob: float = Field(ge=0.0, le=1.0, description="理論的中確率")
-    estimated_odds: float = Field(gt=1.0, description="単勝実オッズまたは推定市場オッズ")
+    estimated_odds: float = Field(ge=1.0, description="単勝実オッズまたは推定市場オッズ")
     estimated_ev: float = Field(ge=0.0, description="推定期待値 (hit_prob × estimated_odds)")
     stake_yen: int = Field(ge=100, description="JRA 100円単位の推奨購入金額（円）")
     expected_payout_yen: int = Field(ge=100, description="当該買い目的中時の概算払戻金額（円）")
@@ -732,6 +747,24 @@ class RaceStrategyReport(BaseModel):
         return self
 
 
+class FeedbackContextBundle(BaseModel):
+    """当該レースの推論に自動注入された過去回顧シグナルおよび同コース反省ルール束。"""
+
+    target_race_id: str = Field(description="推論対象のレースID")
+    matched_horse_signals: list[HorseReviewSignal] = Field(
+        default_factory=list,
+        description="出走馬にマッチした直近過去走の次走妙味・過剰人気警戒シグナル一覧",
+    )
+    course_lessons: list[str] = Field(
+        default_factory=list,
+        description="同コース・距離帯の直近レース回顧から抽出された反省ルール一覧",
+    )
+    applied_ev_adjustment: bool = Field(
+        default=False,
+        description="定量勝率・EVへの上限付き微小ロジット補正を適用したか",
+    )
+
+
 class HybridPipelineResult(BaseModel):
     """ハイブリッド推論パイプラインの最終出力。"""
 
@@ -754,6 +787,10 @@ class HybridPipelineResult(BaseModel):
     used_model: str | None = Field(
         default=None,
         description="買い目戦略生成に実際に使用された Interactions API モデル名",
+    )
+    applied_feedback: FeedbackContextBundle | None = Field(
+        default=None,
+        description="過去レース回顧ループから自動注入された次走シグナル・反省ルール情報",
     )
 
 
@@ -811,6 +848,11 @@ class DayRaceScanItem(BaseModel):
     top_pick_horse_name: str = Field(description="軸馬名")
     best_ticket_summary: str = Field(description="最有力推奨馬券サマリー")
     recommended_stake_yen: int = Field(ge=0, description="推奨シートの総配分金額（円）")
+    feedback_watch_count: int = Field(
+        default=0,
+        ge=0,
+        description="過去回顧で次走妙味タグが付与された出走注目馬数",
+    )
 
 
 class DayRaceScanReport(BaseModel):
@@ -825,3 +867,161 @@ class DayRaceScanReport(BaseModel):
         default_factory=list,
         description="参戦推奨・期待値・歪み倍率降順のレースランキング",
     )
+
+
+ReviewSignalType = Literal["next_out_value", "overbet_trap"]
+
+
+class PredictionSnapshotRecord(BaseModel):
+    """発走前予想実行時に自動保存される事前予測スナップショット（事後回顧での勝敗原因検証用）。"""
+
+    race_id: str = Field(description="対象レースID")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="開催コース・距離")
+    track_condition: str = Field(description="馬場状態")
+    score_mode: str = Field(description="推論モード (benter / pure)")
+    should_invest: bool = Field(description="事前参戦判定結果")
+    pace_scenario: str = Field(
+        description="事前想定ペース (high_pace / middle_pace / slow_pace 等)"
+    )
+    top_pick_horse_number: int = Field(ge=1, le=18, description="事前軸馬番")
+    top_pick_horse_name: str = Field(description="事前軸馬名")
+    scored_horses: list[ScoredHorse] = Field(description="事前定量スコアリング一覧")
+    strategy: RaceStrategyReport | None = Field(
+        default=None,
+        description="Gemini 買い目戦略レポート（存在する場合）",
+    )
+
+
+class HorseReviewSignal(BaseModel):
+    """レース回顧から自動抽出される個体別・次走フィードバックシグナル（ゼロリークPIT参照用）。"""
+
+    source_race_id: str = Field(description="シグナル抽出元の確定レースID")
+    source_race_name: str = Field(default="", description="抽出元レース名")
+    source_course: str = Field(default="", description="抽出元コース・距離")
+    horse_number: int = Field(ge=1, le=18, description="抽出元レースでの馬番")
+    horse_name: str = Field(description="対象馬名")
+    finish_position: int = Field(ge=1, le=18, description="抽出元レースでの確定着順")
+    signal_type: ReviewSignalType = Field(
+        description=(
+            "シグナル種別 (next_out_value: 次走妙味巻き返し / overbet_trap: 次走過剰人気警戒)"
+        )
+    )
+    severity: float = Field(ge=0.0, le=1.0, description="不利・バイアス逆行または恵まれ強度 (0..1)")
+    logit_adjustment: float = Field(
+        ge=-0.25,
+        le=0.25,
+        description="次走推論時に適用する基礎ロジット微小補正値（正値=上方補正 / 負値=下方補正）",
+    )
+    tags: list[str] = Field(default_factory=list, description="定型回顧タグ一覧")
+    reason: str = Field(description="次走プロンプトへ注入する具体的な回顧根拠")
+    source: Literal["quant", "gemini"] = Field(
+        default="quant",
+        description="抽出エンジン種別 (quant: 定量テレメトリ自動検知 / gemini: Gemini深掘り回顧)",
+    )
+
+
+class GeminiHorseSignalItem(BaseModel):
+    """Gemini 構造化回顧出力における個体別次走シグナル要素。"""
+
+    horse_number: int = Field(description="当該レースでの馬番（サニタイズ層で実在馬番と照合）")
+    signal_type: ReviewSignalType = Field(
+        description="next_out_value (次走妙味馬) または overbet_trap (次走過剰人気警戒馬)"
+    )
+    severity: float = Field(ge=0.0, le=1.0, description="シグナル確信度・強度 (0.0〜1.0)")
+    tags: list[str] = Field(
+        description="短い要因タグ（例: 外回しロス大, 前残り逆行, スロー単騎恵まれ）"
+    )
+    reason: str = Field(description="次走の予想時に参照すべき簡潔な根拠")
+
+
+class GeminiPostMortemOutput(BaseModel):
+    """Gemini Interactions API が生成する構造化レース回顧・敗因反省出力。"""
+
+    failure_category: str = Field(
+        description=(
+            "勝敗・判断分類 (accurate_hit / correct_skip / missed_opportunity / "
+            "pace_misread / track_frame_bias / market_overtrust / pure_ml_underperf)"
+        )
+    )
+    executive_summary: str = Field(description="レース結果と事前予測ギャップの総括回顧")
+    pace_and_bias_diagnosis: str = Field(
+        description="想定ペースと実績ラップ・内外/脚質馬場バイアスの乖離診断"
+    )
+    course_lesson: str = Field(
+        description="同コース・同距離帯の次回予想に自動注入する簡潔な反省ルール（1〜2文）"
+    )
+    next_out_horses: list[GeminiHorseSignalItem] = Field(
+        default_factory=list,
+        description="次走で狙うべき巻き返し妙味馬および過剰人気警戒馬リスト",
+    )
+
+
+class RaceReviewReport(BaseModel):
+    """1レース分の定量テレメトリ突合 + Gemini反省統合回顧レポート。"""
+
+    race_id: str = Field(description="対象レースID")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="開催コース・距離")
+    venue_name: str = Field(default="", description="開催場名")
+    surface: str = Field(description="馬場区分 (芝 / ダ)")
+    distance_bucket: str = Field(description="距離帯区分 (sprint / mile / mid / long)")
+    track_condition: str = Field(description="馬場状態")
+    review_mode: Literal["quant", "gemini"] = Field(
+        description="回顧モード (quant: 定量自動回顧 / gemini: Gemini深掘り回顧統合)"
+    )
+    has_pre_snapshot: bool = Field(description="事前予想スナップショットが存在したか")
+    has_ledger_bets: bool = Field(description="実戦ベット台帳の購入記録が存在したか")
+    predicted_pace: str = Field(description="事前想定ペース")
+    realized_pace: str = Field(description="実績ラップから判定されたペース区分")
+    realized_pace_diff: float | None = Field(
+        default=None,
+        description="実績600m換算ペース差 (前半3F - 後半3F)",
+    )
+    track_bias_label: str = Field(
+        description="実績着順・通過順・枠順から自動検出された馬場バイアス"
+    )
+    top_pick_horse_number: int | None = Field(default=None, description="事前軸馬番")
+    top_pick_finish_position: int | None = Field(default=None, description="事前軸馬の確定着順")
+    winner_horse_number: int | None = Field(default=None, description="1着馬の馬番")
+    winner_horse_name: str = Field(default="", description="1着馬の馬名")
+    winner_pure_rank: int | None = Field(default=None, description="1着馬の事前純粋ML順位")
+    winner_market_rank: int | None = Field(default=None, description="1着馬の事前市場人気順位")
+    brier_score: float | None = Field(default=None, description="事前勝率予測の Brier 誤差スコア")
+    ledger_staked_yen: int = Field(default=0, ge=0, description="台帳記録投資額（円）")
+    ledger_payout_yen: int = Field(default=0, ge=0, description="台帳確定払戻額（円）")
+    failure_category: str = Field(description="自動分類された勝因・敗因カテゴリ")
+    executive_summary: str = Field(description="レース回顧・予想反省の総括")
+    pace_and_bias_diagnosis: str = Field(description="展開・馬場バイアス診断")
+    course_lesson: str = Field(description="次回同コース条件の推論に引き継ぐ反省ルール")
+    horse_signals: list[HorseReviewSignal] = Field(
+        default_factory=list,
+        description="抽出された次走妙味馬・過剰人気警戒馬シグナル一覧",
+    )
+    used_model: str | None = Field(default=None, description="使用された Gemini モデル名")
+
+
+class ReviewLoopSummary(BaseModel):
+    """AI自動回顧＆反省ループ全体の蓄積統計・敗因内訳・直近次走特注馬リスト。"""
+
+    total_reviewed_races: int = Field(ge=0, description="回顧完了済みレース総数")
+    gemini_reviewed_races: int = Field(ge=0, description="Gemini深掘り回顧実行済みレース数")
+    active_value_horse_signals: int = Field(ge=0, description="蓄積された次走妙味馬シグナル総数")
+    active_trap_horse_signals: int = Field(
+        ge=0, description="蓄積された次走過剰人気警戒シグナル総数"
+    )
+    failure_breakdown: dict[str, int] = Field(
+        default_factory=dict,
+        description="勝因・敗因カテゴリ別の件数集計",
+    )
+    recent_reviews: list[RaceReviewReport] = Field(
+        default_factory=list,
+        description="直近のレース回顧レポート一覧",
+    )
+    recent_value_signals: list[HorseReviewSignal] = Field(
+        default_factory=list,
+        description="直近の次走妙味・巻き返し注目馬シグナル一覧",
+    )
+
+
+FeedbackContextBundle.model_rebuild()
