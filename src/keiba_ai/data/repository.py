@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 import threading
 from collections import defaultdict
@@ -21,11 +22,17 @@ from keiba_ai.schemas import (
     BetLedgerSummary,
     CrawlProgressSummary,
     HorseEntry,
+    HorseReviewSignal,
     LedgerModeStats,
     MarketOddsRecord,
+    PredictionSnapshotRecord,
     RacePayoutRecord,
+    RaceReviewReport,
+    RaceStrategyReport,
     RaceTelemetryRecord,
+    ReviewLoopSummary,
     RunningStyle,
+    ScoredHorse,
     TicketPortfolioSheet,
 )
 
@@ -328,6 +335,79 @@ class RaceDataRepository:
                 payout_yen INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (race_id, score_mode, portfolio_mode, bet_type, combination)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS prediction_snapshots (
+                race_id VARCHAR PRIMARY KEY,
+                race_name VARCHAR NOT NULL,
+                course VARCHAR NOT NULL,
+                track_condition VARCHAR NOT NULL,
+                score_mode VARCHAR NOT NULL,
+                should_invest BOOLEAN NOT NULL,
+                pace_scenario VARCHAR NOT NULL,
+                top_pick_horse_number INTEGER NOT NULL,
+                top_pick_horse_name VARCHAR NOT NULL,
+                scored_horses_json VARCHAR NOT NULL,
+                strategy_json VARCHAR DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS race_reviews (
+                race_id VARCHAR PRIMARY KEY,
+                race_name VARCHAR NOT NULL,
+                course VARCHAR NOT NULL,
+                venue_name VARCHAR NOT NULL,
+                surface VARCHAR NOT NULL,
+                distance_bucket VARCHAR NOT NULL,
+                track_condition VARCHAR NOT NULL,
+                review_mode VARCHAR NOT NULL,
+                has_pre_snapshot BOOLEAN NOT NULL,
+                has_ledger_bets BOOLEAN NOT NULL,
+                predicted_pace VARCHAR NOT NULL,
+                realized_pace VARCHAR NOT NULL,
+                realized_pace_diff DOUBLE,
+                track_bias_label VARCHAR NOT NULL,
+                top_pick_horse_number INTEGER,
+                top_pick_finish_position INTEGER,
+                winner_horse_number INTEGER,
+                winner_horse_name VARCHAR DEFAULT '',
+                winner_pure_rank INTEGER,
+                winner_market_rank INTEGER,
+                brier_score DOUBLE,
+                ledger_staked_yen INTEGER DEFAULT 0,
+                ledger_payout_yen INTEGER DEFAULT 0,
+                failure_category VARCHAR NOT NULL,
+                executive_summary VARCHAR NOT NULL,
+                pace_and_bias_diagnosis VARCHAR NOT NULL,
+                course_lesson VARCHAR NOT NULL,
+                used_model VARCHAR DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS horse_review_signals (
+                source_race_id VARCHAR NOT NULL,
+                source_race_name VARCHAR NOT NULL,
+                source_course VARCHAR NOT NULL,
+                horse_number INTEGER NOT NULL,
+                horse_name VARCHAR NOT NULL,
+                finish_position INTEGER NOT NULL,
+                signal_type VARCHAR NOT NULL,
+                severity DOUBLE NOT NULL,
+                logit_adjustment DOUBLE NOT NULL,
+                tags_json VARCHAR NOT NULL,
+                reason VARCHAR NOT NULL,
+                source VARCHAR NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (source_race_id, horse_number)
             )
             """
         )
@@ -1554,6 +1634,585 @@ class RaceDataRepository:
             by_mode=by_mode_list,
             equity_curve=equity_curve,
             recent_entries=recent,
+        )
+
+    def save_prediction_snapshot(
+        self,
+        snapshot: PredictionSnapshotRecord,
+        is_completed_race: bool = False,
+    ) -> None:
+        """発走前予想スナップショットを冪等保存する（確定後の上書きやGemini戦略のDry-Run上書きを防止）。"""
+        scored_json = json.dumps(
+            [s.model_dump() for s in snapshot.scored_horses],
+            ensure_ascii=False,
+        )
+        strat_json = snapshot.strategy.model_dump_json() if snapshot.strategy is not None else ""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                existing = cur.execute(
+                    "SELECT strategy_json FROM prediction_snapshots WHERE race_id = ?",
+                    [snapshot.race_id],
+                ).fetchone()
+                if existing is not None:
+                    if is_completed_race:
+                        return
+                    prev_strat = str(existing[0] or "")
+                    if prev_strat and not strat_json:
+                        return
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO prediction_snapshots (
+                        race_id, race_name, course, track_condition, score_mode,
+                        should_invest, pace_scenario, top_pick_horse_number,
+                        top_pick_horse_name, scored_horses_json, strategy_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    """,
+                    [
+                        snapshot.race_id,
+                        snapshot.race_name,
+                        snapshot.course,
+                        snapshot.track_condition,
+                        snapshot.score_mode,
+                        snapshot.should_invest,
+                        snapshot.pace_scenario,
+                        snapshot.top_pick_horse_number,
+                        snapshot.top_pick_horse_name,
+                        scored_json,
+                        strat_json,
+                    ],
+                )
+            finally:
+                cur.close()
+
+    def get_prediction_snapshot(self, race_id: str) -> PredictionSnapshotRecord | None:
+        """指定レースの保存済み事前予想スナップショットを取得する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                row = cur.execute(
+                    """
+                    SELECT
+                        race_id, race_name, course, track_condition, score_mode,
+                        should_invest, pace_scenario, top_pick_horse_number,
+                        top_pick_horse_name, scored_horses_json, strategy_json
+                    FROM prediction_snapshots
+                    WHERE race_id = ?
+                    """,
+                    [race_id],
+                ).fetchone()
+            finally:
+                cur.close()
+        if row is None:
+            return None
+        raw_horses = json.loads(str(row[9] or "[]"))
+        scored_list = [ScoredHorse.model_validate(item) for item in raw_horses]
+        raw_strat = str(row[10] or "").strip()
+        strategy_obj = RaceStrategyReport.model_validate_json(raw_strat) if raw_strat else None
+        return PredictionSnapshotRecord(
+            race_id=str(row[0]),
+            race_name=str(row[1]),
+            course=str(row[2]),
+            track_condition=str(row[3]),
+            score_mode=str(row[4]),
+            should_invest=bool(row[5]),
+            pace_scenario=str(row[6]),
+            top_pick_horse_number=int(row[7]),
+            top_pick_horse_name=str(row[8]),
+            scored_horses=scored_list,
+            strategy=strategy_obj,
+        )
+
+    def get_race_telemetry(self, race_id: str) -> list[RaceTelemetryRecord]:
+        """指定レースの確定実績テレメトリレコード一覧を取得する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT
+                        race_id, horse_number, horse_name, realized_speed_fig,
+                        realized_last3f, realized_closing_kick, realized_corner_gain,
+                        realized_outside_loss, realized_style, race_pace_diff,
+                        race_class_code, distance_m
+                    FROM race_telemetry
+                    WHERE race_id = ?
+                    ORDER BY horse_number ASC
+                    """,
+                    [race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        return [
+            RaceTelemetryRecord(
+                race_id=str(r[0]),
+                horse_number=int(r[1]),
+                horse_name=str(r[2]),
+                realized_speed_fig=float(r[3]),
+                realized_last3f=float(r[4]),
+                realized_closing_kick=float(r[5] if r[5] is not None else 0.0),
+                realized_corner_gain=float(r[6] if r[6] is not None else 0.0),
+                realized_outside_loss=float(r[7] if r[7] is not None else 0.0),
+                realized_style=RunningStyle(normalize_running_style(str(r[8]))),
+                race_pace_diff=float(r[9]) if r[9] is not None else None,
+                race_class_code=int(r[10] if r[10] is not None else 2),
+                distance_m=int(r[11] if r[11] is not None else 1800),
+            )
+            for r in rows
+        ]
+
+    def get_race_ledger_entries(self, race_id: str) -> list[BetLedgerEntry]:
+        """指定レースの実戦ベット台帳記録（自動精算後）を取得する。"""
+        self.settle_pending_ledger_bets()
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT
+                        race_id, race_name, score_mode, portfolio_mode,
+                        bet_type, combination, stake_yen, odds_at_bet,
+                        odds_source, estimated_ev, status, payout_yen
+                    FROM bet_ledger
+                    WHERE race_id = ?
+                    ORDER BY created_at ASC, bet_type ASC, combination ASC
+                    """,
+                    [race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        out: list[BetLedgerEntry] = []
+        for row in rows:
+            rid, rname, sm, pm, bt, combo, stk, o_bet, o_src, ev_val, st, pay = row
+            stake_i = int(stk)
+            pay_i = int(pay)
+            status_s = str(st)
+            net_i = (pay_i - stake_i) if status_s in ("hit", "miss") else 0
+            out.append(
+                BetLedgerEntry(
+                    race_id=str(rid),
+                    race_name=str(rname),
+                    score_mode=str(sm),
+                    portfolio_mode=str(pm),
+                    bet_type=str(bt),
+                    combination=str(combo),
+                    stake_yen=stake_i,
+                    odds_at_bet=float(o_bet),
+                    odds_source=str(o_src),
+                    estimated_ev=float(ev_val),
+                    status=status_s,
+                    payout_yen=pay_i,
+                    net_profit_yen=net_i,
+                )
+            )
+        return out
+
+    def save_race_review(self, report: RaceReviewReport) -> None:
+        """レース回顧レポートおよび抽出された個体別次走シグナルを原子的に保存する。"""
+        sig_params = [
+            (
+                s.source_race_id,
+                s.source_race_name or report.race_name,
+                s.source_course or report.course,
+                s.horse_number,
+                s.horse_name,
+                s.finish_position,
+                s.signal_type,
+                s.severity,
+                s.logit_adjustment,
+                json.dumps(s.tags, ensure_ascii=False),
+                s.reason,
+                s.source,
+            )
+            for s in report.horse_signals
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    INSERT OR REPLACE INTO race_reviews (
+                        race_id, race_name, course, venue_name, surface, distance_bucket,
+                        track_condition, review_mode, has_pre_snapshot, has_ledger_bets,
+                        predicted_pace, realized_pace, realized_pace_diff, track_bias_label,
+                        top_pick_horse_number, top_pick_finish_position,
+                        winner_horse_number, winner_horse_name, winner_pure_rank,
+                        winner_market_rank, brier_score, ledger_staked_yen, ledger_payout_yen,
+                        failure_category, executive_summary, pace_and_bias_diagnosis,
+                        course_lesson, used_model, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?,
+                        ?, ?, ?,
+                        ?, ?, ?, ?,
+                        ?, ?, ?,
+                        ?, ?, CURRENT_TIMESTAMP
+                    )
+                    """,
+                    [
+                        report.race_id,
+                        report.race_name,
+                        report.course,
+                        report.venue_name,
+                        report.surface,
+                        report.distance_bucket,
+                        report.track_condition,
+                        report.review_mode,
+                        report.has_pre_snapshot,
+                        report.has_ledger_bets,
+                        report.predicted_pace,
+                        report.realized_pace,
+                        report.realized_pace_diff,
+                        report.track_bias_label,
+                        report.top_pick_horse_number,
+                        report.top_pick_finish_position,
+                        report.winner_horse_number,
+                        report.winner_horse_name,
+                        report.winner_pure_rank,
+                        report.winner_market_rank,
+                        report.brier_score,
+                        report.ledger_staked_yen,
+                        report.ledger_payout_yen,
+                        report.failure_category,
+                        report.executive_summary,
+                        report.pace_and_bias_diagnosis,
+                        report.course_lesson,
+                        report.used_model or "",
+                    ],
+                )
+                cur.execute(
+                    "DELETE FROM horse_review_signals WHERE source_race_id = ?",
+                    [report.race_id],
+                )
+                if sig_params:
+                    cur.executemany(
+                        """
+                        INSERT INTO horse_review_signals (
+                            source_race_id, source_race_name, source_course,
+                            horse_number, horse_name, finish_position,
+                            signal_type, severity, logit_adjustment,
+                            tags_json, reason, source, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        """,
+                        sig_params,
+                    )
+            finally:
+                cur.close()
+
+    def _hydrate_horse_signal_row(self, row: tuple[Any, ...]) -> HorseReviewSignal:
+        sig_type = "overbet_trap" if str(row[6]) == "overbet_trap" else "next_out_value"
+        src_lit = "gemini" if str(row[11]) == "gemini" else "quant"
+        raw_tags = json.loads(str(row[9] or "[]"))
+        tags_list = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else []
+        return HorseReviewSignal(
+            source_race_id=str(row[0]),
+            source_race_name=str(row[1]),
+            source_course=str(row[2]),
+            horse_number=int(row[3]),
+            horse_name=str(row[4]),
+            finish_position=int(row[5]),
+            signal_type=sig_type,  # type: ignore[arg-type]
+            severity=float(row[7]),
+            logit_adjustment=float(row[8]),
+            tags=tags_list,
+            reason=str(row[10]),
+            source=src_lit,  # type: ignore[arg-type]
+        )
+
+    def _hydrate_race_review_row(
+        self,
+        row: tuple[Any, ...],
+        signals: list[HorseReviewSignal],
+    ) -> RaceReviewReport:
+        rev_mode = "gemini" if str(row[7]) == "gemini" else "quant"
+        used_m = str(row[27] or "").strip() or None
+        return RaceReviewReport(
+            race_id=str(row[0]),
+            race_name=str(row[1]),
+            course=str(row[2]),
+            venue_name=str(row[3]),
+            surface=str(row[4]),
+            distance_bucket=str(row[5]),
+            track_condition=str(row[6]),
+            review_mode=rev_mode,  # type: ignore[arg-type]
+            has_pre_snapshot=bool(row[8]),
+            has_ledger_bets=bool(row[9]),
+            predicted_pace=str(row[10]),
+            realized_pace=str(row[11]),
+            realized_pace_diff=float(row[12]) if row[12] is not None else None,
+            track_bias_label=str(row[13]),
+            top_pick_horse_number=int(row[14]) if row[14] is not None else None,
+            top_pick_finish_position=int(row[15]) if row[15] is not None else None,
+            winner_horse_number=int(row[16]) if row[16] is not None else None,
+            winner_horse_name=str(row[17] or ""),
+            winner_pure_rank=int(row[18]) if row[18] is not None else None,
+            winner_market_rank=int(row[19]) if row[19] is not None else None,
+            brier_score=float(row[20]) if row[20] is not None else None,
+            ledger_staked_yen=int(row[21] or 0),
+            ledger_payout_yen=int(row[22] or 0),
+            failure_category=str(row[23]),
+            executive_summary=str(row[24]),
+            pace_and_bias_diagnosis=str(row[25]),
+            course_lesson=str(row[26]),
+            horse_signals=signals,
+            used_model=used_m,
+        )
+
+    def get_race_review(self, race_id: str) -> RaceReviewReport | None:
+        """指定レースの保存済み回顧レポートを取得する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rev_row = cur.execute(
+                    """
+                    SELECT
+                        race_id, race_name, course, venue_name, surface, distance_bucket,
+                        track_condition, review_mode, has_pre_snapshot, has_ledger_bets,
+                        predicted_pace, realized_pace, realized_pace_diff, track_bias_label,
+                        top_pick_horse_number, top_pick_finish_position,
+                        winner_horse_number, winner_horse_name, winner_pure_rank,
+                        winner_market_rank, brier_score, ledger_staked_yen, ledger_payout_yen,
+                        failure_category, executive_summary, pace_and_bias_diagnosis,
+                        course_lesson, used_model
+                    FROM race_reviews
+                    WHERE race_id = ?
+                    """,
+                    [race_id],
+                ).fetchone()
+                if rev_row is None:
+                    return None
+                sig_rows = cur.execute(
+                    """
+                    SELECT
+                        source_race_id, source_race_name, source_course,
+                        horse_number, horse_name, finish_position,
+                        signal_type, severity, logit_adjustment,
+                        tags_json, reason, source
+                    FROM horse_review_signals
+                    WHERE source_race_id = ?
+                    ORDER BY severity DESC, horse_number ASC
+                    """,
+                    [race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        signals = [self._hydrate_horse_signal_row(sr) for sr in sig_rows]
+        return self._hydrate_race_review_row(rev_row, signals)
+
+    def fetch_prior_horse_review_signals(
+        self,
+        horse_names: list[str],
+        before_race_id: str,
+        max_starts_ago: int = 2,
+    ) -> dict[str, tuple[HorseReviewSignal, int]]:
+        """対象レースより前 (source_race_id < before_race_id) の有効な個体別次走シグナルを取得する。
+
+        シグナル抽出後に max_starts_ago 走以上を消化済みの場合は鮮度切れとして自動失効させる。
+        返却値は {馬名: (HorseReviewSignal, starts_ago)} であり starts_ago=1 は直前走を意味する。
+        """
+        clean_names = sorted({n.strip() for n in horse_names if n.strip()})
+        if not clean_names:
+            return {}
+        placeholders = ", ".join(["?"] * len(clean_names))
+        params: list[object] = [before_race_id, *clean_names, before_race_id]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    f"""
+                    WITH latest_sig AS (
+                        SELECT
+                            source_race_id, source_race_name, source_course,
+                            horse_number, horse_name, finish_position,
+                            signal_type, severity, logit_adjustment,
+                            tags_json, reason, source,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY horse_name
+                                ORDER BY source_race_id DESC
+                            ) AS rn
+                        FROM horse_review_signals
+                        WHERE source_race_id < ?
+                          AND horse_name IN ({placeholders})
+                    )
+                    SELECT
+                        ls.source_race_id, ls.source_race_name, ls.source_course,
+                        ls.horse_number, ls.horse_name, ls.finish_position,
+                        ls.signal_type, ls.severity, ls.logit_adjustment,
+                        ls.tags_json, ls.reason, ls.source,
+                        (
+                            SELECT COUNT(DISTINCT re.race_id)
+                            FROM race_entries re
+                            WHERE re.horse_name = ls.horse_name
+                              AND re.race_id > ls.source_race_id
+                              AND re.race_id < ?
+                              AND re.finish_position IS NOT NULL
+                        ) AS subsequent_starts
+                    FROM latest_sig ls
+                    WHERE ls.rn = 1
+                    ORDER BY ls.horse_name ASC
+                    """,  # noqa: S608
+                    params,
+                ).fetchall()
+            finally:
+                cur.close()
+
+        result: dict[str, tuple[HorseReviewSignal, int]] = {}
+        for row in rows:
+            subsequent = int(row[12] or 0)
+            starts_ago = subsequent + 1
+            if starts_ago <= max_starts_ago:
+                sig = self._hydrate_horse_signal_row(row[:12])
+                result[sig.horse_name] = (sig, starts_ago)
+        return result
+
+    def fetch_prior_course_lessons(
+        self,
+        venue_name: str,
+        surface: str,
+        distance_bucket: str,
+        before_race_id: str,
+        limit: int = 3,
+    ) -> list[str]:
+        """対象レースより前の同馬場区分・距離帯回顧から再利用可能な反省ルールを優先順で取得する。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT course_lesson
+                    FROM race_reviews
+                    WHERE race_id < ?
+                      AND surface = ?
+                      AND distance_bucket = ?
+                      AND course_lesson != ''
+                    ORDER BY
+                        CASE WHEN venue_name = ? AND venue_name != '' THEN 0 ELSE 1 END ASC,
+                        CASE
+                            WHEN review_mode = 'gemini' THEN 0
+                            WHEN has_pre_snapshot THEN 1
+                            ELSE 2
+                        END ASC,
+                        race_id DESC
+                    LIMIT 15
+                    """,
+                    [before_race_id, surface, distance_bucket, venue_name],
+                ).fetchall()
+            finally:
+                cur.close()
+
+        lessons: list[str] = []
+        seen: set[str] = set()
+        for (raw_lesson,) in rows:
+            txt = str(raw_lesson or "").strip()
+            if txt and txt not in seen:
+                seen.add(txt)
+                lessons.append(txt)
+                if len(lessons) >= limit:
+                    break
+        return lessons
+
+    def get_review_loop_summary(self, limit_recent: int = 10) -> ReviewLoopSummary:
+        """蓄積済みレース回顧・敗因カテゴリ内訳・直近次走特注馬の集計サマリーを返す。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                counts_row = cur.execute(
+                    """
+                    SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN review_mode = 'gemini' THEN 1 ELSE 0 END), 0)
+                    FROM race_reviews
+                    """
+                ).fetchone()
+                sig_counts = cur.execute(
+                    """
+                    SELECT signal_type, COUNT(*)
+                    FROM horse_review_signals
+                    GROUP BY signal_type
+                    """
+                ).fetchall()
+                cat_rows = cur.execute(
+                    """
+                    SELECT failure_category, COUNT(*)
+                    FROM race_reviews
+                    GROUP BY failure_category
+                    ORDER BY COUNT(*) DESC, failure_category ASC
+                    """
+                ).fetchall()
+                rev_rows = cur.execute(
+                    """
+                    SELECT
+                        race_id, race_name, course, venue_name, surface, distance_bucket,
+                        track_condition, review_mode, has_pre_snapshot, has_ledger_bets,
+                        predicted_pace, realized_pace, realized_pace_diff, track_bias_label,
+                        top_pick_horse_number, top_pick_finish_position,
+                        winner_horse_number, winner_horse_name, winner_pure_rank,
+                        winner_market_rank, brier_score, ledger_staked_yen, ledger_payout_yen,
+                        failure_category, executive_summary, pace_and_bias_diagnosis,
+                        course_lesson, used_model
+                    FROM race_reviews
+                    ORDER BY race_id DESC
+                    LIMIT ?
+                    """,
+                    [limit_recent],
+                ).fetchall()
+                val_sig_rows = cur.execute(
+                    """
+                    SELECT
+                        source_race_id, source_race_name, source_course,
+                        horse_number, horse_name, finish_position,
+                        signal_type, severity, logit_adjustment,
+                        tags_json, reason, source
+                    FROM horse_review_signals
+                    WHERE signal_type = 'next_out_value'
+                    ORDER BY source_race_id DESC, severity DESC, horse_number ASC
+                    LIMIT ?
+                    """,
+                    [limit_recent],
+                ).fetchall()
+
+                recent_rids = [str(r[0]) for r in rev_rows]
+                sigs_by_rid: dict[str, list[HorseReviewSignal]] = defaultdict(list)
+                if recent_rids:
+                    ph = ", ".join(["?"] * len(recent_rids))
+                    all_rev_sigs = cur.execute(
+                        f"""
+                        SELECT
+                            source_race_id, source_race_name, source_course,
+                            horse_number, horse_name, finish_position,
+                            signal_type, severity, logit_adjustment,
+                            tags_json, reason, source
+                        FROM horse_review_signals
+                        WHERE source_race_id IN ({ph})
+                        ORDER BY severity DESC, horse_number ASC
+                        """,  # noqa: S608
+                        recent_rids,
+                    ).fetchall()
+                    for sr in all_rev_sigs:
+                        h_sig = self._hydrate_horse_signal_row(sr)
+                        sigs_by_rid[h_sig.source_race_id].append(h_sig)
+            finally:
+                cur.close()
+
+        total_rev = int(counts_row[0] or 0) if counts_row else 0
+        gemini_rev = int(counts_row[1] or 0) if counts_row else 0
+        sig_map = {str(k): int(v) for k, v in sig_counts}
+        failure_bd = {str(k): int(v) for k, v in cat_rows}
+        recent_revs = [
+            self._hydrate_race_review_row(rr, sigs_by_rid.get(str(rr[0]), [])) for rr in rev_rows
+        ]
+        recent_vals = [self._hydrate_horse_signal_row(sr) for sr in val_sig_rows]
+
+        return ReviewLoopSummary(
+            total_reviewed_races=total_rev,
+            gemini_reviewed_races=gemini_rev,
+            active_value_horse_signals=sig_map.get("next_out_value", 0),
+            active_trap_horse_signals=sig_map.get("overbet_trap", 0),
+            failure_breakdown=failure_bd,
+            recent_reviews=recent_revs,
+            recent_value_signals=recent_vals,
         )
 
     def close(self) -> None:

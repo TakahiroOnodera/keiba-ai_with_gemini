@@ -15,6 +15,8 @@ from keiba_ai.config import Settings
 from keiba_ai.ml.exotic import classify_race_structure
 from keiba_ai.schemas import (
     ExoticTicketCandidate,
+    FeedbackContextBundle,
+    GeminiPostMortemOutput,
     HorseEntry,
     InvestmentDecision,
     RaceStrategyReport,
@@ -26,9 +28,19 @@ from keiba_ai.schemas import (
 _SYSTEM_INSTRUCTION = (
     "あなたは期待値（Expected Value）と展開バイアスを重視する競馬クオンツアナリストです。"
     "市場オッズを一切見ない『オッズ非参照・純粋MLモデル評価』と市場人気との乖離（過小評価穴馬・過剰人気馬）、"
+    "過去レース回顧から自動注入された『次走妙味シグナル・過剰人気警戒タグ・同コース反省ルール』、"
     "および脚質・馬場・陣営コメント等の定性情報を統合し、"
     "大衆心理に惑わされない合理的な馬券ポートフォリオを構築してください。"
     "推奨買い目（tickets）の allocation_pct の合計は必ず 100 にしてください。"
+)
+
+_REVIEW_SYSTEM_INSTRUCTION = (
+    "あなたは競馬クオンツモデルの事後検証（Post-Mortem）と改善ループを担う回顧アナリストです。"
+    "事前予想（想定ペース・本命/穴馬・推奨買い目）と確定実績テレメトリ（着順・ラップペース差・上がり3F・コーナー外回しロス・払戻）を突合し、"
+    "勝敗の根本原因を客観的に分類してください。"
+    "さらに、不利・距離ロス・展開バイアス逆行で負けた『次走妙味馬 (next_out_value)』と、"
+    "展開や内枠恩恵のみで恵まれた『次走過剰人気警戒馬 (overbet_trap)』、"
+    "および次回同コース条件の推論プロンプトへ自動注入する簡潔な反省ルール（course_lesson）を構造化出力してください。"
 )
 
 
@@ -117,9 +129,11 @@ def format_race_context(
     scored_horses: list[ScoredHorse],
     exotic_candidates: list[ExoticTicketCandidate] | None = None,
     score_mode: ScoreMode = "benter",
+    feedback_bundle: FeedbackContextBundle | None = None,
 ) -> str:
-    """Gemini への入力用に純粋ML評価・市場乖離シグナル・30特徴量・連勝式合成EVを整形する。"""
+    """Gemini への入力用に純粋ML評価・市場乖離・回顧フィードバック・連勝式EVを整形する。"""
     score_by_num = {s.horse_number: s for s in scored_horses}
+    num_by_name = {e.horse_name: e.horse_number for e in entries}
     first = entries[0]
     mode_desc = (
         "Pure ML (市場オッズ完全非参照・純粋実力評価モード)"
@@ -149,6 +163,7 @@ def format_race_context(
             f"距離Δ:{entry.distance_change_m:+.0f}m, "
             f"前走格差:{entry.prev_class_diff:+.0f}"
         )
+        fb_suffix = f" | 回顧FB:{sc.feedback_note}" if sc.feedback_note else ""
         lines.append(
             f"{entry.horse_number}番 {entry.horse_name} "
             f"({sa_lbl}枠:{entry.bracket_number}, 騎手:{entry.jockey_name}[勝率{jwr_str}]{tr_lbl}, "
@@ -160,7 +175,7 @@ def format_race_context(
             f"純粋ML:{sc.pure_rank}位(勝率{sc.pure_win_prob:.1%}) vs "
             f"市場:{sc.market_rank}番人気(単勝{entry.odds}倍, 乖離:{sc.rank_divergence:+d}) | "
             f"適用勝率:{sc.win_prob:.1%}, 単勝EV:{sc.expected_value:.2f} | "
-            f"メモ:{entry.qualitative_note}"
+            f"メモ:{entry.qualitative_note}{fb_suffix}"
         )
 
     underpriced = [
@@ -183,6 +198,25 @@ def format_race_context(
                 f"(市場{s.market_rank}番人気[{s.odds}倍] → 純粋ML {s.pure_rank}位 "
                 f"[乖離{s.rank_divergence:+d}, 純粋勝率{s.pure_win_prob:.1%}])"
             )
+
+    if feedback_bundle and (
+        feedback_bundle.matched_horse_signals or feedback_bundle.course_lessons
+    ):
+        lines.append("--- 過去レースAI自動回顧フィードバック（次走特注・危険人気・反省ルール） ---")
+        for sig in feedback_bundle.matched_horse_signals:
+            curr_num = num_by_name.get(sig.horse_name, sig.horse_number)
+            label = (
+                "次走妙味・巻き返し特注"
+                if sig.signal_type == "next_out_value"
+                else "次走過剰人気警戒・恵まれ注意"
+            )
+            tag_str = "/".join(sig.tags) if sig.tags else sig.signal_type
+            lines.append(
+                f"[{label}] {curr_num}番 {sig.horse_name} "
+                f"(前走{sig.source_race_id} {sig.finish_position}着 | {tag_str}): {sig.reason}"
+            )
+        for lesson in feedback_bundle.course_lessons:
+            lines.append(f"[同コース反省ルール] {lesson}")
 
     if exotic_candidates:
         lines.append("--- Stern×展開MC 連勝式理論確率・実オッズ/推定オッズ・券種間歪み ---")
@@ -238,7 +272,7 @@ def _is_transient_capacity_error(exc: Exception) -> bool:
 
 
 class GeminiRaceAnalyzer:
-    """Decisions API と Interactions API を組み合わせたハイブリッド意思決定クラス。"""
+    """Decisions API と Interactions API を組み合わせたハイブリッド意思決定・事後回顧クラス。"""
 
     def __init__(
         self,
@@ -250,6 +284,11 @@ class GeminiRaceAnalyzer:
         self._v1_client = v1_client
         self._v1beta_client = v1beta_client
         self.last_used_model: str | None = None
+
+    @property
+    def can_invoke_interactions(self) -> bool:
+        """Interactions API クライアントまたは API キーが利用可能かを返す。"""
+        return self._v1_client is not None or self._settings.gemini_api_key is not None
 
     def _get_api_key(self) -> str:
         if self._settings.gemini_api_key is None:
@@ -282,12 +321,65 @@ class GeminiRaceAnalyzer:
             )
         return self._v1beta_client  # type: ignore[return-value]
 
+    def _invoke_structured_interaction(
+        self,
+        system_instruction: str,
+        prompt: str,
+        json_schema: dict[str, Any],
+    ) -> str:
+        """フェイルオーバー対応で Interactions API の JSON 構造化出力を実行する。"""
+        client = self._ensure_v1_client()
+        candidate_models = list(
+            dict.fromkeys([self._settings.gemini_model, *self._settings.fallback_gemini_models])
+        )
+
+        interaction = None
+        last_error: Exception | None = None
+        for model_name in candidate_models:
+            # 高可用フォールバックモデル群では一時的 503 に対し再試行を最大3回許容する
+            max_tries = 3 if model_name.startswith("gemini-3.5-") else 1
+            for attempt in range(max_tries):
+                try:
+                    # Gemini 4 モデル仕様に準拠し、temperature / top_p / top_k は指定しない
+                    interaction = client.interactions.create(
+                        model=model_name,
+                        system_instruction=system_instruction,
+                        input=prompt,
+                        response_format={
+                            "type": "text",
+                            "mime_type": "application/json",
+                            "schema": json_schema,
+                        },
+                    )
+                    self.last_used_model = model_name
+                    break
+                except Exception as exc:
+                    last_error = exc
+                    if not _is_transient_capacity_error(exc):
+                        raise
+                    if _is_permanent_model_unavailable(exc):
+                        break
+                    if attempt + 1 < max_tries:
+                        time.sleep(2.5 * (attempt + 1))
+            if interaction is not None:
+                break
+        if interaction is None and last_error is not None:
+            raise last_error
+
+        output_text = str(getattr(interaction, "output_text", "") or "") if interaction else ""
+        if not output_text:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("Gemini Interactions API から空の応答が返却されました。")
+        return output_text
+
     def evaluate_investment_gate(
         self,
         entries: list[HorseEntry],
         scored_horses: list[ScoredHorse],
         exotic_candidates: list[ExoticTicketCandidate] | None = None,
         score_mode: ScoreMode = "benter",
+        feedback_bundle: FeedbackContextBundle | None = None,
     ) -> InvestmentDecision:
         """プレイアビリティ考慮済みEV閾値および Gemini Decision 1 で参戦可否とペースを判定する。"""
         pre_market_pure = score_mode == "pure" and is_uniform_dummy_odds(entries)
@@ -309,6 +401,7 @@ class GeminiRaceAnalyzer:
             scored_horses,
             exotic_candidates,
             score_mode=score_mode,
+            feedback_bundle=feedback_bundle,
         )
         client = self._ensure_v1beta_client()
 
@@ -370,6 +463,7 @@ class GeminiRaceAnalyzer:
         decision: InvestmentDecision,
         exotic_candidates: list[ExoticTicketCandidate] | None = None,
         score_mode: ScoreMode = "benter",
+        feedback_bundle: FeedbackContextBundle | None = None,
     ) -> RaceStrategyReport:
         """Interactions API の構造化出力を用いて最終買い目戦略レポートを生成する。"""
         context_text = format_race_context(
@@ -377,59 +471,29 @@ class GeminiRaceAnalyzer:
             scored_horses,
             exotic_candidates,
             score_mode=score_mode,
+            feedback_bundle=feedback_bundle,
         )
         prompt = (
             f"{context_text}\n\n"
             f"--- 事前判定ゲート結果 ---\n"
             f"想定ペースシナリオ: {decision.pace_scenario}\n"
             f"参戦推奨確率: {decision.invest_probability:.2f}\n\n"
-            "上記データに基づき、展開推論・本命馬・穴馬・リスク要因および"
-            "資金配分比率合計100%の推奨買い目を出力してください。"
+            "上記データ（過去回顧からの次走特注シグナル・同コース反省ルールを含む）に基づき、"
+            "展開推論・本命馬・穴馬・リスク要因および資金配分比率合計100%の推奨買い目を出力してください。"
         )
-
-        client = self._ensure_v1_client()
-        candidate_models = list(
-            dict.fromkeys([self._settings.gemini_model, *self._settings.fallback_gemini_models])
+        output_text = self._invoke_structured_interaction(
+            system_instruction=_SYSTEM_INSTRUCTION,
+            prompt=prompt,
+            json_schema=RaceStrategyReport.model_json_schema(),
         )
-
-        interaction = None
-        last_error: Exception | None = None
-        for model_name in candidate_models:
-            # 高可用フォールバックモデル群では一時的 503 に対し再試行を最大3回許容する
-            max_tries = 3 if model_name.startswith("gemini-3.5-") else 1
-            for attempt in range(max_tries):
-                try:
-                    # Gemini 4 モデル仕様に準拠し、temperature / top_p / top_k は指定しない
-                    interaction = client.interactions.create(
-                        model=model_name,
-                        system_instruction=_SYSTEM_INSTRUCTION,
-                        input=prompt,
-                        response_format={
-                            "type": "text",
-                            "mime_type": "application/json",
-                            "schema": RaceStrategyReport.model_json_schema(),
-                        },
-                    )
-                    self.last_used_model = model_name
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    if not _is_transient_capacity_error(exc):
-                        raise
-                    if _is_permanent_model_unavailable(exc):
-                        break
-                    if attempt + 1 < max_tries:
-                        time.sleep(2.5 * (attempt + 1))
-            if interaction is not None:
-                break
-        if interaction is None and last_error is not None:
-            raise last_error
-
-        output_text = str(getattr(interaction, "output_text", "") or "") if interaction else ""
-        if not output_text:
-            if last_error is not None:
-                raise last_error
-            raise RuntimeError("Gemini Interactions API から空の応答が返却されました。")
-
         raw_report = RaceStrategyReport.model_validate_json(output_text)
         return sanitize_strategy_report(raw_report, entries, scored_horses)
+
+    def synthesize_race_review(self, post_mortem_prompt: str) -> GeminiPostMortemOutput:
+        """Interactions API の構造化出力を用いて事後レース回顧・敗因診断・次走教訓を生成する。"""
+        output_text = self._invoke_structured_interaction(
+            system_instruction=_REVIEW_SYSTEM_INSTRUCTION,
+            prompt=post_mortem_prompt,
+            json_schema=GeminiPostMortemOutput.model_json_schema(),
+        )
+        return GeminiPostMortemOutput.model_validate_json(output_text)
