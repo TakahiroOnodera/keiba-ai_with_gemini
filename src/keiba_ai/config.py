@@ -59,6 +59,20 @@ class Settings(BaseModel):
         le=1.0,
         description="Decisions API の参戦確率 (noul) 最小閾値",
     )
+    enable_feedback_ev_adjustment: bool = Field(
+        default=True,
+        description="過去回顧シグナルに基づく次走定量勝率・EVの上限付き微小補正を有効化するか",
+    )
+    max_feedback_logit_delta: float = Field(
+        default=0.10,
+        ge=0.0,
+        le=0.30,
+        description="回顧シグナルによる1頭あたり最大ロジット補正幅（過学習防止ガードレール）",
+    )
+    auto_gemini_review_on_ledger: bool = Field(
+        default=True,
+        description="結果取込時に実戦台帳登録レースかつAPIキー設定済みならGemini深掘り回顧を自動実行するか",
+    )
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> Settings:
@@ -82,6 +96,11 @@ class Settings(BaseModel):
             duckdb_path = PROJECT_ROOT / duckdb_path
         min_ev = float(os.getenv("KEIBA_MIN_EXPECTED_VALUE", "1.05"))
         min_prob = float(os.getenv("KEIBA_MIN_DECISION_PROB", "0.55"))
+        fb_ev_raw = os.getenv("KEIBA_ENABLE_FEEDBACK_EV", "true").strip().lower()
+        enable_fb_ev = fb_ev_raw not in ("0", "false", "no", "off")
+        max_fb_delta = float(os.getenv("KEIBA_MAX_FEEDBACK_LOGIT_DELTA", "0.10"))
+        auto_gem_raw = os.getenv("KEIBA_AUTO_GEMINI_REVIEW", "true").strip().lower()
+        auto_gem_rev = auto_gem_raw not in ("0", "false", "no", "off")
 
         return cls(
             gemini_api_key=secret_key,
@@ -90,4 +109,7 @@ class Settings(BaseModel):
             duckdb_path=duckdb_path,
             min_expected_value=min_ev,
             min_decision_prob=min_prob,
+            enable_feedback_ev_adjustment=enable_fb_ev,
+            max_feedback_logit_delta=max_fb_delta,
+            auto_gemini_review_on_ledger=auto_gem_rev,
         )

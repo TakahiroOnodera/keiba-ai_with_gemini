@@ -47,6 +47,7 @@ from keiba_ai.pipeline import (
     execute_live_race_pipeline,
     scan_live_day_races,
 )
+from keiba_ai.review.engine import run_race_review
 from keiba_ai.schemas import ScoreMode
 from keiba_ai.web.server import DashboardApp, serve_dashboard
 
@@ -67,6 +68,8 @@ _SUBCOMMANDS = {
     "scan-day",
     "ledger-record",
     "ledger-status",
+    "review-race",
+    "review-status",
     "enrich",
     "rebuild-features",
     "dutching",
@@ -138,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["benter", "pure"],
         default="benter",
         help="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照・純粋ML単独）",
+    )
+    predict_parser.add_argument(
+        "--no-feedback-ev",
+        action="store_true",
+        help="過去回顧シグナルによる定量勝率・EVへの微小補正をOFFにする（プロンプト注入のみ維持）",
     )
 
     # train サブコマンド
@@ -578,6 +586,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=PROJECT_ROOT / "models" / "lgbm_win.txt",
         help="学習済み LightGBM モデルファイルパス",
     )
+    live_parser.add_argument(
+        "--no-feedback-ev",
+        action="store_true",
+        help="過去回顧シグナルによる定量勝率・EVへの微小補正をOFFにする（プロンプト注入のみ維持）",
+    )
 
     # scan-day サブコマンド
     scan_parser = subparsers.add_parser(
@@ -668,6 +681,47 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "ledger-status",
         help="実戦ベット台帳の自動精算を実行し、通算ROI・資産推移・モード別成績を表示する",
+    )
+
+    # review-race サブコマンド
+    rev_parser = subparsers.add_parser(
+        "review-race",
+        help="確定レースのAI自動回顧（敗因分類・次走妙味馬/危険人気馬抽出・反省ルール生成）を実行する",
+    )
+    rev_parser.add_argument("--race-id", type=str, required=True, help="回顧対象の確定レースID")
+    rev_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Gemini API を呼び出さず API コスト 0 の定量自動回顧のみを実行する",
+    )
+    rev_parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="通常レースは定量回顧・実戦台帳参戦レースのみ Gemini 深掘り回顧へ自動昇格する",
+    )
+    rev_parser.add_argument(
+        "--gemini-model",
+        type=str,
+        default=None,
+        help="Interactions API モデルの上書き指定",
+    )
+    rev_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="事前スナップショット未存在時のフォールバック推論モデルパス",
+    )
+
+    # review-status サブコマンド
+    rev_stat_parser = subparsers.add_parser(
+        "review-status",
+        help="蓄積された自動回顧レポート・勝敗要因内訳・直近の次走妙味特注馬リストを表示する",
+    )
+    rev_stat_parser.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="表示する直近回顧および次走特注馬の最大件数",
     )
 
     # enrich サブコマンド
@@ -854,7 +908,9 @@ def run_cli(argv: list[str] | None = None) -> str:
                 feature_store=DuckDBFeatureStore(repo),
                 html_text=raw_html,
                 norm_race_id=args.race_id,
+                settings=settings,
             )
+            saved_rev = repo.get_race_review(args.race_id)
             res_summary = {
                 "race_id": args.race_id,
                 "race_name": parsed_res.race_name,
@@ -862,6 +918,9 @@ def run_cli(argv: list[str] | None = None) -> str:
                 "ingested_completed_horses": len(parsed_res.pre_race_entries),
                 "ingested_payouts": len(parsed_res.payouts),
                 "race_class_code": parsed_res.race_class_code,
+                "review_mode": saved_rev.review_mode if saved_rev else None,
+                "review_failure_category": saved_rev.failure_category if saved_rev else None,
+                "extracted_horse_signals": len(saved_rev.horse_signals) if saved_rev else 0,
             }
             return json.dumps(res_summary, ensure_ascii=False, indent=2)
 
@@ -896,6 +955,7 @@ def run_cli(argv: list[str] | None = None) -> str:
             )
             store = DuckDBFeatureStore(repo)
             lr_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            lr_fb_ev = False if args.no_feedback_ev else None
             live_resp = execute_live_race_pipeline(
                 repository=repo,
                 feature_store=store,
@@ -910,6 +970,7 @@ def run_cli(argv: list[str] | None = None) -> str:
                 total_budget=args.budget,
                 portfolio_mode=args.mode,
                 include_exotic_odds=not bool(args.no_exotic_odds),
+                enable_feedback_ev=lr_fb_ev,
             )
             if args.record_ledger:
                 rec_mode = (
@@ -1008,10 +1069,39 @@ def run_cli(argv: list[str] | None = None) -> str:
         if args.command == "ledger-status":
             return repo.get_bet_ledger_summary().model_dump_json(indent=2)
 
+        if args.command == "review-race":
+            if args.gemini_model:
+                settings = settings.model_copy(
+                    update={"gemini_model": normalize_gemini_model(args.gemini_model)}
+                )
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            analyzer = GeminiRaceAnalyzer(settings=settings)
+            prefer_gem: bool | None
+            if args.dry_run:
+                prefer_gem = False
+            elif args.auto:
+                prefer_gem = None
+            else:
+                prefer_gem = True
+            rev_rep = run_race_review(
+                repository=repo,
+                race_id=args.race_id,
+                predictor=predictor,
+                analyzer=analyzer,
+                settings=settings,
+                prefer_gemini=prefer_gem,
+            )
+            return rev_rep.model_dump_json(indent=2)
+
+        if args.command == "review-status":
+            lim = max(1, min(100, int(args.limit)))
+            return repo.get_review_loop_summary(limit_recent=lim).model_dump_json(indent=2)
+
         if args.command == "crawl-history":
             crawler = HistoricalJraCrawler(
                 repository=repo,
                 min_interval_sec=args.interval,
+                settings=settings,
             )
             batch_sum = crawler.crawl_period(
                 start_date=args.start_date,
@@ -1053,10 +1143,12 @@ def run_cli(argv: list[str] | None = None) -> str:
             if args.enrich:
                 DuckDBFeatureStore(repo).enrich_race_in_db(race_id=args.race_id)
             pred_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            fb_ev_flag = False if args.no_feedback_ev else None
             pred_result = pipeline.run_race(
                 race_id=args.race_id,
                 dry_run=args.dry_run,
                 score_mode=pred_mode,
+                enable_feedback_ev=fb_ev_flag,
             )
             return pred_result.model_dump_json(indent=2)
 

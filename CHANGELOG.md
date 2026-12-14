@@ -4,6 +4,18 @@
 
 ---
 
+## [1.8.0] - 2026-12-14
+
+### 追加 (Added)
+- **2段階 AI 自動レース回顧 & 次走反省フィードバック閉ループ (`src/keiba_ai/review/engine.py`, `pipeline.py`, `crawler.py`, `gemini/analyzer.py`, `repository.py`)**
+  - **事前予測スナップショット自動保存 (`prediction_snapshots`)**: `predict` / `live-race` / `scan-day` 実行時に推定勝率・純粋ML乖離・想定ペース・Gemini `RaceStrategyReport` を冪等保存（確定後の事後上書きやフル戦略に対する Dry-Run 上書きを自動防止）
+  - **APIコスト0の定量自動回顧 & 台帳参戦レース自動 Gemini 深掘り回顧 (`race_reviews`, `horse_review_signals`)**: `import-result-html` / `crawl-history` / Web 結果回収時に全レースで実績テレメトリ（前後半ペース差・3〜4角外回しロス・対レース上がり優位度・枠順/脚質バイアス）と事前予測を即時突合し、勝因・敗因分類（`pace_misread` / `track_frame_bias` / `market_overtrust` / `missed_opportunity` 等）および **次走妙味馬 (`next_out_value`)**・**次走過剰人気警戒馬 (`overbet_trap`)** を自動抽出。さらに `bet_ledger` 記録レース（または明示指定レース）では Gemini Interactions API 構造化出力による深掘り回顧とコース別反省ルール（`course_lesson`）へ自動昇格
+  - **ゼロリーク Point-in-Time 次走自動フィードバック注入 & 上限付き微小EV補正**: 次回推論時に `source_race_id < target_race_id` かつ直近2走以内の有効シグナル（3走目以降は自動失効）と同コース距離帯の反省ルールを検索し、`GeminiRaceAnalyzer` の推論コンテキストへ自動注入するとともに、過学習防止ガードレール付き（デフォルト最大ロジット幅 `±0.10`・ON/OFF切替対応）の微小勝率・EV補正を統合
+- **CLI サブコマンド & Web ダッシュボード拡張 (`review-race`, `review-status`, `--no-feedback-ev`, `GET /api/reviews`, `POST /api/review-race`)**
+  - CLI に `review-race`（`--dry-run` / `--auto` 対応）・`review-status`・`--no-feedback-ev` を追加し、Web クオンツダッシュボードに「AI自動回顧 & 次走反省ループ」パネル、回顧実行ボタン、微小EV補正トグル、出馬表・スクリーナー上の `★次走特注` / `⚠恵まれ警戒` バッジを追加
+
+---
+
 ## [1.7.0] - 2026-12-12
 
 ### 追加・モデル刷新 (Added & 36-Feature 3-Season Retrained)
