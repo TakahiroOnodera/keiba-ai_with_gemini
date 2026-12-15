@@ -21,6 +21,16 @@ _DEFAULT_DECISION_MODEL = "gemini-decision-1"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def resolve_default_model_path() -> Path:
+    """環境変数 KEIBA_MODEL_PATH または標準の LightGBM モデル保存パスを解決する。"""
+    default_model = str(PROJECT_ROOT / "models" / "lgbm_win.txt")
+    raw_model_path = os.getenv("KEIBA_MODEL_PATH", default_model).strip() or default_model
+    resolved = Path(raw_model_path)
+    if not resolved.is_absolute():
+        resolved = PROJECT_ROOT / resolved
+    return resolved
+
+
 def normalize_gemini_model(model_name: str) -> str:
     """非推奨レガシーモデル指定時に現行推奨モデル (gemini-4-hydrogen) へ自動置換する。"""
     cleaned = model_name.strip()
@@ -51,6 +61,10 @@ class Settings(BaseModel):
     duckdb_path: Path = Field(
         default=Path("data/keiba.duckdb"),
         description="ローカル DuckDB ファイルの保存パス",
+    )
+    model_path: Path = Field(
+        default_factory=resolve_default_model_path,
+        description="学習済み LightGBM モデルファイルの保存パス",
     )
     min_expected_value: float = Field(
         default=1.05,
@@ -153,6 +167,7 @@ class Settings(BaseModel):
             gemini_model=normalize_gemini_model(raw_model),
             decision_model=decision_model or _DEFAULT_DECISION_MODEL,
             duckdb_path=duckdb_path,
+            model_path=resolve_default_model_path(),
             min_expected_value=min_ev,
             min_decision_prob=min_prob,
             enable_feedback_ev_adjustment=enable_fb_ev,
