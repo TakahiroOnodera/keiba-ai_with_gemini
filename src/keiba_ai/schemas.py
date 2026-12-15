@@ -1165,8 +1165,8 @@ class AlphaHackConfig(BaseModel):
         description="① 当日リアルタイム馬場バイアス（同日・同場・同馬場の直前R傾向）動的補正",
     )
     enable_crowd_ai_shield: bool = Field(
-        default=True,
-        description="② 大衆AIプロキシによるAI過剰人気トラップ減点＆非混雑アルファ加点",
+        default=False,
+        description="② 大衆AIプロキシ過剰人気トラップ減点＆非混雑加点（既定OFF）",
     )
     enable_trouble_notes_alpha: bool = Field(
         default=True,
@@ -1207,7 +1207,15 @@ class AlphaHackConfig(BaseModel):
     @classmethod
     def all_enabled(cls, max_delta: float = 0.22) -> AlphaHackConfig:
         """全市場ハック施策をONにした設定を返す。"""
-        return cls(max_alpha_total_logit_delta=max_delta)
+        return cls(
+            enable_intraday_track_bias=True,
+            enable_crowd_ai_shield=True,
+            enable_trouble_notes_alpha=True,
+            enable_odds_momentum_guard=True,
+            enable_pace_correlated_exotics=True,
+            enable_market_selectivity_gate=True,
+            max_alpha_total_logit_delta=max_delta,
+        )
 
     def enabled_module_names(self) -> list[AlphaModuleName]:
         """現在有効な施策識別子リストを返す。"""
