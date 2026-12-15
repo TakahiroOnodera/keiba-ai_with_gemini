@@ -853,7 +853,56 @@ class LiveDayRaceItem(BaseModel):
     venue_name: str = Field(description="開催競馬場名（例: 阪神 / 中山 / 東京）")
     race_number: int = Field(ge=1, le=12, description="レース番号 (1〜12)")
     race_name: str = Field(default="", description="レース名（取得できた場合）")
+    post_time: str = Field(
+        default="",
+        description="発走予定時刻 (HH:MM 形式、未取得時は空文字)",
+    )
+    is_result_available: bool = Field(
+        default=False,
+        description="一覧HTML上で確定結果リンク (result.html) が検出されたか",
+    )
+    is_win5_leg: bool = Field(
+        default=False,
+        description="一覧HTML上で明示的なWIN5対象バッジが検出されたか",
+    )
     label: str = Field(description="UI表示用ラベル")
+
+
+class IntradaySyncSummary(BaseModel):
+    """当日推論前に自動実行した先行確定レース結果・ラップ・制裁備考の同期サマリー。"""
+
+    kaisai_date: str = Field(description="対象開催日 (YYYYMMDD)")
+    venue_filter: str = Field(default="", description="対象開催場フィルタ（空文字は全場）")
+    before_race_number: int = Field(
+        default=12,
+        ge=1,
+        le=13,
+        description="同期対象としたレース番号上限（この番号未満の先行Rを同期）",
+    )
+    already_ingested_races: int = Field(
+        default=0,
+        ge=0,
+        description="すでにDuckDBへ確定結果が取込済みで通信スキップしたレース数",
+    )
+    newly_synced_races: int = Field(
+        default=0,
+        ge=0,
+        description="新規に確定結果HTMLを取得・テレメトリ/払戻/回顧まで格納したレース数",
+    )
+    synced_race_ids: list[str] = Field(
+        default_factory=list,
+        description="新規同期された時系列正規化 race_id リスト",
+    )
+    skipped_uncompleted_races: int = Field(
+        default=0,
+        ge=0,
+        description="未発走または結果未確定のためスキップしたレース数",
+    )
+    settled_ledger_tickets: int = Field(
+        default=0,
+        ge=0,
+        description="結果同期に伴い自動精算された実戦ベット台帳レコード数",
+    )
 
 
 class LiveRacePipelineResponse(BaseModel):
@@ -874,6 +923,10 @@ class LiveRacePipelineResponse(BaseModel):
     ingested_market_odds: int = Field(
         ge=0,
         description="一括取得した単勝・複勝・連勝式実オッズ総件数",
+    )
+    intraday_sync: IntradaySyncSummary | None = Field(
+        default=None,
+        description="推論前に自動実行した当日先行確定レース同期サマリー（未実行時は None）",
     )
     prediction: HybridPipelineResult = Field(description="ハイブリッド推論結果")
     portfolio: TicketPortfolioSheet = Field(description="JRA 100円単位の推奨購入シート")
@@ -929,6 +982,10 @@ class DayRaceScanReport(BaseModel):
     scanned_races: int = Field(ge=0, description="正常スキャン完了レース数")
     skipped_races: int = Field(ge=0, description="障害・中止等でスキップしたレース数")
     invest_recommended_count: int = Field(ge=0, description="参戦推奨と判定されたお宝レース数")
+    intraday_sync: IntradaySyncSummary | None = Field(
+        default=None,
+        description="スキャン前に自動実行した当日先行確定レース同期サマリー（未実行時は None）",
+    )
     rankings: list[DayRaceScanItem] = Field(
         default_factory=list,
         description="参戦推奨・期待値・歪み倍率降順のレースランキング",
@@ -1300,6 +1357,182 @@ class AblationStudyReport(BaseModel):
         default="",
         description="アブレーション結果に基づく施策継続・廃止の推奨サマリー",
     )
+
+
+Win5StrategyMode = Literal["ev_anti_crowd", "balanced", "hit_prob"]
+
+
+class Win5LegCandidate(BaseModel):
+    """WIN5 各対象レースにおける出走馬の真の勝率・大衆WIN5シェア・エッジ評価。"""
+
+    horse_number: int = Field(ge=1, le=18, description="馬番")
+    horse_name: str = Field(description="馬名")
+    odds: float = Field(ge=1.0, description="単勝オッズ")
+    model_win_prob: float = Field(ge=0.0, le=1.0, description="市場ハック統合後の推定勝率")
+    crowd_ai_prob: float = Field(ge=0.0, le=1.0, description="大衆AIプロキシ想定勝率")
+    public_win5_share: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="WIN5投票プール内の推定大衆支持シェア",
+    )
+    win5_edge_ratio: float = Field(
+        ge=0.0,
+        description="WIN5期待値エッジ倍率 (model_win_prob / public_win5_share)",
+    )
+    utility_score: float = Field(
+        ge=0.0,
+        description="的中率と逆張りエッジを統合したフォーメーション採用効用値",
+    )
+    selected_in_formation: bool = Field(
+        default=False,
+        description="予算最適フォーメーションに採用されたか",
+    )
+    alpha_tags: list[str] = Field(
+        default_factory=list,
+        description="付与された市場ハック・回顧タグ一覧",
+    )
+
+
+class Win5LegAnalysis(BaseModel):
+    """WIN5 の1対象レース（Leg 1〜5）の難度構造および選定フォーメーション馬リスト。"""
+
+    leg_number: int = Field(ge=1, le=5, description="WIN5 レース順 (1〜5)")
+    site_race_id: str = Field(description="サイト固有12桁レースID (オフライン時は空文字可)")
+    norm_race_id: str = Field(description="時系列正規化レースID")
+    venue_name: str = Field(description="開催競馬場名")
+    race_number: int = Field(ge=1, le=12, description="レース番号")
+    post_time: str = Field(default="", description="発走時刻 (HH:MM)")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="正規化コース名")
+    track_condition: str = Field(description="馬場状態")
+    head_count: int = Field(ge=1, description="出走頭数")
+    is_handicap_or_chaos: bool = Field(
+        default=False,
+        description="ハンデ戦または高エントロピー・カオス波乱条件か",
+    )
+    selectivity_regime: str = Field(
+        default="neutral",
+        description="市場選別レジーム (hyper_efficient_skip / neutral / chaos_alpha_edge)",
+    )
+    favorite_is_ai_trap: bool = Field(
+        default=False,
+        description="1番人気または大衆AI1位が過剰人気トラップと判定されたか",
+    )
+    selected_horse_numbers: list[int] = Field(
+        default_factory=list,
+        description="フォーメーションに採用された馬番リスト",
+    )
+    selected_horse_names: list[str] = Field(
+        default_factory=list,
+        description="フォーメーションに採用された馬名リスト",
+    )
+    leg_hit_prob: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="採用馬群による当該レース突破確率",
+    )
+    leg_public_share: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="採用馬群の大衆WIN5シェア合計",
+    )
+    leg_role_label: str = Field(description="フォーメーション上の役割ラベル")
+    candidates: list[Win5LegCandidate] = Field(
+        default_factory=list,
+        description="効用値降順の出走馬候補一覧",
+    )
+
+
+class Win5CombinationTicket(BaseModel):
+    """WIN5 フォーメーション内の個別5連勝単票目（高EV上位表示用）。"""
+
+    combination: str = Field(description="5レースの馬番組合せ (例: 3-7-2-11-5)")
+    horse_numbers: list[int] = Field(description="Leg 1〜5 の馬番リスト")
+    hit_prob: float = Field(ge=0.0, le=1.0, description="5連勝同時的中確率")
+    estimated_payout_yen: int = Field(ge=100, description="100円あたりの推定払戻金 (円)")
+    expected_value: float = Field(ge=0.0, description="100円あたりの期待値倍率")
+
+
+class Win5SimulationReport(BaseModel):
+    """WIN5 専用期待値シミュレーション＆予算最適・大衆AI逆張りフォーメーション結果。"""
+
+    kaisai_date: str = Field(description="対象開催日 (YYYYMMDD)")
+    strategy_mode: str = Field(description="最適化モード (ev_anti_crowd / balanced / hit_prob)")
+    score_mode: str = Field(description="勝率推論モード (benter / pure)")
+    budget_yen: int = Field(ge=100, description="上限予算 (円)")
+    pool_yen: int = Field(ge=1_000_000, description="想定WIN5総発売金額 (円)")
+    carryover_yen: int = Field(ge=0, description="キャリーオーバー金額 (円)")
+    effective_return_rate: float = Field(
+        ge=0.0,
+        description="キャリーオーバー込み実効還元率 (通常 0.70 + CO/売上)",
+    )
+    leg_counts: list[int] = Field(description="Leg 1〜5 のフォーメーション選定頭数")
+    total_tickets: int = Field(ge=1, description="フォーメーション総点数")
+    total_cost_yen: int = Field(ge=100, description="フォーメーション総購入金額 (円)")
+    formation_hit_prob: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="フォーメーション全体のWIN5的中（5レース全突破）確率",
+    )
+    formation_expected_return_yen: int = Field(
+        ge=0,
+        description="フォーメーション全体の期待回収金額 (円)",
+    )
+    formation_ev: float = Field(
+        ge=0.0,
+        description="フォーメーション全体の期待値倍率 (期待回収額 / 総購入額)",
+    )
+    median_estimated_payout_yen: int = Field(
+        ge=100,
+        description="フォーメーション内買い目の推定配当中央値 (円)",
+    )
+    chaos_leg_count: int = Field(ge=0, le=5, description="波乱・ハンデ・カオス対象レース数")
+    ai_trap_favorite_count: int = Field(
+        ge=0,
+        le=5,
+        description="1番人気/大衆AI1位が危険トラップと判定されたレース数",
+    )
+    single_banker_count: int = Field(
+        ge=0,
+        le=5,
+        description="1頭シングル突破軸として選定されたレース数",
+    )
+    win5_attractiveness_score: float = Field(
+        ge=0.0,
+        le=100.0,
+        description="WIN5 総合参戦魅力度スコア (0〜100)",
+    )
+    recommended_action: str = Field(
+        description="参戦推奨アクション (invest_win5 / small_formation / skip_win5)"
+    )
+    recommendation_reason_ja: str = Field(description="WIN5 参戦・見送りの定量根拠要約")
+    intraday_sync: IntradaySyncSummary | None = Field(
+        default=None,
+        description="実行前に同期した当日先行確定レース結果サマリー",
+    )
+    legs: list[Win5LegAnalysis] = Field(description="Leg 1〜5 の各レース分析・選定馬")
+    top_combinations: list[Win5CombinationTicket] = Field(
+        default_factory=list,
+        description="フォーメーション内の高期待値上位組合せ一覧",
+    )
+
+
+class Win5WeekendComparisonReport(BaseModel):
+    """土曜 vs 日曜など2開催日の WIN5 構造的期待値・参戦優位度の定量比較レポート。"""
+
+    primary_date: str = Field(description="比較対象日A (例: 土曜 YYYYMMDD)")
+    compare_date: str = Field(description="比較対象日B (例: 日曜 YYYYMMDD)")
+    primary_report: Win5SimulationReport = Field(description="対象日AのWIN5シミュレーション")
+    compare_report: Win5SimulationReport = Field(description="対象日BのWIN5シミュレーション")
+    recommended_date: str = Field(
+        description="より参戦期待値が高い推奨開催日 (YYYYMMDD または skip_both)"
+    )
+    ev_advantage_ratio: float = Field(
+        ge=0.0,
+        description="推奨日の非推奨日に対するフォーメーションEV優位倍率",
+    )
+    score_diff: float = Field(description="魅力度スコア差 (compare - primary)")
+    comparison_summary_ja: str = Field(description="2開催日のWIN5構造比較・結論サマリー")
 
 
 FeedbackContextBundle.model_rebuild()

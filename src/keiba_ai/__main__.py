@@ -47,10 +47,12 @@ from keiba_ai.pipeline import (
     HybridKeibaPipeline,
     execute_live_race_pipeline,
     scan_live_day_races,
+    sync_intraday_prior_results,
 )
 from keiba_ai.review.engine import run_race_review
-from keiba_ai.schemas import ScoreMode
+from keiba_ai.schemas import ScoreMode, Win5StrategyMode
 from keiba_ai.web.server import DashboardApp, serve_dashboard
+from keiba_ai.win5 import compare_win5_days, run_win5_simulation
 
 _SUBCOMMANDS = {
     "predict",
@@ -68,6 +70,8 @@ _SUBCOMMANDS = {
     "live-races",
     "live-race",
     "scan-day",
+    "sync-intraday",
+    "win5",
     "ledger-record",
     "ledger-status",
     "review-race",
@@ -96,6 +100,16 @@ def _add_alpha_cli_args(target_parser: argparse.ArgumentParser) -> None:
         type=str,
         default="",
         help="指定した市場ハック施策のみをONにして単体検証する（none 指定で全施策OFF）",
+    )
+
+
+def _add_sync_intraday_cli_args(target_parser: argparse.ArgumentParser) -> None:
+    """推論前の当日先行確定R自動同期トグル (--sync-intraday) を追加する。"""
+    target_parser.add_argument(
+        "--sync-intraday",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="予想前に同日の未取込・確定済み先行R結果を自動取得し馬場バイアス・台帳を更新",
     )
 
 
@@ -673,6 +687,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="過去回顧シグナルによる定量勝率・EVへの微小補正をOFFにする（プロンプト注入のみ維持）",
     )
+    _add_sync_intraday_cli_args(live_parser)
     _add_alpha_cli_args(live_parser)
 
     # scan-day サブコマンド
@@ -713,7 +728,113 @@ def build_parser() -> argparse.ArgumentParser:
         default=PROJECT_ROOT / "models" / "lgbm_win.txt",
         help="学習済み LightGBM モデルファイルパス",
     )
+    _add_sync_intraday_cli_args(scan_parser)
     _add_alpha_cli_args(scan_parser)
+
+    # sync-intraday サブコマンド
+    sync_parser = subparsers.add_parser(
+        "sync-intraday",
+        help="指定開催日の未取込・確定済み先行レース結果を一括同期し馬場バイアス・台帳・回顧を更新",
+    )
+    sync_parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="対象開催日 (YYYY-MM-DD または YYYYMMDD、省略時は日本時間の本日)",
+    )
+    sync_parser.add_argument(
+        "--before-race",
+        type=int,
+        default=12,
+        help="この番号未満の先行レースを同期する (例: 11 指定で 1R〜10R を同期、13 で全12R)",
+    )
+    sync_parser.add_argument("--venue", type=str, default="", help="開催場フィルタ（例: 阪神）")
+    sync_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.2,
+        help="HTTP リクエスト最小間隔（1.0秒以上）",
+    )
+
+    # win5 サブコマンド
+    win5_parser = subparsers.add_parser(
+        "win5",
+        help="WIN5 専用期待値シミュレーション・大衆AI逆張りフォーメーション生成・土日比較を実行",
+    )
+    win5_parser.add_argument(
+        "--date",
+        type=str,
+        default=None,
+        help="対象開催日 (YYYY-MM-DD または YYYYMMDD、省略時は日本時間の本日)",
+    )
+    win5_parser.add_argument(
+        "--compare-date",
+        type=str,
+        default=None,
+        help="比較開催日 (指定時は土曜 vs 日曜など2開催日の定量WIN5期待値比較レポートを出力)",
+    )
+    win5_parser.add_argument(
+        "--races",
+        type=str,
+        default="",
+        help="対象5レースのカンマ区切り明示指定 (省略時は開催日一覧から自動特定)",
+    )
+    win5_parser.add_argument("--budget", type=int, default=5_000, help="WIN5 上限予算（円）")
+    win5_parser.add_argument(
+        "--pool-yen",
+        type=int,
+        default=600_000_000,
+        help="想定WIN5総発売金額（円・デフォルト 6億円）",
+    )
+    win5_parser.add_argument(
+        "--carryover-yen",
+        type=int,
+        default=0,
+        help="対象日のキャリーオーバー金額（円）",
+    )
+    win5_parser.add_argument(
+        "--compare-carryover-yen",
+        type=int,
+        default=0,
+        help="--compare-date 側のキャリーオーバー金額（円）",
+    )
+    win5_parser.add_argument(
+        "--strategy-mode",
+        choices=["ev_anti_crowd", "balanced", "hit_prob"],
+        default="ev_anti_crowd",
+        help="最適化方針 (ev_anti_crowd: 大衆AI逆張りEV最適 / balanced / hit_prob)",
+    )
+    win5_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter / pure）",
+    )
+    win5_parser.add_argument(
+        "--max-per-leg",
+        type=int,
+        default=6,
+        help="1レースあたりの最大採用候補頭数 (1〜8)",
+    )
+    win5_parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="外部通信を行わず DuckDB 内の登録済みレースデータのみでシミュレーションする",
+    )
+    win5_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.2,
+        help="HTTP リクエスト最小間隔（1.0秒以上）",
+    )
+    win5_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="学習済み LightGBM モデルファイルパス",
+    )
+    _add_sync_intraday_cli_args(win5_parser)
+    _add_alpha_cli_args(win5_parser)
 
     # import-odds サブコマンド
     odds_parser = subparsers.add_parser(
@@ -1061,6 +1182,7 @@ def run_cli(argv: list[str] | None = None) -> str:
                 include_exotic_odds=not bool(args.no_exotic_odds),
                 enable_feedback_ev=lr_fb_ev,
                 alpha_config=lr_alpha,
+                sync_intraday=bool(args.sync_intraday),
             )
             if args.record_ledger:
                 rec_mode = (
@@ -1108,8 +1230,99 @@ def run_cli(argv: list[str] | None = None) -> str:
                 total_budget=args.budget,
                 include_exotic_odds=not bool(args.no_exotic_odds),
                 alpha_config=sc_alpha,
+                sync_intraday=bool(args.sync_intraday),
             )
             return scan_rep.model_dump_json(indent=2)
+
+        if args.command == "sync-intraday":
+            jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+            kdt = (args.date or jst_today).strip().replace("-", "")
+            fetcher = RateLimitedHtmlFetcher(min_interval_sec=args.interval)
+            analyzer = GeminiRaceAnalyzer(settings=settings)
+            store = DuckDBFeatureStore(repo)
+            sync_res = sync_intraday_prior_results(
+                repository=repo,
+                feature_store=store,
+                fetcher=fetcher,
+                kaisai_date=kdt,
+                before_race_number=max(1, min(13, args.before_race)),
+                venue_filter=args.venue,
+                settings=settings,
+                analyzer=analyzer,
+            )
+            return sync_res.model_dump_json(indent=2)
+
+        if args.command == "win5":
+            jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+            kdt = (args.date or jst_today).strip().replace("-", "")
+            w5_fetcher = (
+                None if args.offline else RateLimitedHtmlFetcher(min_interval_sec=args.interval)
+            )
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            analyzer = GeminiRaceAnalyzer(settings=settings)
+            pipeline = HybridKeibaPipeline(
+                repository=repo,
+                predictor=predictor,
+                analyzer=analyzer,
+                settings=settings,
+            )
+            store = DuckDBFeatureStore(repo)
+            w5_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            raw_strat_m = str(args.strategy_mode)
+            w5_strat: Win5StrategyMode = (
+                "hit_prob"
+                if raw_strat_m == "hit_prob"
+                else ("balanced" if raw_strat_m == "balanced" else "ev_anti_crowd")
+            )
+            w5_alpha = parse_alpha_overrides(
+                settings.to_alpha_config(),
+                disable_csv=args.disable_alpha,
+                only_csv=args.only_alpha,
+            )
+            explicit_r = [s.strip() for s in str(args.races).split(",") if s.strip()] or None
+            if args.compare_date:
+                cmp_rep = compare_win5_days(
+                    repository=repo,
+                    feature_store=store,
+                    pipeline=pipeline,
+                    predictor=predictor,
+                    settings=settings,
+                    fetcher=w5_fetcher,
+                    primary_date=kdt,
+                    compare_date=str(args.compare_date).strip(),
+                    budget_yen=args.budget,
+                    pool_yen=args.pool_yen,
+                    primary_carryover_yen=args.carryover_yen,
+                    compare_carryover_yen=args.compare_carryover_yen,
+                    strategy_mode=w5_strat,
+                    score_mode=w5_sm,
+                    max_per_leg=args.max_per_leg,
+                    alpha_config=w5_alpha,
+                    sync_intraday=bool(args.sync_intraday) and not bool(args.offline),
+                    offline=bool(args.offline),
+                )
+                return cmp_rep.model_dump_json(indent=2)
+
+            w5_rep = run_win5_simulation(
+                repository=repo,
+                feature_store=store,
+                pipeline=pipeline,
+                predictor=predictor,
+                settings=settings,
+                fetcher=w5_fetcher,
+                kaisai_date=kdt,
+                explicit_races=explicit_r,
+                budget_yen=args.budget,
+                pool_yen=args.pool_yen,
+                carryover_yen=args.carryover_yen,
+                strategy_mode=w5_strat,
+                score_mode=w5_sm,
+                max_per_leg=args.max_per_leg,
+                alpha_config=w5_alpha,
+                sync_intraday=bool(args.sync_intraday) and not bool(args.offline),
+                offline=bool(args.offline),
+            )
+            return w5_rep.model_dump_json(indent=2)
 
         if args.command == "import-odds":
             if args.odds is not None:

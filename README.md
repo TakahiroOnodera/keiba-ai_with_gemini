@@ -1,6 +1,6 @@
 # keiba-ai_with_gemini
 
-**36次元ドメイン特徴量（競走格クラス補正指数・調教師/騎手PIT勝率・馬齢/牝馬・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **時代減衰重み付き LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ 履歴充実度連動・条件付き Benter 市場統合）**・**脱コモディティAI・市場ハック6施策スイート（当日馬場バイアス / 大衆AI逆張り / 制裁・不利備考PIT / 時系列オッズ防衛 / 展開相関MC連勝式 / 超効率市場選別ゲート + 個別ON/OFF・Ablation廃止判定基盤）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**当日全レース高EV歪みスクリーナー (`scan-day`) & 連勝式実オッズ歪み検知 & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**・**2段階 AI 自動レース回顧 & ゼロリーク次走反省フィードバック閉ループ**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.9.0`）。
+**36次元ドメイン特徴量（競走格クラス補正指数・調教師/騎手PIT勝率・馬齢/牝馬・鞍上強化/距離短縮ショック・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）**を用いた **時代減衰重み付き LightGBM 二値分類 × LambdaMART 着順ランキング学習アンサンブル**・**デュアル推論モード（オッズ完全非参照 Pure ML ⇄ 履歴充実度連動・条件付き Benter 市場統合）**・**脱コモディティAI・市場ハック6施策スイート（当日馬場バイアス / 大衆AI逆張り / 制裁・不利備考PIT / 時系列オッズ防衛 / 展開相関MC連勝式 / 超効率市場選別ゲート + 個別ON/OFF・Ablation廃止判定基盤）**・**当日先行確定レース自動同期 (`--sync-intraday`) & WIN5専用期待値シミュレーター（大衆AI逆張り5次元厳密フォーメーション最適化 & 土日比較）**・**2021年8月以降のJRA過去全レース再開対応クローラー & DuckDB ローカル特徴量ストア**・**当日全レース高EV歪みスクリーナー (`scan-day`) & 連勝式実オッズ歪み検知 & 混戦度別自動フォーメーション**・**実戦ベット台帳（自動精算スコアボード）**・**2段階 AI 自動レース回顧 & ゼロリーク次走反省フィードバック閉ループ**と **Gemini Interactions API / Decisions API** を統合したハイブリッド競馬予測・投資意思決定 AI システム（`v1.10.0`）。
 
 ## アーキテクチャ概要
 
@@ -9,10 +9,11 @@
 1. **データ基盤・Kaggle 4テーブル統合 / HTML 取得層 (`src/keiba_ai/data/`)**
    - **Kaggle JRA 4テーブル統合 & ゼロリーク特徴量 ETL (`kaggle_importer.py`)**: `kagglehub` を用いて公開 JRA データセット（`takamotoki/jra-horse-racing-dataset`）の **①レース結果 (`race_result.csv`)・②公式確定払戻 (`odds.csv`)・③ラップタイム (`laptime.csv`)・④コーナー通過順隊列 (`corner_passing_order.csv`)** を時系列正規化 `race_id` で自動突合。奇数100m距離（1700m/2500m等）の初手1F補正による600m換算ペース差や JRA 隊列記号 `(*a,b,c)` からの外回し並走ロス深度を抽出し、DuckDB ウィンドウ関数（`PRECEDING` / `LAG`）により当該レース情報を一切リークさせず26次元相当の過去走特徴量を高速生成
    - **日本語・英語 CSV 自動正規化 & スレッドセーフ DuckDB (`repository.py`)**: 出走表（`race_entries`）および公式確定払戻（`race_payouts`）を **Pydantic v2** で検証し、`RLock` + カーソル分離によりマルチスレッド環境でも安全に **DuckDB** へ冪等格納
-   - **2021年8月以降の JRA 過去全レース再開対応クローラー & ゼロリーク特徴量ストア (`crawler.py`, `scraper.py`, `feature_store.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および `<br>` / `<ul><li>` 複数行払戻（複勝・ワイド・同着を含む全7券種）・ラップ・コーナー外回し深度・制裁/不利備考（`realized_incident_note`）抽出に対応。3階層チェックポイント（月・開催日・レース単位）とサーキットブレーカーを備えた `crawl-history` により、2021年8月〜現在までの確定レースをサーバー負荷を抑えて段階収集し、事後実績テレメトリ（`race_telemetry`）と事前特徴量（`race_entries`）を分離保存することでターゲットリークなしで現役馬の特徴量と再学習用DBを自動更新
-2. **定量予測・デュアル推論（Pure ML / Benter）・脱コモディティAI市場ハック層 (`src/keiba_ai/ml/`, `src/keiba_ai/alpha/`)**
+   - **2021年8月以降の JRA 過去全レース再開対応クローラー & 当日先行確定R自動同期 (`crawler.py`, `scraper.py`, `feature_store.py`, `pipeline.py`)**: `EUC-JP` / `CP932` / `UTF-8` 自動判定および `<br>` / `<ul><li>` 複数行払戻（複勝・ワイド・同着を含む全7券種）・ラップ・コーナー外回し深度・制裁/不利備考（`realized_incident_note`）抽出に対応。さらに `live-race` / `scan-day` / `win5` 実行時に当日の未取込・確定済み先行レースを自動同期（`sync_intraday_prior_results`）し、当日馬場バイアス・台帳精算・自動回顧をワンクリック更新
+2. **定量予測・デュアル推論（Pure ML / Benter）・脱コモディティAI市場ハック & WIN5最適化層 (`src/keiba_ai/ml/`, `src/keiba_ai/alpha/`, `src/keiba_ai/win5/`)**
    - **36次元 LightGBM Binary × LambdaMART アンサンブル + デュアル確率較正 (`predictor.py`, `trainer.py`)**: オッズを特徴量から完全除外した **36次元特徴量**（スピード・上がり・対レース上がり優位・ハイ/スローペース耐性・3角進出度・前走外回しロス・芝/ダ区分・馬場含水悪化度・小回り/大箱コース形状・小回り内枠×先行バイアス・調教師勝率・馬齢・牝馬フラグ等）を用い、①1着特化の二値分類モデルと ②全着順序列から学習する **LambdaMART (`lambdarank`) モデル** を並列学習。前日オッズ未確定時や穴馬発掘に強い **Pure ML モード (`--score-mode pure`)** と確定オッズ統合 **Benter モード (`--score-mode benter`)** を自在に切替でき、`市場人気順 - 純粋ML順位`（`rank_divergence`）から大衆過小評価の穴馬シグナルを自動抽出
    - **脱コモディティAI・市場ハック6施策 & 個別ON/OFF・Ablation廃止判定基盤 (`alpha/engine.py`, `alpha/ablation.py`)**: ①当日リアルタイム馬場バイアス適応（`intraday_bias`）・②大衆AIプロキシ過剰人気トラップ排除＆非混雑アルファ抽出（`crowd_shield`）・③前走制裁/不利備考PIT＆条件替わり触媒（`trouble_notes`）・④時系列オッズ履歴スマートマネー検知＆直前AIボット縮小保守補正（`odds_momentum`）・⑤先行圧×当日脚質ドリフト連動モンテカルロ連勝式（`pace_exotics`）・⑥超効率市場ケン＆カオス選別ゲート（`selectivity_gate`）を実装。全6施策を `.env`・CLI・Web UI で個別に ON/OFF でき、`keiba-ai ablation` により貢献度の低い施策を定量判定していつでも廃止可能
+   - **WIN5 専用期待値シミュレーター & 大衆AI逆張りフォーメーション最適化 (`win5/engine.py`)**: JRA WIN5 対象5鞍を発走時刻順に自動特定し、70%還元率（+キャリーオーバー）および法定6億円上限のもとで5次元累積テンソルから予算内最適フォーメーションを厳密探索。土曜 vs 日曜の2開催日定量期待値比較（`--compare-date`）にも対応
    - **Stern × 展開連動モンテカルロ連勝式テンソルエンジン & 混戦度別フォーメーション配分 (`exotic.py`)**: 解析的 Stern テンソルと潜在ペース乱数・構造的ペースドリフトによる 5,000 回モンテカルロ模擬レースを統合し、ハイペース崩壊時の差し・追込セット台頭（展開共分散）を捕捉。さらに勝率シャノン・エントロピー（混戦度）と純粋ML市場乖離から「1強・軸固定流し」「穴妙味・複勝&ワイド狙撃」「大混戦・ワイド&馬連BOX」を自動分岐し、JRA 100円単位の購入シートを算出
 3. **単勝・複合馬券・ウォークフォワード時系列バックテスト層 (`src/keiba_ai/backtest/`)**
    - JRA **100円単位購入ルール・公式確定払戻金テーブル** に準拠した単勝バックテスト（`run_backtest`）、複合馬券マルチチケット・バックテスト（`run_exotic_backtest`）、Expanding-Window ウォークフォワード検証（`run_walk_forward_backtest`）、および6施策別の単体ON / Leave-One-Out 比較（`run_ablation_study`）を実装
@@ -21,7 +22,7 @@
    - **買い目ポートフォリオ合成 (Interactions API `v1` Structured Output + 自動サニタイズ & フェイルオーバー)**: 36次元特徴量・単勝EV・Stern 補正合成EV・市場ハックタグを入力コンテキストに統合し、`gemini-4-carbon` から無料枠制限（429）や高負荷（503）時は `gemini-4-hydrogen` → `gemini-3.5-flash-lite` / `gemini-3.5-flash` へ自動切替。幻覚馬番の自動サニタイズと配分比率100%正規化バリデータを備えた推奨買い目を生成
    - **2段階 AI 自動レース回顧 & ゼロリーク次走フィードバックループ (`review/engine.py`)**: 事前予想スナップショット（`prediction_snapshots`）と確定実績テレメトリ（前後半ペース差・3〜4角外回しロス・上がり優位度・枠順/脚質バイアス・物理的不利備考）を結果取込時に即時突合し、APIコスト0で敗因分類・**次走妙味馬 (`next_out_value`)**・**次走過剰人気警戒馬 (`overbet_trap`)** を抽出。実戦台帳登録レースでは自動で Gemini Interactions API 深掘り回顧とコース別反省ルール（`course_lesson`）へ昇格し、次回出走時（`source_race_id < target_race_id`・2走以内）の Gemini プロンプト自動注入と上限付き微小EV補正（ON/OFF可）へ循環反映
 5. **ローカル Web クオンツダッシュボード & 実戦自動精算ベット台帳 (`src/keiba_ai/web/`, `bet_ledger`)**
-   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/ablation`, `/api/portfolio`, `/api/market-odds`, `/api/ledger`, `/api/reviews`, `/api/review-race`, `/api/walk-forward`, `/api/crawl-status`, `/api/crawl-batch` 等）により、**市場ハック6施策のリアルタイムON/OFF切替**・**連勝式実オッズ入力による券種間歪み狙撃**・**総予算からの JRA 100円単位購入シート自動配分**・**ワンクリック台帳記録 & レース結果取込時の自動払戻精算・自動回顧** をブラウザ上で一括運用可能
+   - 外部フレームワーク依存なしの軽量 HTTP/JSON サーバー（`/`, `/api/races`, `/api/predict`, `/api/win5`, `/api/sync-intraday`, `/api/ablation`, `/api/portfolio`, `/api/market-odds`, `/api/ledger`, `/api/reviews`, `/api/review-race`, `/api/walk-forward`, `/api/crawl-status`, `/api/crawl-batch` 等）により、**先行確定R自動同期**・**WIN5逆張り最適化&土日比較パネル**・**市場ハック6施策のリアルタイムON/OFF切替**・**総予算からの JRA 100円単位購入シート自動配分**・**ワンクリック台帳記録 & 自動払戻精算・自動回顧** をブラウザ上で一括運用可能
 
 ## 大規模 JRA 実データ・ウォークフォワード検証実績 (`v1.0.0`)
 
@@ -51,13 +52,15 @@ keiba-ai_with_gemini/
 │   └── sample_race_result.html           # 確定レース結果・払戻金 HTML インポート検証用サンプル
 ├── pyproject.toml                        # パッケージ依存関係・CLI エントリ・Ruff(S)・Mypy・Pytest 設定
 ├── src/keiba_ai/
-│   ├── __main__.py                       # 統合 CLI (keiba-ai: predict / ablation / train / backtest / backtest-exotic / walk-forward / live-race / scan-day / review-race / serve 等)
+│   ├── __main__.py                       # 統合 CLI (keiba-ai: predict / win5 / sync-intraday / ablation / train / backtest / live-race / scan-day / review-race / serve 等)
 │   ├── config.py                         # 環境変数ローダー（SecretStr APIキー保護 & Alpha 6施策個別フラグ）
 │   ├── schemas.py                        # Pydantic v2 ドメインモデル定義（配分比率100%自動正規化）
-│   ├── pipeline.py                       # ハイブリッド推論オーケストレーター（市場ハック6施策・回顧FB反映）
+│   ├── pipeline.py                       # ハイブリッド推論オーケストレーター（先行R自動同期・市場ハック6施策・回顧FB反映）
 │   ├── alpha/
 │   │   ├── engine.py                     # 脱コモディティAI・市場ハック6施策エンジン（ゼロリークPIT設計）
 │   │   └── ablation.py                   # 施策別単体ON / Leave-One-Out ROI検証 & 自動廃止候補判定
+│   ├── win5/
+│   │   └── engine.py                     # WIN5期待値シミュレーター・5次元厳密フォーメーション最適化・土日比較
 │   ├── data/
 │   │   ├── crawler.py                    # 2021年8月〜現在 JRA過去全レース再開対応・レート制限クローラー
 │   │   ├── feature_store.py              # DuckDB ポイント・イン・タイム特徴量自動補完ストア
@@ -74,7 +77,7 @@ keiba-ai_with_gemini/
 │   ├── review/engine.py                  # 2段階AI自動回顧（定量テレメトリ突合 + Gemini深掘り）& 次走FB注入エンジン
 │   ├── gemini/analyzer.py                # Gemini Decisions / Interactions API アナライザー & サニタイザー
 │   └── web/server.py                     # ローカル Web クオンツダッシュボード & REST API
-└── tests/                                # ユニット・統合テストスイート (54 tests)
+└── tests/                                # ユニット・統合テストスイート (57 tests)
 ```
 
 ## セットアップ手順
@@ -157,6 +160,19 @@ python -m venv .venv
 
 # 一定期間試して効果がない施策を恒久廃止する場合は .env の該当フラグを false に変更するだけ
 # 例: KEIBA_ALPHA_ODDS_MOMENTUM=false
+```
+
+### 5. WIN5 専用期待値シミュレーター・土日比較 (`win5`) & 当日先行確定R自動同期 (`sync-intraday`)
+
+```powershell
+# 単日の WIN5 対象5鞍自動特定 + 先行確定R自動同期 + 予算内5次元厳密フォーメーション算出
+.\.venv\Scripts\python.exe -m keiba_ai win5 --date 2026-12-20 --budget 6000 --strategy-mode ev_anti_crowd
+
+# 土曜 vs 日曜の WIN5 構造的期待値・魅力度スコアを定量比較（どちらに資金集中すべきか自動判定）
+.\.venv\Scripts\python.exe -m keiba_ai win5 --date 2026-12-19 --compare-date 2026-12-20 --budget 6000
+
+# live-race / scan-day / win5 は既定で当日の確定済み先行R結果を自動同期 (--no-sync-intraday で省略可)
+.\.venv\Scripts\python.exe -m keiba_ai sync-intraday --date 2026-12-20 --before-race 11
 ```
 
 ## 品質検証（Lint / Type Check / Test）
