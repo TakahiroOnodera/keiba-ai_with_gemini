@@ -177,25 +177,19 @@ def run_ablation_study(
     for mod_key, _field, _desc in _SINGLE_MODULE_SPECS:
         only_m = by_name[f"only_{mod_key}"]
         without_m = by_name.get(f"without_{mod_key}")
-        # 複合馬券払戻がある場合は複合ROI（pace_exotics含む全体評価）と単勝ROIの双方で寄与判定
-        single_gain = (
-            only_m.exotic_roi_delta_pct
-            if (has_payouts and mod_key == "pace_exotics")
-            else max(
-                only_m.win_roi_delta_pct, only_m.exotic_roi_delta_pct if has_payouts else -999.0
-            )
-        )
+        # 複合払戻がある場合は複合ROIを優先指標とし、無い場合は単勝ROIで寄与判定
+        single_gain = only_m.exotic_roi_delta_pct if has_payouts else only_m.win_roi_delta_pct
         loo_gain = 0.0
         if without_m is not None:
             win_loo = all_m.win_roi_pct - without_m.win_roi_pct
             ex_loo = (all_m.exotic_roi_pct - without_m.exotic_roi_pct) if has_payouts else win_loo
-            loo_gain = (
-                ex_loo if (has_payouts and mod_key == "pace_exotics") else max(win_loo, ex_loo)
-            )
+            loo_gain = ex_loo if has_payouts else win_loo
 
-        if single_gain < -0.10 and loo_gain <= 0.0:
+        if (single_gain < -0.10 and loo_gain <= 0.0) or (
+            without_m is not None and loo_gain < -5.0 and single_gain <= 0.0
+        ):
             disable_mods.append(mod_key)
-        elif single_gain > 0.0 or loo_gain > 0.0:
+        elif single_gain > 0.0 or loo_gain > 0.0 or only_m.win_roi_delta_pct > 0.0:
             keep_mods.append(mod_key)
 
     if disable_mods:
