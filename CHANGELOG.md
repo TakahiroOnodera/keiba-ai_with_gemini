@@ -4,6 +4,15 @@
 
 ---
 
+## [1.10.2] - 2026-12-15
+
+### 変更 (Changed)
+- **実データ 1,087R アブレーション検証に基づく `crowd_shield` デフォルト無効化 & 5施策最適化 (`config.py`, `schemas.py`, `alpha/ablation.py`, `web/server.py`, `.env.example`)**
+  - 21,741R 学習モデル・未知ホールドアウト 1,087R 上の Leave-One-Out 検証（`all_enabled` 複合ROI `95.14%` → `without_crowd_shield` 複合ROI **`167.89%`** / 純利益 `+¥38,700`）に基づき、`KEIBA_ALPHA_CROWD_SHIELD`（`enable_crowd_ai_shield`）および Web ダッシュボードの `②大衆AI逆張り` チェックボックスをデフォルト `OFF` に変更（UI・`--only-alpha`・環境変数でいつでも再有効化可能）
+  - `run_ablation_study` の廃止推奨判定（`recommended_disable_modules`）にて、複合馬券払戻が存在する場合に複合ROIの単体/LOOマイナス寄与が単勝 delta `0.0` でマスクされないよう判定精度を改善
+
+---
+
 ## [1.10.1] - 2026-12-15
 
 ### 修正 (Fixed)

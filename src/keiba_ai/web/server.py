@@ -219,7 +219,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <label><input class="alpha-toggle" data-mod="intraday_bias"
         type="checkbox" checked onchange="runPredict(true)"> ①当日馬場バイアス</label>
       <label><input class="alpha-toggle" data-mod="crowd_shield"
-        type="checkbox" checked onchange="runPredict(true)"> ②大衆AI逆張り</label>
+        type="checkbox" onchange="runPredict(true)"> ②大衆AI逆張り</label>
       <label><input class="alpha-toggle" data-mod="trouble_notes"
         type="checkbox" checked onchange="runPredict(true)"> ③不利・条件触媒</label>
       <label><input class="alpha-toggle" data-mod="odds_momentum"
@@ -791,17 +791,18 @@ async function runRebuildFeatures() {
   }
 }
 
-function getDisabledAlphaCsv() {
+function getSelectedOnlyAlphaCsv() {
   const boxes = Array.from(document.querySelectorAll('.alpha-toggle'));
   if (boxes.length === 0) return '';
-  return boxes.filter(b => !b.checked).map(b => b.getAttribute('data-mod')).join(',');
+  const enabled = boxes.filter(b => b.checked).map(b => b.getAttribute('data-mod'));
+  return enabled.length > 0 ? enabled.join(',') : 'none';
 }
 
 async function runPredict(dryRun) {
   const raceId = document.getElementById('raceSelect').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const fbEv = document.getElementById('fbEvToggle').checked;
-  const disableAlpha = getDisabledAlphaCsv();
+  const onlyAlpha = getSelectedOnlyAlphaCsv();
   const st = document.getElementById('statusText');
   st.textContent = dryRun ? '定量計算中...' : 'Gemini API 推論中...';
   try {
@@ -813,7 +814,7 @@ async function runPredict(dryRun) {
         dry_run: dryRun,
         score_mode: scoreMode,
         enable_feedback_ev: fbEv,
-        disable_alpha: disableAlpha
+        only_alpha: onlyAlpha
       })
     });
     const out = await res.json();
@@ -953,7 +954,7 @@ async function runLiveRace(dryRun) {
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const fbEv = document.getElementById('fbEvToggle').checked;
   const syncIntra = document.getElementById('syncIntradayToggle').checked;
-  const disableAlpha = getDisabledAlphaCsv();
+  const onlyAlpha = getSelectedOnlyAlphaCsv();
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
   const pMode = document.getElementById('allocModeSelect').value;
   const maxT = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
@@ -971,7 +972,7 @@ async function runLiveRace(dryRun) {
         portfolio_mode: pMode,
         max_tickets: maxT,
         enable_feedback_ev: fbEv,
-        disable_alpha: disableAlpha,
+        only_alpha: onlyAlpha,
         sync_intraday: syncIntra
       })
     });
@@ -1015,7 +1016,7 @@ async function runScanDay() {
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
   const syncIntra = document.getElementById('syncIntradayToggle').checked;
-  const disableAlpha = getDisabledAlphaCsv();
+  const onlyAlpha = getSelectedOnlyAlphaCsv();
   const st = document.getElementById('statusText');
   st.textContent = `${dt} の先行確定R同期 & 後半戦 (9R〜12R) 高EVスキャン実行中...`;
   try {
@@ -1028,7 +1029,7 @@ async function runScanDay() {
         max_race_no: 12,
         score_mode: scoreMode,
         total_budget: budget,
-        disable_alpha: disableAlpha,
+        only_alpha: onlyAlpha,
         sync_intraday: syncIntra
       })
     });
@@ -1166,7 +1167,7 @@ async function runWin5Sim(isCompare) {
   const strat = document.getElementById('win5StrategySelect').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const syncIntra = document.getElementById('syncIntradayToggle').checked;
-  const disableAlpha = getDisabledAlphaCsv();
+  const onlyAlpha = getSelectedOnlyAlphaCsv();
   const st = document.getElementById('statusText');
   st.textContent = isCompare
     ? `WIN5 2開催日比較 (${dtA} vs ${dtB}) の対象10レースを取得・最適化中...`
@@ -1183,7 +1184,7 @@ async function runWin5Sim(isCompare) {
         compare_carryover_yen: coMan * 10000,
         strategy_mode: strat,
         score_mode: scoreMode,
-        disable_alpha: disableAlpha,
+        only_alpha: onlyAlpha,
         sync_intraday: syncIntra
       })
     });

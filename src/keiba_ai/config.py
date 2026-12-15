@@ -96,8 +96,8 @@ class Settings(BaseModel):
         description="当日リアルタイム馬場バイアス（同日・同場・同馬場の直前R傾向）動的補正を有効化するか",
     )
     enable_crowd_ai_shield: bool = Field(
-        default=True,
-        description="大衆AIプロキシによるAI過剰人気トラップ減点＆非混雑アルファ加点を有効化するか",
+        default=False,
+        description="大衆AIプロキシ過剰人気トラップ減点＆非混雑加点を有効化するか（既定OFF）",
     )
     enable_trouble_notes_alpha: bool = Field(
         default=True,
@@ -155,7 +155,7 @@ class Settings(BaseModel):
         auto_gem_rev = cls._parse_env_bool("KEIBA_AUTO_GEMINI_REVIEW", True)
 
         enable_intraday = cls._parse_env_bool("KEIBA_ALPHA_INTRADAY_BIAS", True)
-        enable_crowd = cls._parse_env_bool("KEIBA_ALPHA_CROWD_SHIELD", True)
+        enable_crowd = cls._parse_env_bool("KEIBA_ALPHA_CROWD_SHIELD", False)
         enable_trouble = cls._parse_env_bool("KEIBA_ALPHA_TROUBLE_NOTES", True)
         enable_momentum = cls._parse_env_bool("KEIBA_ALPHA_ODDS_MOMENTUM", True)
         enable_pace_mc = cls._parse_env_bool("KEIBA_ALPHA_PACE_EXOTICS", True)

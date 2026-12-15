@@ -83,13 +83,16 @@ def _make_runner(
 
 def test_alpha_config_toggles_and_env_loading(monkeypatch: pytest.MonkeyPatch) -> None:
     """全6施策の環境変数ローディングと --disable-alpha / --only-alpha オーバーライドを検証する。"""
-    monkeypatch.setenv("KEIBA_ALPHA_CROWD_SHIELD", "false")
+    monkeypatch.delenv("KEIBA_ALPHA_CROWD_SHIELD", raising=False)
     monkeypatch.setenv("KEIBA_ALPHA_ODDS_MOMENTUM", "0")
     settings = Settings.from_env(env_file=Path("/nonexistent/.env"))
     cfg = settings.to_alpha_config()
     assert cfg.enable_intraday_track_bias is True
     assert cfg.enable_crowd_ai_shield is False
     assert cfg.enable_odds_momentum_guard is False
+
+    monkeypatch.setenv("KEIBA_ALPHA_CROWD_SHIELD", "true")
+    assert Settings.from_env(env_file=Path("/nonexistent/.env")).enable_crowd_ai_shield is True
 
     only_intra = parse_alpha_overrides(cfg, only_csv="intraday_bias")
     assert only_intra.enabled_module_names() == ["intraday_bias"]
@@ -547,7 +550,15 @@ def test_pace_correlated_exotics_and_ablation_cli_and_web_api(
         assert st_on == 200
         res_on = json.loads(body_on)
         assert res_on["applied_alpha"] is not None
-        assert len(res_on["applied_alpha"]["enabled_modules"]) == 6
+        assert len(res_on["applied_alpha"]["enabled_modules"]) == 5
+        assert "crowd_shield" not in res_on["applied_alpha"]["enabled_modules"]
+
+        st_all, _, body_all = app.handle_post(
+            "/api/predict",
+            {"race_id": sample_rid, "dry_run": True, "only_alpha": "all"},
+        )
+        assert st_all == 200
+        assert len(json.loads(body_all)["applied_alpha"]["enabled_modules"]) == 6
 
         st_off, _, body_off = app.handle_post(
             "/api/predict",
