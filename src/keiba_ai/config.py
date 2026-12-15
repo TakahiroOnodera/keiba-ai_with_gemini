@@ -7,9 +7,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, SecretStr
+
+if TYPE_CHECKING:
+    from keiba_ai.schemas import AlphaHackConfig
 
 _DEPRECATED_PREFIXES = ("gemini-1.5-", "gemini-2.0-", "gemini-2.5-", "gemini-4-argon")
 _DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
@@ -73,6 +77,42 @@ class Settings(BaseModel):
         default=True,
         description="結果取込時に実戦台帳登録レースかつAPIキー設定済みならGemini深掘り回顧を自動実行するか",
     )
+    enable_intraday_track_bias: bool = Field(
+        default=True,
+        description="当日リアルタイム馬場バイアス（同日・同場・同馬場の直前R傾向）動的補正を有効化するか",
+    )
+    enable_crowd_ai_shield: bool = Field(
+        default=True,
+        description="大衆AIプロキシによるAI過剰人気トラップ減点＆非混雑アルファ加点を有効化するか",
+    )
+    enable_trouble_notes_alpha: bool = Field(
+        default=True,
+        description="前走物理的不利・制裁備考および馬具・初条件触媒の非構造文脈補正を有効化するか",
+    )
+    enable_odds_momentum_guard: bool = Field(
+        default=True,
+        description="時系列オッズ変動（スマートマネー検知）および直前AIクラッシュ防衛補正を有効化するか",
+    )
+    enable_pace_correlated_exotics: bool = Field(
+        default=True,
+        description="先行圧・当日脚質バイアス適応型の展開相関モンテカルロ連勝式評価を有効化するか",
+    )
+    enable_market_selectivity_gate: bool = Field(
+        default=True,
+        description="超効率市場レースの見送り厳格化＆条件激変カオス優位選別ゲートを有効化するか",
+    )
+    max_alpha_total_logit_delta: float = Field(
+        default=0.22,
+        ge=0.0,
+        le=0.45,
+        description="市場ハック施策群の合算による1頭あたり最大ロジット補正幅（過学習防止上限）",
+    )
+
+    @staticmethod
+    def _parse_env_bool(var_name: str, default: bool = True) -> bool:
+        default_str = "true" if default else "false"
+        raw = os.getenv(var_name, default_str).strip().lower()
+        return raw not in ("0", "false", "no", "off")
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> Settings:
@@ -96,11 +136,17 @@ class Settings(BaseModel):
             duckdb_path = PROJECT_ROOT / duckdb_path
         min_ev = float(os.getenv("KEIBA_MIN_EXPECTED_VALUE", "1.05"))
         min_prob = float(os.getenv("KEIBA_MIN_DECISION_PROB", "0.55"))
-        fb_ev_raw = os.getenv("KEIBA_ENABLE_FEEDBACK_EV", "true").strip().lower()
-        enable_fb_ev = fb_ev_raw not in ("0", "false", "no", "off")
+        enable_fb_ev = cls._parse_env_bool("KEIBA_ENABLE_FEEDBACK_EV", True)
         max_fb_delta = float(os.getenv("KEIBA_MAX_FEEDBACK_LOGIT_DELTA", "0.10"))
-        auto_gem_raw = os.getenv("KEIBA_AUTO_GEMINI_REVIEW", "true").strip().lower()
-        auto_gem_rev = auto_gem_raw not in ("0", "false", "no", "off")
+        auto_gem_rev = cls._parse_env_bool("KEIBA_AUTO_GEMINI_REVIEW", True)
+
+        enable_intraday = cls._parse_env_bool("KEIBA_ALPHA_INTRADAY_BIAS", True)
+        enable_crowd = cls._parse_env_bool("KEIBA_ALPHA_CROWD_SHIELD", True)
+        enable_trouble = cls._parse_env_bool("KEIBA_ALPHA_TROUBLE_NOTES", True)
+        enable_momentum = cls._parse_env_bool("KEIBA_ALPHA_ODDS_MOMENTUM", True)
+        enable_pace_mc = cls._parse_env_bool("KEIBA_ALPHA_PACE_EXOTICS", True)
+        enable_selectivity = cls._parse_env_bool("KEIBA_ALPHA_SELECTIVITY_GATE", True)
+        max_alpha_delta = float(os.getenv("KEIBA_MAX_ALPHA_LOGIT_DELTA", "0.22"))
 
         return cls(
             gemini_api_key=secret_key,
@@ -112,4 +158,25 @@ class Settings(BaseModel):
             enable_feedback_ev_adjustment=enable_fb_ev,
             max_feedback_logit_delta=max_fb_delta,
             auto_gemini_review_on_ledger=auto_gem_rev,
+            enable_intraday_track_bias=enable_intraday,
+            enable_crowd_ai_shield=enable_crowd,
+            enable_trouble_notes_alpha=enable_trouble,
+            enable_odds_momentum_guard=enable_momentum,
+            enable_pace_correlated_exotics=enable_pace_mc,
+            enable_market_selectivity_gate=enable_selectivity,
+            max_alpha_total_logit_delta=max_alpha_delta,
+        )
+
+    def to_alpha_config(self) -> AlphaHackConfig:
+        """現在の Settings から市場ハック施策群の実行設定オブジェクトを生成する。"""
+        from keiba_ai.schemas import AlphaHackConfig
+
+        return AlphaHackConfig(
+            enable_intraday_track_bias=self.enable_intraday_track_bias,
+            enable_crowd_ai_shield=self.enable_crowd_ai_shield,
+            enable_trouble_notes_alpha=self.enable_trouble_notes_alpha,
+            enable_odds_momentum_guard=self.enable_odds_momentum_guard,
+            enable_pace_correlated_exotics=self.enable_pace_correlated_exotics,
+            enable_market_selectivity_gate=self.enable_market_selectivity_gate,
+            max_alpha_total_logit_delta=self.max_alpha_total_logit_delta,
         )

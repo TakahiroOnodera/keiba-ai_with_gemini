@@ -766,6 +766,58 @@ def parse_race_payouts_from_multiline_tables(
     return sorted(deduped.values(), key=lambda r: (r.bet_type, r.combination))
 
 
+def _extract_horse_incident_notes(
+    tables: list[list[list[str]]],
+    realized_entries: list[HorseEntry],
+) -> dict[int, str]:
+    """結果テーブルの備考列および制裁・出来事表から個体別の不利・出遅れ・落鉄メモを抽出する。"""
+    notes_by_num: dict[int, list[str]] = {}
+    for entry in realized_entries:
+        row_note = entry.qualitative_note.strip()
+        if row_note:
+            notes_by_num.setdefault(entry.horse_number, []).append(row_note)
+
+    incident_keywords = ("制裁", "出来事", "備考", "落鉄", "進路", "不利", "出遅", "躓")
+    for table in tables:
+        for row in table:
+            joined = " ".join(row).strip()
+            if not joined or not any(k in joined for k in incident_keywords):
+                continue
+            clauses = [seg.strip() for seg in re.split(r"[。\n]+", joined) if seg.strip()]
+            for clause in clauses:
+                for entry in realized_entries:
+                    if not entry.horse_name or entry.horse_name not in clause:
+                        continue
+                    # 加害馬記述（「馬名号は、斜行したため」で被害側でない場合）は不利救済から除外
+                    offender_pat = (
+                        rf"{re.escape(entry.horse_name)}号?(?:(?!号[のがはも]).)*?"
+                        r"(?:斜行|外に張|内にささ|ふらつ)"
+                    )
+                    victim_pat = (
+                        rf"(?:ため|より)[^。]*?{re.escape(entry.horse_name)}"
+                        r"[^。]*?(?:進路|不利|躓|接触|ブレーキ)"
+                    )
+                    if re.search(offender_pat, clause) and not re.search(victim_pat, clause):
+                        tag = "斜行癖注意"
+                    elif any(t in clause for t in ("進路が狭", "進路狭", "詰ま", "ブレーキ")):
+                        tag = "進路狭不利"
+                    elif "不利" in clause or "接触" in clause:
+                        tag = "道中接触不利"
+                    elif "落鉄" in clause:
+                        tag = "落鉄"
+                    elif "出遅" in clause:
+                        tag = "出遅れ"
+                    elif "躓" in clause:
+                        tag = "発馬躓き"
+                    else:
+                        continue
+                    cur_list = notes_by_num.setdefault(entry.horse_number, [])
+                    if tag not in cur_list:
+                        cur_list.append(tag)
+
+    return {num: "・".join(items)[:120] for num, items in notes_by_num.items() if items}
+
+
 def parse_full_race_result_html(
     html_text: str,
     race_id: str,
@@ -817,13 +869,17 @@ def parse_full_race_result_html(
         default_condition=track_condition,
     )
     lap_last3f, race_pace_diff, outside_depths = _extract_lap_pace_and_outside_depths(parser.tables)
+    incident_notes = _extract_horse_incident_notes(
+        [*parser.tables, *parser.multiline_tables],
+        realized_entries,
+    )
     payouts = parse_race_payouts_from_multiline_tables(parser.multiline_tables, race_id=race_id)
 
     pre_race_shells: list[HorseEntry] = []
     telemetry_rows: list[RaceTelemetryRecord] = []
 
     for real_e in realized_entries:
-        # 学習リーク防止のため race_entries 用シェルには当該走のタイム・上がりを入れず初期値とする
+        # リーク防止のため事前シェルには当該走の時計・上がり・備考を入れず初期値化
         pre_race_shells.append(
             real_e.model_copy(
                 update={
@@ -832,6 +888,7 @@ def parse_full_race_result_html(
                     "speed_index": 88.0,
                     "last_3f_avg": 35.5,
                     "running_style": RunningStyle.STALK,
+                    "qualitative_note": "",
                     "closing_kick_index": 0.0,
                     "corner_gain_index": 0.0,
                     "prev_outside_loss": 0.0,
@@ -859,6 +916,7 @@ def parse_full_race_result_html(
                 race_pace_diff=race_pace_diff,
                 race_class_code=class_code,
                 distance_m=distance_m,
+                realized_incident_note=incident_notes.get(real_e.horse_number, ""),
             )
         )
 

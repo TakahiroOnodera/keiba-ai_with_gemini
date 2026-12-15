@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from keiba_ai.alpha.engine import apply_market_alpha_hacks
 from keiba_ai.config import Settings
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
@@ -22,6 +23,7 @@ from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, generate_top_exotic
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.review.engine import apply_feedback_to_scored_horses
 from keiba_ai.schemas import (
+    AlphaHackConfig,
     DayRaceScanItem,
     DayRaceScanReport,
     HorseEntry,
@@ -36,7 +38,7 @@ from keiba_ai.schemas import (
 
 
 class HybridKeibaPipeline:
-    """定量スコア・過去回顧フィードバック・Gemini 定性推論を一貫実行するファサードクラス。"""
+    """定量スコア・過去回顧FB・市場ハック施策群・Gemini 定性推論を一貫実行するファサード。"""
 
     def __init__(
         self,
@@ -94,9 +96,10 @@ class HybridKeibaPipeline:
         dry_run: bool = False,
         score_mode: ScoreMode = "benter",
         enable_feedback_ev: bool | None = None,
+        alpha_config: AlphaHackConfig | None = None,
         record_snapshot: bool = True,
     ) -> HybridPipelineResult:
-        """指定レースの定量スコアリング・回顧FB反映・参戦判定・買い目構築を実行する。
+        """指定レースの定量スコアリング・回顧FB反映・市場ハック補正・参戦判定・買い目構築を実行する。
 
         dry_run=True の場合は Gemini API を呼び出さず、ローカル定量EV評価のみを実行する。
         score_mode="pure" の場合は市場オッズを一切参照しない純粋MLアンサンブル勝率を使用する。
@@ -111,7 +114,7 @@ class HybridKeibaPipeline:
             if enable_feedback_ev is None
             else enable_feedback_ev
         )
-        scored_horses, feedback_bundle = apply_feedback_to_scored_horses(
+        fb_scored, feedback_bundle = apply_feedback_to_scored_horses(
             repository=self._repository,
             entries=entries,
             scored_horses=base_scored,
@@ -124,26 +127,59 @@ class HybridKeibaPipeline:
             else None
         )
 
+        eff_alpha = alpha_config if alpha_config is not None else self._settings.to_alpha_config()
+        scored_horses, alpha_bundle = apply_market_alpha_hacks(
+            entries=entries,
+            scored_horses=fb_scored,
+            alpha_config=eff_alpha,
+            base_min_ev=self._settings.min_expected_value,
+            repository=self._repository,
+        )
+        active_alpha = alpha_bundle if eff_alpha.is_any_enabled() else None
+        eff_min_ev = (
+            alpha_bundle.effective_min_ev
+            if eff_alpha.enable_market_selectivity_gate
+            else self._settings.min_expected_value
+        )
+        intra_style_bias = (
+            alpha_bundle.intraday_bias.style_bias_index
+            if (eff_alpha.enable_intraday_track_bias and alpha_bundle.intraday_bias is not None)
+            else 0.0
+        )
+
         market_odds_map = self._repository.get_race_market_odds_map(race_id)
         exotic_candidates = generate_top_exotic_candidates(
             scored_horses=scored_horses,
-            min_expected_value=self._settings.min_expected_value,
+            min_expected_value=eff_min_ev,
             stern_gamma=self._predictor.stern_gamma_for_mode(score_mode),
             entries=entries,
             market_odds_map=market_odds_map or None,
+            enable_pace_correlated=eff_alpha.enable_pace_correlated_exotics,
+            intraday_style_bias=intra_style_bias,
         )
         race_name = entries[0].race_name
 
         if dry_run:
             pre_market_pure = score_mode == "pure" and is_uniform_dummy_odds(entries)
             max_ev = compute_playable_max_ev(scored_horses, exotic_candidates)
-            passes_ev = pre_market_pure or (max_ev >= self._settings.min_expected_value)
+            passes_ev = pre_market_pure or (max_ev >= eff_min_ev)
+            skip_msg = None
+            if not passes_ev:
+                regime_note = (
+                    f" ({alpha_bundle.selectivity_regime})"
+                    if alpha_bundle.selectivity_regime != "neutral"
+                    else ""
+                )
+                skip_msg = (
+                    f"ドライラン: プレイアブル最大期待値 ({max_ev:.2f}) が"
+                    f"閾値 ({eff_min_ev:.2f}) 未満{regime_note}"
+                )
             decision = InvestmentDecision(
                 should_invest=passes_ev,
                 invest_probability=1.0 if passes_ev else 0.0,
                 confidence=1.0,
                 pace_scenario="dry_run",
-                skip_reason=None if passes_ev else "ドライラン: プレイアブル最大期待値が閾値未満",
+                skip_reason=skip_msg,
             )
             if record_snapshot:
                 self._record_pre_race_snapshot(
@@ -162,6 +198,7 @@ class HybridKeibaPipeline:
                 decision=decision,
                 strategy=None,
                 applied_feedback=active_fb,
+                applied_alpha=active_alpha,
             )
 
         decision = self._analyzer.evaluate_investment_gate(
@@ -170,6 +207,7 @@ class HybridKeibaPipeline:
             exotic_candidates=exotic_candidates,
             score_mode=score_mode,
             feedback_bundle=active_fb,
+            alpha_bundle=active_alpha,
         )
         if not decision.should_invest:
             if record_snapshot:
@@ -189,6 +227,7 @@ class HybridKeibaPipeline:
                 decision=decision,
                 strategy=None,
                 applied_feedback=active_fb,
+                applied_alpha=active_alpha,
             )
 
         strategy = self._analyzer.synthesize_race_strategy(
@@ -198,6 +237,7 @@ class HybridKeibaPipeline:
             exotic_candidates=exotic_candidates,
             score_mode=score_mode,
             feedback_bundle=active_fb,
+            alpha_bundle=active_alpha,
         )
         if record_snapshot:
             self._record_pre_race_snapshot(
@@ -217,6 +257,7 @@ class HybridKeibaPipeline:
             strategy=strategy,
             used_model=self._analyzer.last_used_model,
             applied_feedback=active_fb,
+            applied_alpha=active_alpha,
         )
 
 
@@ -236,8 +277,9 @@ def execute_live_race_pipeline(
     max_tickets: int = 5,
     include_exotic_odds: bool = True,
     enable_feedback_ev: bool | None = None,
+    alpha_config: AlphaHackConfig | None = None,
 ) -> LiveRacePipelineResponse:
-    """当日出馬表+実オッズ取得 -> 34特徴量補完 -> 歪み推論 -> 100円シート生成を一括実行する。"""
+    """当日出馬表・実オッズ取得から市場ハック推論・購入シート生成を一括実行。"""
     bundle = fetch_live_jra_race_bundle(
         fetcher=fetcher,
         race_or_url=race_or_url,
@@ -249,18 +291,27 @@ def execute_live_race_pipeline(
         overwrite_core_stats=True,
     )
     ingested_horses = repository.ingest_entries(enriched)
-    ingested_odds = repository.ingest_market_odds(bundle.market_odds)
+    ingested_odds = repository.ingest_market_odds(
+        bundle.market_odds,
+        official_odds_datetime=bundle.official_odds_datetime,
+    )
 
     prediction = pipeline.run_race(
         race_id=bundle.norm_race_id,
         dry_run=dry_run,
         score_mode=score_mode,
         enable_feedback_ev=enable_feedback_ev,
+        alpha_config=alpha_config,
     )
     eff_mode = (
         "gemini"
         if (not dry_run and prediction.strategy and prediction.strategy.tickets)
         else portfolio_mode
+    )
+    eff_min_ev = (
+        prediction.applied_alpha.effective_min_ev
+        if prediction.applied_alpha is not None
+        else settings.min_expected_value
     )
     mkt_map = repository.get_race_market_odds_map(bundle.norm_race_id)
     portfolio = build_ticket_portfolio_sheet(
@@ -268,7 +319,7 @@ def execute_live_race_pipeline(
         total_budget=total_budget,
         mode=eff_mode,
         max_tickets=max_tickets,
-        min_expected_value=settings.min_expected_value,
+        min_expected_value=eff_min_ev,
         stern_gamma=predictor.stern_gamma_for_mode(score_mode),
         entries=enriched,
         market_odds_map=mkt_map or None,
@@ -303,6 +354,7 @@ def scan_live_day_races(
     score_mode: ScoreMode = "benter",
     total_budget: int = 5_000,
     include_exotic_odds: bool = True,
+    alpha_config: AlphaHackConfig | None = None,
     day_list_url_template: str = (
         "https://race.netkeiba.com/top/race_list_sub.html?kaisai_date={kaisai_date}"
     ),
@@ -339,6 +391,7 @@ def scan_live_day_races(
                 total_budget=total_budget,
                 portfolio_mode="formation",
                 include_exotic_odds=include_exotic_odds,
+                alpha_config=alpha_config,
             )
         except CrawlCircuitBreakerError:
             raise
@@ -354,6 +407,16 @@ def scan_live_day_races(
         ]
         max_skew = max(skew_vals) if skew_vals else 1.0
         watch_cnt = sum(1 for h in pred.scored_horses if h.feedback_signal == "next_out_value")
+        alpha_b = pred.applied_alpha
+        exploit_score = alpha_b.market_exploitability_score if alpha_b is not None else 0.5
+        sel_regime = alpha_b.selectivity_regime if alpha_b is not None else "neutral"
+        alpha_hl_cnt = (
+            len(
+                set(alpha_b.orthogonal_alpha_horse_numbers) | set(alpha_b.smart_money_horse_numbers)
+            )
+            if alpha_b is not None
+            else 0
+        )
 
         pure_top = min(pred.scored_horses, key=lambda h: h.pure_rank)
         if sheet.items:
@@ -392,6 +455,9 @@ def scan_live_day_races(
                 best_ticket_summary=best_summary,
                 recommended_stake_yen=sheet.allocated_total,
                 feedback_watch_count=watch_cnt,
+                market_exploitability_score=exploit_score,
+                selectivity_regime=sel_regime,
+                alpha_highlight_count=alpha_hl_cnt,
             )
         )
 

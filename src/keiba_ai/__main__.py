@@ -18,6 +18,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from keiba_ai.alpha import parse_alpha_overrides, run_ablation_study
 from keiba_ai.backtest.simulator import (
     DEFAULT_EXOTIC_BET_TYPES,
     BetSizingStrategy,
@@ -56,6 +57,7 @@ _SUBCOMMANDS = {
     "train",
     "backtest",
     "backtest-exotic",
+    "ablation",
     "walk-forward",
     "import-kaggle",
     "import-html",
@@ -76,6 +78,25 @@ _SUBCOMMANDS = {
     "feature-importance",
     "serve",
 }
+
+
+def _add_alpha_cli_args(target_parser: argparse.ArgumentParser) -> None:
+    """市場ハック施策群の個別無効化・単体抽出テスト用オプションをサブパーサーへ追加する。"""
+    target_parser.add_argument(
+        "--disable-alpha",
+        type=str,
+        default="",
+        help=(
+            "無効化(廃止テスト)する市場ハック施策のカンマ区切り指定 "
+            "(intraday_bias,crowd_shield,trouble_notes,odds_momentum,pace_exotics,selectivity_gate,all)"
+        ),
+    )
+    target_parser.add_argument(
+        "--only-alpha",
+        type=str,
+        default="",
+        help="指定した市場ハック施策のみをONにして単体検証する（none 指定で全施策OFF）",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -147,6 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="過去回顧シグナルによる定量勝率・EVへの微小補正をOFFにする（プロンプト注入のみ維持）",
     )
+    _add_alpha_cli_args(predict_parser)
 
     # train サブコマンド
     train_parser = subparsers.add_parser(
@@ -229,6 +251,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="benter",
         help="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照・純粋ML単独）",
     )
+    _add_alpha_cli_args(bt_parser)
 
     # backtest-exotic サブコマンド
     bte_parser = subparsers.add_parser(
@@ -299,6 +322,65 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["benter", "pure"],
         default="benter",
         help="勝率推論モード（benter: 市場オッズ統合 / pure: オッズ完全非参照・純粋ML単独）",
+    )
+    _add_alpha_cli_args(bte_parser)
+
+    # ablation サブコマンド
+    ab_parser = subparsers.add_parser(
+        "ablation",
+        help="市場ハック6施策の単体ON・全ON・Leave-One-Out比較を実行し、不要施策の廃止判定を行う",
+    )
+    ab_parser.add_argument(
+        "--csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_results.csv",
+        help="対象過去レース CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    ab_parser.add_argument(
+        "--payouts-csv",
+        type=Path,
+        default=PROJECT_ROOT / "data" / "sample" / "sample_historical_payouts.csv",
+        help="確定払戻金 CSV パス（--skip-ingest 指定時は既存 DB を使用）",
+    )
+    ab_parser.add_argument(
+        "--skip-ingest",
+        action="store_true",
+        help="CSV 取込をスキップし、すでに DuckDB に格納済みの確定レース・払戻金で検証する",
+    )
+    ab_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        help="使用する学習済み LightGBM モデルパス",
+    )
+    ab_parser.add_argument(
+        "--split",
+        choices=["all", "val"],
+        default="val",
+        help="評価対象範囲（all: 全確定レース / val: 未知検証レースのみ・デフォルト）",
+    )
+    ab_parser.add_argument(
+        "--strategy",
+        choices=["flat", "kelly"],
+        default="flat",
+        help="資金配分戦略（効果比較の分散を抑えるためデフォルト flat）",
+    )
+    ab_parser.add_argument(
+        "--min-ev",
+        type=float,
+        default=None,
+        help="基準最小期待値閾値（未指定時は設定値 KEIBA_MIN_EXPECTED_VALUE）",
+    )
+    ab_parser.add_argument(
+        "--score-mode",
+        choices=["benter", "pure"],
+        default="benter",
+        help="勝率推論モード（benter / pure）",
+    )
+    ab_parser.add_argument(
+        "--no-loo",
+        action="store_true",
+        help="Leave-One-Out（1施策ずつの除外比較）を省略し単体ON比較のみ高速実行する",
     )
 
     # walk-forward サブコマンド
@@ -591,6 +673,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="過去回顧シグナルによる定量勝率・EVへの微小補正をOFFにする（プロンプト注入のみ維持）",
     )
+    _add_alpha_cli_args(live_parser)
 
     # scan-day サブコマンド
     scan_parser = subparsers.add_parser(
@@ -630,6 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=PROJECT_ROOT / "models" / "lgbm_win.txt",
         help="学習済み LightGBM モデルファイルパス",
     )
+    _add_alpha_cli_args(scan_parser)
 
     # import-odds サブコマンド
     odds_parser = subparsers.add_parser(
@@ -956,6 +1040,11 @@ def run_cli(argv: list[str] | None = None) -> str:
             store = DuckDBFeatureStore(repo)
             lr_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
             lr_fb_ev = False if args.no_feedback_ev else None
+            lr_alpha = parse_alpha_overrides(
+                settings.to_alpha_config(),
+                disable_csv=args.disable_alpha,
+                only_csv=args.only_alpha,
+            )
             live_resp = execute_live_race_pipeline(
                 repository=repo,
                 feature_store=store,
@@ -971,6 +1060,7 @@ def run_cli(argv: list[str] | None = None) -> str:
                 portfolio_mode=args.mode,
                 include_exotic_odds=not bool(args.no_exotic_odds),
                 enable_feedback_ev=lr_fb_ev,
+                alpha_config=lr_alpha,
             )
             if args.record_ledger:
                 rec_mode = (
@@ -998,6 +1088,11 @@ def run_cli(argv: list[str] | None = None) -> str:
             )
             store = DuckDBFeatureStore(repo)
             sc_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            sc_alpha = parse_alpha_overrides(
+                settings.to_alpha_config(),
+                disable_csv=args.disable_alpha,
+                only_csv=args.only_alpha,
+            )
             scan_rep = scan_live_day_races(
                 repository=repo,
                 feature_store=store,
@@ -1012,6 +1107,7 @@ def run_cli(argv: list[str] | None = None) -> str:
                 score_mode=sc_sm,
                 total_budget=args.budget,
                 include_exotic_odds=not bool(args.no_exotic_odds),
+                alpha_config=sc_alpha,
             )
             return scan_rep.model_dump_json(indent=2)
 
@@ -1144,11 +1240,17 @@ def run_cli(argv: list[str] | None = None) -> str:
                 DuckDBFeatureStore(repo).enrich_race_in_db(race_id=args.race_id)
             pred_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
             fb_ev_flag = False if args.no_feedback_ev else None
+            pred_alpha = parse_alpha_overrides(
+                settings.to_alpha_config(),
+                disable_csv=args.disable_alpha,
+                only_csv=args.only_alpha,
+            )
             pred_result = pipeline.run_race(
                 race_id=args.race_id,
                 dry_run=args.dry_run,
                 score_mode=pred_mode,
                 enable_feedback_ev=fb_ev_flag,
+                alpha_config=pred_alpha,
             )
             return pred_result.model_dump_json(indent=2)
 
@@ -1174,12 +1276,24 @@ def run_cli(argv: list[str] | None = None) -> str:
             min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
             strategy_mode: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
             bt_score_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            has_bt_override = bool(args.disable_alpha.strip() or args.only_alpha.strip())
+            bt_alpha = (
+                parse_alpha_overrides(
+                    settings.to_alpha_config(),
+                    disable_csv=args.disable_alpha,
+                    only_csv=args.only_alpha,
+                )
+                if has_bt_override
+                else None
+            )
             report = run_backtest(
                 completed_races=completed,
                 predictor=predictor,
                 min_expected_value=min_ev,
                 strategy=strategy_mode,
                 score_mode=bt_score_mode,
+                alpha_config=bt_alpha,
+                repository=repo,
             )
             return report.model_dump_json(indent=2)
 
@@ -1196,6 +1310,16 @@ def run_cli(argv: list[str] | None = None) -> str:
             exotic_strat: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
             bte_score_mode: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
             bet_types = [s.strip() for s in str(args.bet_types).split(",") if s.strip()]
+            has_bte_override = bool(args.disable_alpha.strip() or args.only_alpha.strip())
+            bte_alpha = (
+                parse_alpha_overrides(
+                    settings.to_alpha_config(),
+                    disable_csv=args.disable_alpha,
+                    only_csv=args.only_alpha,
+                )
+                if has_bte_override
+                else None
+            )
             exotic_report = run_exotic_backtest(
                 completed_races=completed,
                 payout_lookup=payout_lookup,
@@ -1206,8 +1330,36 @@ def run_cli(argv: list[str] | None = None) -> str:
                 max_bets_per_race=args.max_bets_per_race,
                 stern_gamma=args.stern_gamma,
                 score_mode=bte_score_mode,
+                alpha_config=bte_alpha,
+                repository=repo,
             )
             return exotic_report.model_dump_json(indent=2)
+
+        if args.command == "ablation":
+            if not args.skip_ingest:
+                repo.ingest_csv(args.csv)
+                if args.payouts_csv.exists():
+                    repo.ingest_bulk_payouts_csv(args.payouts_csv)
+            completed = repo.get_completed_races()
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            if args.split == "val":
+                completed = select_validation_races(completed, val_ratio=predictor.val_ratio)
+            payout_lookup = repo.get_payout_lookup(completed.keys())
+            min_ev = args.min_ev if args.min_ev is not None else settings.min_expected_value
+            ab_strat: BetSizingStrategy = "kelly" if args.strategy == "kelly" else "flat"
+            ab_sm: ScoreMode = "pure" if args.score_mode == "pure" else "benter"
+            ab_report = run_ablation_study(
+                completed_races=completed,
+                payout_lookup=payout_lookup,
+                predictor=predictor,
+                min_expected_value=min_ev,
+                strategy=ab_strat,
+                score_mode=ab_sm,
+                max_alpha_logit_delta=settings.max_alpha_total_logit_delta,
+                include_leave_one_out=not bool(args.no_loo),
+                repository=repo,
+            )
+            return ab_report.model_dump_json(indent=2)
 
         if args.command == "walk-forward":
             if not args.skip_ingest:
