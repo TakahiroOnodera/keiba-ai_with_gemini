@@ -1152,23 +1152,64 @@ def extract_kaisai_date_from_shutuba_html(html_text: str) -> str | None:
     return None
 
 
+def _normalize_post_time_token(raw_hhmm: str) -> str:
+    parts = raw_hhmm.strip().split(":")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        return ""
+    hh, mm = int(parts[0]), int(parts[1])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return ""
+    return f"{hh:02d}:{mm:02d}"
+
+
 def parse_live_day_race_items(html_text: str, kaisai_date: str) -> list[LiveDayRaceItem]:
-    """開催日レース一覧 HTML から当日選択用の JRA レース候補リストを抽出する。"""
+    """開催日レース一覧 HTML から発走時刻・結果確定状態・WIN5対象フラグ付きで候補を抽出する。"""
     kdt = kaisai_date.strip().replace("-", "")
     pairs = parse_race_ids_from_list_html(html_text, kaisai_date=kdt)
     title_by_sid: dict[str, str] = {}
+    time_by_sid: dict[str, str] = {}
+    result_sids: set[str] = set()
+    win5_sids: set[str] = set()
+
+    # <li> ブロックがある場合はブロック単位で時刻・WIN5バッジを安全に紐付ける
+    for li_m in re.finditer(r"<li\b[^>]*>(.*?)</li>", html_text, flags=re.DOTALL | re.IGNORECASE):
+        block = li_m.group(1)
+        sid_m = re.search(r"race_id=(\d{12})", block)
+        if not sid_m:
+            continue
+        b_sid = sid_m.group(1)
+        t_m = re.search(r"\b([012]?\d:[0-5]\d)\b", block)
+        if t_m and b_sid not in time_by_sid:
+            norm_t = _normalize_post_time_token(t_m.group(1))
+            if norm_t:
+                time_by_sid[b_sid] = norm_t
+        if re.search(r"win\s*5|icon_win5", block, flags=re.IGNORECASE):
+            win5_sids.add(b_sid)
+
     for m in re.finditer(
-        r"race_id=(\d{12})[^>]*>(.*?)</a>",
+        r'href=["\']?([^"\'>\s]*race_id=(\d{12})[^"\'>\s]*)["\']?[^>]*>(.*?)</a>',
         html_text,
         flags=re.DOTALL | re.IGNORECASE,
     ):
-        sid = m.group(1)
-        inner = re.sub(r"<[^>]+>", " ", m.group(2))
+        href_val = m.group(1)
+        sid = m.group(2)
+        raw_anchor_inner = m.group(3)
+        if "result.html" in href_val.lower():
+            result_sids.add(sid)
+        if re.search(r"win\s*5|icon_win5", raw_anchor_inner, flags=re.IGNORECASE):
+            win5_sids.add(sid)
+        inner = re.sub(r"<[^>]+>", " ", raw_anchor_inner)
         inner = re.sub(r"\s+", " ", inner).strip()
+        t_m = re.search(r"\b([012]?\d:[0-5]\d)\b", inner)
+        if t_m and sid not in time_by_sid:
+            norm_t = _normalize_post_time_token(t_m.group(1))
+            if norm_t:
+                time_by_sid[sid] = norm_t
         m_title = re.search(r"(?:\d{1,2}R\s+)?([^\d\s][^\n]{1,24})", inner)
         if m_title and sid not in title_by_sid:
             cand = re.sub(r"\s*\d{1,2}:\d{2}.*$", "", m_title.group(1)).strip()
             cand = re.sub(r"\s*[芝ダ障]\d{3,4}m.*$", "", cand).strip()
+            cand = re.sub(r"\bWIN5\b", "", cand, flags=re.IGNORECASE).strip()
             if cand and cand not in ("出馬表", "結果", "オッズ"):
                 title_by_sid[sid] = cand
 
@@ -1177,7 +1218,9 @@ def parse_live_day_race_items(html_text: str, kaisai_date: str) -> list[LiveDayR
         venue_name = JRA_VENUE_MAP.get(sid[4:6], "JRA")
         r_no = int(sid[10:12])
         r_name = title_by_sid.get(sid, "")
+        p_time = time_by_sid.get(sid, "")
         suffix = f" {r_name}" if r_name else ""
+        time_part = f" [{p_time}]" if p_time else ""
         items.append(
             LiveDayRaceItem(
                 site_race_id=sid,
@@ -1185,7 +1228,10 @@ def parse_live_day_race_items(html_text: str, kaisai_date: str) -> list[LiveDayR
                 venue_name=venue_name,
                 race_number=r_no,
                 race_name=r_name,
-                label=f"{venue_name}{r_no}R{suffix} ({sid})",
+                post_time=p_time,
+                is_result_available=(sid in result_sids),
+                is_win5_leg=(sid in win5_sids),
+                label=f"{venue_name}{r_no}R{suffix}{time_part} ({sid})",
             )
         )
     return items
