@@ -8,9 +8,13 @@ from pathlib import Path
 import pytest
 
 from keiba_ai.__main__ import run_cli
-from keiba_ai.config import Settings
+from keiba_ai.config import PROJECT_ROOT, Settings
+from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import parse_live_day_race_items
+from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
+from keiba_ai.ml.predictor import QuantitativePredictor
+from keiba_ai.pipeline import HybridKeibaPipeline
 from keiba_ai.schemas import (
     HorseEntry,
     PortfolioTicketItem,
@@ -18,7 +22,7 @@ from keiba_ai.schemas import (
     TicketPortfolioSheet,
 )
 from keiba_ai.web.server import DashboardApp
-from keiba_ai.win5 import discover_win5_target_races
+from keiba_ai.win5 import discover_win5_target_races, run_win5_simulation
 
 
 class _CountingMockFetcher:
@@ -441,6 +445,7 @@ def test_win5_anti_crowd_formation_and_weekend_comparison_cli_and_web(
     """WIN5 の予算内厳密フォーメーション最適化・AI人気トラップ逆張り・土日期待値比較を検証する。"""
     db_file = tmp_path / "win5_weekend.duckdb"
     monkeypatch.setenv("KEIBA_DUCKDB_PATH", str(db_file))
+    monkeypatch.setenv("KEIBA_MODEL_PATH", str(tmp_path / "isolated_no_model.txt"))
     repo = RaceDataRepository(db_path=db_file)
     try:
         _seed_day_win5_races(repo, "20261219", is_chaotic_handicap_day=True)
@@ -511,3 +516,49 @@ def test_win5_anti_crowd_formation_and_weekend_comparison_cli_and_web(
         assert web_cmp["recommended_date"] == "20261220"
     finally:
         app.close()
+
+
+def test_win5_detects_ai_trap_under_high_market_beta_calibration(
+    tmp_path: Path,
+) -> None:
+    """単レース較正で市場重みが強い状態 (0.12/0.97) でもWIN5過剰人気トラップを検知できる。"""
+    db_file = tmp_path / "win5_high_beta.duckdb"
+    repo = RaceDataRepository(db_path=db_file)
+    try:
+        _seed_day_win5_races(repo, "20261220", is_chaotic_handicap_day=False)
+        settings = Settings(duckdb_path=db_file, model_path=tmp_path / "no_model.txt")
+        predictors = [
+            QuantitativePredictor(
+                model_path=None,
+                fund_alpha=0.12,
+                market_beta=0.97,
+            )
+        ]
+        real_model = PROJECT_ROOT / "models" / "lgbm_win.txt"
+        if real_model.exists():
+            predictors.append(QuantitativePredictor(model_path=real_model))
+
+        for pred in predictors:
+            pipeline = HybridKeibaPipeline(
+                repository=repo,
+                predictor=pred,
+                analyzer=GeminiRaceAnalyzer(settings=settings),
+                settings=settings,
+            )
+            report = run_win5_simulation(
+                repository=repo,
+                feature_store=DuckDBFeatureStore(repo),
+                pipeline=pipeline,
+                predictor=pred,
+                settings=settings,
+                fetcher=None,
+                kaisai_date="20261220",
+                budget_yen=2_400,
+                strategy_mode="ev_anti_crowd",
+                score_mode="benter",
+                offline=True,
+            )
+            assert report.ai_trap_favorite_count >= 1
+            assert report.leg_counts[0] <= max(report.leg_counts[2:])
+    finally:
+        repo.close()

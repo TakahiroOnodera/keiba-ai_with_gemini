@@ -252,11 +252,39 @@ def optimize_win5_formation(
         sel_regime = alpha_b.selectivity_regime if alpha_b is not None else "neutral"
 
         pub_shares = estimate_public_win5_shares(entries, scored)
-        raw_p_sum = sum(max(h.win_prob, 1e-6) for h in scored)
+        pre_market = is_uniform_dummy_odds(entries)
+        # 単レース LogLoss 較正済みの Benter モード (例: fund_alpha=0.12, market_beta=0.97) は
+        # 市場オッズ追従度が高いため、控除率30%・5連勝乗算の WIN5 ではオッズ非参照の純粋ML勝率を
+        # アンカー混合して過剰人気1番人気トラップの期待値乖離を正確に抽出する
+        if score_mode == "benter" and not pre_market:
+            if strategy_mode == "ev_anti_crowd":
+                pure_anchor_w = 0.45
+            elif strategy_mode == "balanced":
+                pure_anchor_w = 0.25
+            else:
+                pure_anchor_w = 0.0
+        else:
+            pure_anchor_w = 0.0
+
+        raw_benter_sum = sum(max(h.win_prob, 1e-6) for h in scored)
+        raw_pure_sum = sum(
+            max(h.pure_win_prob if h.pure_win_prob > 0.0 else h.win_prob, 1e-6) for h in scored
+        )
+        blended_probs: dict[int, float] = {}
+        for h in scored:
+            p_b = max(h.win_prob, 1e-6) / max(raw_benter_sum, 1e-12)
+            p_p = max(h.pure_win_prob if h.pure_win_prob > 0.0 else h.win_prob, 1e-6) / max(
+                raw_pure_sum, 1e-12
+            )
+            blended_probs[h.horse_number] = max(
+                (1.0 - pure_anchor_w) * p_b + pure_anchor_w * p_p,
+                1e-6,
+            )
+        blended_sum = sum(blended_probs.values())
 
         cands: list[Win5LegCandidate] = []
         for h in scored:
-            p_true = max(h.win_prob, 1e-6) / max(raw_p_sum, 1e-12)
+            p_true = blended_probs[h.horse_number] / max(blended_sum, 1e-12)
             q_pub = max(pub_shares.get(h.horse_number, 1.0 / len(scored)), 1e-6)
             edge = p_true / q_pub
             util = p_true * (edge**anti_crowd_exp)

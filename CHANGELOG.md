@@ -4,6 +4,15 @@
 
 ---
 
+## [1.10.1] - 2026-12-15
+
+### 修正 (Fixed)
+- **実学習モデル較正下における WIN5 過剰人気トラップ検知アンカー補正 & モデルパス環境分離 (`win5/engine.py`, `config.py`, `__main__.py`, `web/server.py`)**
+  - 単レース LogLoss 最小化で較正された本番 Benter 重み（例：`fund_alpha=0.12`, `market_beta=0.97`）使用時に市場オッズ追従度が強まり、WIN5 エンジンで危険な過剰人気1番人気の期待値乖離が圧縮される事象を修正。`score_mode="benter"` かつ実オッズ存在時に戦略モード（`ev_anti_crowd` / `balanced`）に応じて `pure_win_prob`（オッズ非参照実力値）をアンカー統合し、強市場重み下でも AI・大衆過剰人気トラップを確実に抽出するよう改善
+  - `Settings.model_path` および環境変数 `KEIBA_MODEL_PATH` によるモデルパス解決を CLI・Web サーバー全体へ統一し、ローカル学習済みモデル有無に依存しない決定論的テスト分離と高 `market_beta` 回帰テストを追加
+
+---
+
 ## [1.10.0] - 2026-12-15
 
 ### 追加 (Added)

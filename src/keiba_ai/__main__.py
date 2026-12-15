@@ -26,7 +26,12 @@ from keiba_ai.backtest.simulator import (
     run_exotic_backtest,
 )
 from keiba_ai.backtest.walk_forward import run_walk_forward_backtest
-from keiba_ai.config import PROJECT_ROOT, Settings, normalize_gemini_model
+from keiba_ai.config import (
+    PROJECT_ROOT,
+    Settings,
+    normalize_gemini_model,
+    resolve_default_model_path,
+)
 from keiba_ai.data.crawler import HistoricalJraCrawler, ingest_single_result_html
 from keiba_ai.data.feature_store import DuckDBFeatureStore
 from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
@@ -152,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     predict_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="学習済み LightGBM モデルファイルパス（未存在時はベースライン推論）",
     )
     predict_parser.add_argument(
@@ -203,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     train_parser.add_argument(
         "--model-out",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="学習済み LightGBM モデルの出力先パス",
     )
     train_parser.add_argument(
@@ -238,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="使用する学習済み LightGBM モデルパス（未存在時はベースライン推論）",
     )
     bt_parser.add_argument(
@@ -292,7 +297,7 @@ def build_parser() -> argparse.ArgumentParser:
     bte_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="使用する学習済み LightGBM モデルパス",
     )
     bte_parser.add_argument(
@@ -364,7 +369,7 @@ def build_parser() -> argparse.ArgumentParser:
     ab_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="使用する学習済み LightGBM モデルパス",
     )
     ab_parser.add_argument(
@@ -679,7 +684,7 @@ def build_parser() -> argparse.ArgumentParser:
     live_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="学習済み LightGBM モデルファイルパス",
     )
     live_parser.add_argument(
@@ -725,7 +730,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="学習済み LightGBM モデルファイルパス",
     )
     _add_sync_intraday_cli_args(scan_parser)
@@ -830,7 +835,7 @@ def build_parser() -> argparse.ArgumentParser:
     win5_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="学習済み LightGBM モデルファイルパス",
     )
     _add_sync_intraday_cli_args(win5_parser)
@@ -913,7 +918,7 @@ def build_parser() -> argparse.ArgumentParser:
     rev_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="事前スナップショット未存在時のフォールバック推論モデルパス",
     )
 
@@ -990,7 +995,7 @@ def build_parser() -> argparse.ArgumentParser:
     fi_parser.add_argument(
         "--model-file",
         type=Path,
-        default=PROJECT_ROOT / "models" / "lgbm_win.txt",
+        default=resolve_default_model_path(),
         help="学習済み LightGBM モデルファイルパス",
     )
 
@@ -1342,7 +1347,7 @@ def run_cli(argv: list[str] | None = None) -> str:
             )
 
         if args.command == "ledger-record":
-            predictor = QuantitativePredictor(model_path=PROJECT_ROOT / "models" / "lgbm_win.txt")
+            predictor = QuantitativePredictor(model_path=settings.model_path)
             analyzer = GeminiRaceAnalyzer(settings=settings)
             pipeline = HybridKeibaPipeline(
                 repository=repo,

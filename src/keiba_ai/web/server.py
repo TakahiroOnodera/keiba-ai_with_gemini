@@ -1274,9 +1274,7 @@ class DashboardApp:
         self.html_fetcher: LiveHtmlFetcherProtocol = html_fetcher or RateLimitedHtmlFetcher(
             min_interval_sec=1.2
         )
-        self.predictor = predictor or QuantitativePredictor(
-            model_path=PROJECT_ROOT / "models" / "lgbm_win.txt"
-        )
+        self.predictor = predictor or QuantitativePredictor(model_path=self.settings.model_path)
         self.analyzer = analyzer or GeminiRaceAnalyzer(settings=self.settings)
         self.pipeline = HybridKeibaPipeline(
             repository=self.repository,
