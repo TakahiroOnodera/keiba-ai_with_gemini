@@ -251,6 +251,17 @@ def extract_quantitative_horse_signals(
                 val_tags.append("内有利馬場の外枠健闘")
                 reasons.append(f"内枠有利馬場の外枠から指数{sp_rank}位で{pos}着健闘")
 
+            incident = (tel.realized_incident_note if tel is not None else "").strip()
+            excused_tokens = ("進路狭", "不利", "詰ま", "接触", "落鉄", "躓", "出遅")
+            if (
+                incident
+                and "斜行癖注意" not in incident
+                and any(t in incident for t in excused_tokens)
+                and (pos <= 10 or kick >= 0.15 or sp_rank <= 5)
+            ):
+                val_tags.append(f"物理的不利({incident[:18]})")
+                reasons.append(f"備考・制裁記録[{incident}]の不利を受けながら{pos}着")
+
             if pos >= 4 and sp_rank <= 2 and kick >= 0.20 and not val_tags:
                 val_tags.append("着順以上の高指数")
                 reasons.append(f"{pos}着敗戦もレース内スピード指数{sp_rank}位・対R上り{kick:+.2f}s")

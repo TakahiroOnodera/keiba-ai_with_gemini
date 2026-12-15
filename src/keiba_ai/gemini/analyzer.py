@@ -14,6 +14,7 @@ from google import genai
 from keiba_ai.config import Settings
 from keiba_ai.ml.exotic import classify_race_structure
 from keiba_ai.schemas import (
+    AlphaContextBundle,
     ExoticTicketCandidate,
     FeedbackContextBundle,
     GeminiPostMortemOutput,
@@ -28,9 +29,10 @@ from keiba_ai.schemas import (
 _SYSTEM_INSTRUCTION = (
     "あなたは期待値（Expected Value）と展開バイアスを重視する競馬クオンツアナリストです。"
     "市場オッズを一切見ない『オッズ非参照・純粋MLモデル評価』と市場人気との乖離（過小評価穴馬・過剰人気馬）、"
+    "『当日リアルタイム馬場バイアス・大衆AI過剰人気トラップ・非混雑アルファ・スマートマネー動向』、"
     "過去レース回顧から自動注入された『次走妙味シグナル・過剰人気警戒タグ・同コース反省ルール』、"
     "および脚質・馬場・陣営コメント等の定性情報を統合し、"
-    "大衆心理に惑わされない合理的な馬券ポートフォリオを構築してください。"
+    "大衆心理とコモディティAIの群集行動を逆手に取る合理的な馬券ポートフォリオを構築してください。"
     "推奨買い目（tickets）の allocation_pct の合計は必ず 100 にしてください。"
 )
 
@@ -130,8 +132,9 @@ def format_race_context(
     exotic_candidates: list[ExoticTicketCandidate] | None = None,
     score_mode: ScoreMode = "benter",
     feedback_bundle: FeedbackContextBundle | None = None,
+    alpha_bundle: AlphaContextBundle | None = None,
 ) -> str:
-    """Gemini への入力用に純粋ML評価・市場乖離・回顧フィードバック・連勝式EVを整形する。"""
+    """Gemini への入力用に純粋ML評価・市場乖離・市場ハック診断・回顧FB・連勝式EVを整形する。"""
     score_by_num = {s.horse_number: s for s in scored_horses}
     num_by_name = {e.horse_name: e.horse_number for e in entries}
     first = entries[0]
@@ -163,6 +166,8 @@ def format_race_context(
             f"距離Δ:{entry.distance_change_m:+.0f}m, "
             f"前走格差:{entry.prev_class_diff:+.0f}"
         )
+        crowd_lbl = f", 大衆AI:{sc.crowd_ai_rank}位" if sc.crowd_ai_prob > 0.0 else ""
+        alpha_suffix = f" | ハック:{'/'.join(sc.alpha_tags)}" if sc.alpha_tags else ""
         fb_suffix = f" | 回顧FB:{sc.feedback_note}" if sc.feedback_note else ""
         lines.append(
             f"{entry.horse_number}番 {entry.horse_name} "
@@ -172,10 +177,10 @@ def format_race_context(
             f"クラス補正指数:{entry.speed_index:.1f}, 上3F:{kick_str}, "
             f"ハイ/スロー適性:{pace_str}, {shock_str}, "
             f"進出度:{entry.corner_gain_index:+.2f}, 前走外ロス:{entry.prev_outside_loss:.1f} | "
-            f"純粋ML:{sc.pure_rank}位(勝率{sc.pure_win_prob:.1%}) vs "
+            f"純粋ML:{sc.pure_rank}位(勝率{sc.pure_win_prob:.1%}){crowd_lbl} vs "
             f"市場:{sc.market_rank}番人気(単勝{entry.odds}倍, 乖離:{sc.rank_divergence:+d}) | "
             f"適用勝率:{sc.win_prob:.1%}, 単勝EV:{sc.expected_value:.2f} | "
-            f"メモ:{entry.qualitative_note}{fb_suffix}"
+            f"メモ:{entry.qualitative_note}{alpha_suffix}{fb_suffix}"
         )
 
     underpriced = [
@@ -198,6 +203,22 @@ def format_race_context(
                 f"(市場{s.market_rank}番人気[{s.odds}倍] → 純粋ML {s.pure_rank}位 "
                 f"[乖離{s.rank_divergence:+d}, 純粋勝率{s.pure_win_prob:.1%}])"
             )
+
+    if alpha_bundle and alpha_bundle.enabled_modules:
+        lines.append("--- 脱コモディティAI・市場ハック診断（当日馬場・AI逆張り・オッズ動向） ---")
+        if alpha_bundle.intraday_bias is not None:
+            lines.append(f"[当日馬場バイアス] {alpha_bundle.intraday_bias.summary_ja}")
+        if alpha_bundle.selectivity_note:
+            lines.append(f"[市場効率・選別] {alpha_bundle.selectivity_note}")
+        if alpha_bundle.orthogonal_alpha_horse_numbers:
+            o_str = ", ".join(f"{n}番" for n in alpha_bundle.orthogonal_alpha_horse_numbers)
+            lines.append(f"[非混雑アルファ妙味馬（大衆AI盲点）] {o_str}")
+        if alpha_bundle.ai_trap_horse_numbers:
+            t_str = ", ".join(f"{n}番" for n in alpha_bundle.ai_trap_horse_numbers)
+            lines.append(f"[AI過剰人気トラップ警戒馬] {t_str}")
+        if alpha_bundle.smart_money_horse_numbers:
+            sm_str = ", ".join(f"{n}番" for n in alpha_bundle.smart_money_horse_numbers)
+            lines.append(f"[時系列スマートマネー流入検知馬] {sm_str}")
 
     if feedback_bundle and (
         feedback_bundle.matched_horse_signals or feedback_bundle.course_lessons
@@ -380,11 +401,22 @@ class GeminiRaceAnalyzer:
         exotic_candidates: list[ExoticTicketCandidate] | None = None,
         score_mode: ScoreMode = "benter",
         feedback_bundle: FeedbackContextBundle | None = None,
+        alpha_bundle: AlphaContextBundle | None = None,
     ) -> InvestmentDecision:
         """プレイアビリティ考慮済みEV閾値および Gemini Decision 1 で参戦可否とペースを判定する。"""
         pre_market_pure = score_mode == "pure" and is_uniform_dummy_odds(entries)
         max_ev = compute_playable_max_ev(scored_horses, exotic_candidates)
-        if not pre_market_pure and max_ev < self._settings.min_expected_value:
+        eff_min_ev = (
+            alpha_bundle.effective_min_ev
+            if alpha_bundle is not None
+            else self._settings.min_expected_value
+        )
+        if not pre_market_pure and max_ev < eff_min_ev:
+            sel_suffix = (
+                f" [{alpha_bundle.selectivity_regime}]"
+                if (alpha_bundle and alpha_bundle.selectivity_regime != "neutral")
+                else ""
+            )
             return InvestmentDecision(
                 should_invest=False,
                 invest_probability=0.0,
@@ -392,7 +424,7 @@ class GeminiRaceAnalyzer:
                 pace_scenario="unknown",
                 skip_reason=(
                     f"プレイアブル最大期待値 ({max_ev:.2f}) が閾値 "
-                    f"({self._settings.min_expected_value:.2f}) 未満のため見送り"
+                    f"({eff_min_ev:.2f}) 未満のため見送り{sel_suffix}"
                 ),
             )
 
@@ -402,6 +434,7 @@ class GeminiRaceAnalyzer:
             exotic_candidates,
             score_mode=score_mode,
             feedback_bundle=feedback_bundle,
+            alpha_bundle=alpha_bundle,
         )
         client = self._ensure_v1beta_client()
 
@@ -409,7 +442,7 @@ class GeminiRaceAnalyzer:
             "should_invest": {
                 "type": "noul",
                 "instructions": (
-                    "定量期待値（EV >= 1.05）を持つ馬が存在し、かつ展開・定性面からも"
+                    f"定量期待値（EV >= {eff_min_ev:.2f}）を持つ馬が存在し、かつ展開・定性面からも"
                     "十分な優位性があり投資対象とすべきレースですか？"
                 ),
             },
@@ -464,6 +497,7 @@ class GeminiRaceAnalyzer:
         exotic_candidates: list[ExoticTicketCandidate] | None = None,
         score_mode: ScoreMode = "benter",
         feedback_bundle: FeedbackContextBundle | None = None,
+        alpha_bundle: AlphaContextBundle | None = None,
     ) -> RaceStrategyReport:
         """Interactions API の構造化出力を用いて最終買い目戦略レポートを生成する。"""
         context_text = format_race_context(
@@ -472,13 +506,14 @@ class GeminiRaceAnalyzer:
             exotic_candidates,
             score_mode=score_mode,
             feedback_bundle=feedback_bundle,
+            alpha_bundle=alpha_bundle,
         )
         prompt = (
             f"{context_text}\n\n"
             f"--- 事前判定ゲート結果 ---\n"
             f"想定ペースシナリオ: {decision.pace_scenario}\n"
             f"参戦推奨確率: {decision.invest_probability:.2f}\n\n"
-            "上記データ（過去回顧からの次走特注シグナル・同コース反省ルールを含む）に基づき、"
+            "上記データ（市場ハック診断・過去回顧からの次走特注シグナル・同コース反省ルールを含む）に基づき、"
             "展開推論・本命馬・穴馬・リスク要因および資金配分比率合計100%の推奨買い目を出力してください。"
         )
         output_text = self._invoke_structured_interaction(

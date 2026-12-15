@@ -176,12 +176,30 @@ _PACE_STYLE_LOADING: dict[RunningStyle, float] = {
 }
 
 
+def _infer_structural_pace_drift(
+    entries: list[HorseEntry] | None,
+    intraday_style_bias: float = 0.0,
+) -> float:
+    """先行馬比率と当日脚質バイアスから展開ペースの期待ドリフトを算出する。"""
+    drift = 0.30 * min(max(intraday_style_bias, -1.0), 1.0)
+    if entries:
+        front_cnt = sum(
+            1 for e in entries if e.running_style in (RunningStyle.ESCAPE, RunningStyle.LEAD)
+        )
+        front_ratio = front_cnt / max(len(entries), 1)
+        # 基準先行比率 0.28 からの乖離をドリフトへ変換
+        drift += min(max((front_ratio - 0.28) * 1.15, -0.35), 0.35)
+    return min(max(drift, -0.50), 0.50)
+
+
 def compute_monte_carlo_exotic_tables(
     probs: dict[int, float],
     entries: list[HorseEntry] | None = None,
     stern_gamma: float = 0.78,
     n_sims: int = 5_000,
     pace_sigma: float = 0.42,
+    pace_drift: float | None = None,
+    intraday_style_bias: float = 0.0,
     seed: int = 42,
 ) -> RaceExoticTables:
     """展開ペース潜在ショックを用いたモンテカルロ模擬レースにより相関付き連勝式テンソルを算出する。
@@ -209,8 +227,13 @@ def compute_monte_carlo_exotic_tables(
                 lam[idx] = min(max(base_l + apt_l, -0.65), 0.65)
         lam = lam - float(np.sum(p1 * lam))
 
+    eff_drift = (
+        _infer_structural_pace_drift(entries, intraday_style_bias=intraday_style_bias)
+        if pace_drift is None
+        else min(max(pace_drift, -0.60), 0.60)
+    )
     rng = np.random.default_rng(seed)
-    pace_shock = rng.standard_normal((n_sims, 1)) * pace_sigma
+    pace_shock = eff_drift + rng.standard_normal((n_sims, 1)) * pace_sigma
     log_p = np.log(p1)
     var_comp = 0.5 * ((pace_sigma * lam) ** 2)
 
@@ -273,7 +296,9 @@ def compute_blended_exotic_tables(
     probs: dict[int, float],
     entries: list[HorseEntry] | None = None,
     stern_gamma: float = 0.78,
-    mc_weight: float = 0.50,
+    mc_weight: float = 0.55,
+    intraday_style_bias: float = 0.0,
+    n_sims: int = 5_000,
 ) -> RaceExoticTables:
     """Stern テンソルと展開モンテカルロテンソルを統合し周辺精度と展開共分散を両立する。"""
     stern_tbl = compute_race_exotic_tables(probs, stern_gamma=stern_gamma)
@@ -283,6 +308,8 @@ def compute_blended_exotic_tables(
         probs=probs,
         entries=entries,
         stern_gamma=stern_gamma,
+        n_sims=n_sims,
+        intraday_style_bias=intraday_style_bias,
     )
     w = min(max(mc_weight, 0.0), 1.0)
     return RaceExoticTables(
@@ -477,6 +504,8 @@ def generate_top_exotic_candidates(
     market_odds_map: dict[str, float] | None = None,
     stern_gamma: float = 1.0,
     entries: list[HorseEntry] | None = None,
+    enable_pace_correlated: bool = True,
+    intraday_style_bias: float = 0.0,
 ) -> list[ExoticTicketCandidate]:
     """馬連・ワイド・三連複の理論確率上位組み合わせ・推定市場オッズ・必要最低オッズを生成する。"""
     if len(scored_horses) < 2:
@@ -484,10 +513,13 @@ def generate_top_exotic_candidates(
 
     model_probs = _normalized_prob_map(scored_horses)
     mkt_probs = _market_implied_prob_map(scored_horses)
+    mc_w = 0.55 if enable_pace_correlated else 0.0
     model_tbl = compute_blended_exotic_tables(
         model_probs,
         entries=entries,
         stern_gamma=stern_gamma,
+        mc_weight=mc_w,
+        intraday_style_bias=intraday_style_bias,
     )
     mkt_tbl = compute_race_exotic_tables(mkt_probs, stern_gamma=stern_gamma)
 

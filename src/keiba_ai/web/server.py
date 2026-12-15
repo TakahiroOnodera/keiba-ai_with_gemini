@@ -12,6 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from keiba_ai.alpha import parse_alpha_overrides, run_ablation_study
 from keiba_ai.backtest.simulator import (
     DEFAULT_EXOTIC_BET_TYPES,
     BetSizingStrategy,
@@ -160,6 +161,22 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <button onclick="runRaceReview(false)"
       title="Gemini Interactions APIで敗因と反省ルールを深掘り生成">Gemini深掘り回顧</button>
     <span id="statusText" style="color:var(--muted);font-size:0.85rem;"></span>
+    <div style="width:100%;display:flex;gap:12px;flex-wrap:wrap;font-size:0.8rem;
+      color:var(--muted);padding-top:4px;border-top:1px solid var(--border);">
+      <b style="color:var(--accent);">市場ハック個別ON/OFF:</b>
+      <label><input class="alpha-toggle" data-mod="intraday_bias"
+        type="checkbox" checked onchange="runPredict(true)"> ①当日馬場バイアス</label>
+      <label><input class="alpha-toggle" data-mod="crowd_shield"
+        type="checkbox" checked onchange="runPredict(true)"> ②大衆AI逆張り</label>
+      <label><input class="alpha-toggle" data-mod="trouble_notes"
+        type="checkbox" checked onchange="runPredict(true)"> ③不利・条件触媒</label>
+      <label><input class="alpha-toggle" data-mod="odds_momentum"
+        type="checkbox" checked onchange="runPredict(true)"> ④時系列オッズ防衛</label>
+      <label><input class="alpha-toggle" data-mod="pace_exotics"
+        type="checkbox" checked onchange="runPredict(true)"> ⑤展開相関MC連勝式</label>
+      <label><input class="alpha-toggle" data-mod="selectivity_gate"
+        type="checkbox" checked onchange="runPredict(true)"> ⑥超効率市場ケン</label>
+    </div>
   </div>
 
   <div class="grid">
@@ -722,10 +739,17 @@ async function runRebuildFeatures() {
   }
 }
 
+function getDisabledAlphaCsv() {
+  const boxes = Array.from(document.querySelectorAll('.alpha-toggle'));
+  if (boxes.length === 0) return '';
+  return boxes.filter(b => !b.checked).map(b => b.getAttribute('data-mod')).join(',');
+}
+
 async function runPredict(dryRun) {
   const raceId = document.getElementById('raceSelect').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const fbEv = document.getElementById('fbEvToggle').checked;
+  const disableAlpha = getDisabledAlphaCsv();
   const st = document.getElementById('statusText');
   st.textContent = dryRun ? '定量計算中...' : 'Gemini API 推論中...';
   try {
@@ -736,7 +760,8 @@ async function runPredict(dryRun) {
         race_id: raceId,
         dry_run: dryRun,
         score_mode: scoreMode,
-        enable_feedback_ev: fbEv
+        enable_feedback_ev: fbEv,
+        disable_alpha: disableAlpha
       })
     });
     const out = await res.json();
@@ -762,6 +787,10 @@ async function runPredict(dryRun) {
         const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
         divHtml += ` <span class="badge ng" title="${tip}">⚠恵まれ警戒</span>`;
       }
+      (h.alpha_tags || []).forEach(tag => {
+        const isWarn = tag.includes('警戒') || tag.includes('逆行') || tag.includes('急騰');
+        divHtml += ` <span class="badge ${isWarn ? 'ng' : 'ok'}">${tag}</span>`;
+      });
       const pProb = ((h.pure_win_prob ?? h.win_prob) * 100).toFixed(1);
       const pRank = h.pure_rank ?? '-';
       const mRank = h.market_rank ?? '-';
@@ -794,6 +823,13 @@ async function runPredict(dryRun) {
     let html = `<p><span class="badge ${d.should_invest ? 'ok' : 'ng'}">` +
       `${d.should_invest ? '参戦推奨' : '見送り (ケン)'}</span> ` +
       `参戦確率: ${(d.invest_probability*100).toFixed(1)}% / ペース: ${d.pace_scenario}</p>`;
+    if (out.applied_alpha) {
+      const al = out.applied_alpha;
+      const intraTxt = al.intraday_bias ? ` | ${al.intraday_bias.summary_ja}` : '';
+      html += `<div style="font-size:0.8rem;color:var(--pos);margin-bottom:6px;">` +
+        `市場ハック稼働 (${(al.enabled_modules || []).length}施策): ` +
+        `${al.selectivity_note}${intraTxt}</div>`;
+    }
     if (out.applied_feedback) {
       const fb = out.applied_feedback;
       const sigCnt = (fb.matched_horse_signals || []).length;
@@ -864,6 +900,7 @@ async function runLiveRace(dryRun) {
   if (!target) return;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const fbEv = document.getElementById('fbEvToggle').checked;
+  const disableAlpha = getDisabledAlphaCsv();
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
   const pMode = document.getElementById('allocModeSelect').value;
   const maxT = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
@@ -880,7 +917,8 @@ async function runLiveRace(dryRun) {
         total_budget: budget,
         portfolio_mode: pMode,
         max_tickets: maxT,
-        enable_feedback_ev: fbEv
+        enable_feedback_ev: fbEv,
+        disable_alpha: disableAlpha
       })
     });
     const out = await res.json();
@@ -915,6 +953,7 @@ async function runScanDay() {
   const dt = document.getElementById('liveDateInput').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
+  const disableAlpha = getDisabledAlphaCsv();
   const st = document.getElementById('statusText');
   st.textContent = `${dt} の後半戦 (9R〜12R) をレート制限遵守で一括高EVスキャン中...`;
   try {
@@ -926,7 +965,8 @@ async function runScanDay() {
         min_race_no: 9,
         max_race_no: 12,
         score_mode: scoreMode,
-        total_budget: budget
+        total_budget: budget,
+        disable_alpha: disableAlpha
       })
     });
     const out = await res.json();
@@ -1243,6 +1283,33 @@ class DashboardApp:
                 rev_sum.model_dump_json(),
             )
 
+        if path == "/api/ablation":
+            raw_strat = query.get("strategy", ["flat"])[0]
+            ab_strat: BetSizingStrategy = "kelly" if raw_strat == "kelly" else "flat"
+            raw_sm = query.get("score_mode", ["benter"])[0]
+            ab_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
+            ab_key = f"ablation:{ab_strat}:{ab_sm}"
+            if ab_key not in self._bt_cache:
+                completed = self.repository.get_completed_races()
+                if self.predictor.is_trained and len(completed) >= 20:
+                    completed = select_validation_races(
+                        completed,
+                        val_ratio=self.predictor.val_ratio,
+                    )
+                payout_lookup = self.repository.get_payout_lookup(completed.keys())
+                ab_rep = run_ablation_study(
+                    completed_races=completed,
+                    payout_lookup=payout_lookup,
+                    predictor=self.predictor,
+                    min_expected_value=self.settings.min_expected_value,
+                    strategy=ab_strat,
+                    score_mode=ab_sm,
+                    max_alpha_logit_delta=self.settings.max_alpha_total_logit_delta,
+                    repository=self.repository,
+                )
+                self._bt_cache[ab_key] = ab_rep.model_dump_json()
+            return int(HTTPStatus.OK), "application/json; charset=utf-8", self._bt_cache[ab_key]
+
         err = json.dumps({"error": f"Not Found: {path}"}, ensure_ascii=False)
         return int(HTTPStatus.NOT_FOUND), "application/json; charset=utf-8", err
 
@@ -1256,11 +1323,17 @@ class DashboardApp:
                 pred_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
                 raw_fb = payload.get("enable_feedback_ev")
                 fb_ev = bool(raw_fb) if raw_fb is not None else None
+                pred_alpha = parse_alpha_overrides(
+                    self.settings.to_alpha_config(),
+                    disable_csv=str(payload.get("disable_alpha", "")),
+                    only_csv=str(payload.get("only_alpha", "")),
+                )
                 result = self.pipeline.run_race(
                     race_id=race_id,
                     dry_run=dry_run,
                     score_mode=pred_sm,
                     enable_feedback_ev=fb_ev,
+                    alpha_config=pred_alpha,
                 )
                 return (
                     int(HTTPStatus.OK),
@@ -1285,6 +1358,11 @@ class DashboardApp:
                 inc_exotic = bool(payload.get("include_exotic_odds", True))
                 raw_fb = payload.get("enable_feedback_ev")
                 fb_ev_live = bool(raw_fb) if raw_fb is not None else None
+                live_alpha = parse_alpha_overrides(
+                    self.settings.to_alpha_config(),
+                    disable_csv=str(payload.get("disable_alpha", "")),
+                    only_csv=str(payload.get("only_alpha", "")),
+                )
                 live_out = execute_live_race_pipeline(
                     repository=self.repository,
                     feature_store=self.feature_store,
@@ -1301,6 +1379,7 @@ class DashboardApp:
                     max_tickets=max_t,
                     include_exotic_odds=inc_exotic,
                     enable_feedback_ev=fb_ev_live,
+                    alpha_config=live_alpha,
                 )
                 return (
                     int(HTTPStatus.OK),
@@ -1339,6 +1418,11 @@ class DashboardApp:
                 sc_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
                 budget = int(str(payload.get("total_budget", 5_000)))
                 inc_exotic = bool(payload.get("include_exotic_odds", True))
+                sc_alpha = parse_alpha_overrides(
+                    self.settings.to_alpha_config(),
+                    disable_csv=str(payload.get("disable_alpha", "")),
+                    only_csv=str(payload.get("only_alpha", "")),
+                )
                 scan_out = scan_live_day_races(
                     repository=self.repository,
                     feature_store=self.feature_store,
@@ -1353,6 +1437,7 @@ class DashboardApp:
                     score_mode=sc_sm,
                     total_budget=budget,
                     include_exotic_odds=inc_exotic,
+                    alpha_config=sc_alpha,
                 )
                 return (
                     int(HTTPStatus.OK),

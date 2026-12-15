@@ -4,6 +4,22 @@
 
 ---
 
+## [1.9.0] - 2026-12-15
+
+### 追加 (Added)
+- **脱コモディティAI・市場ハック 6施策スイート (`src/keiba_ai/alpha/engine.py`, `ml/exotic.py`, `data/scraper.py`, `data/repository.py`, `gemini/analyzer.py`, `pipeline.py`)**
+  - **① 当日リアルタイム馬場バイアス適応 (`intraday_bias` / `KEIBA_ALPHA_INTRADAY_BIAS`)**: 同開催日・同開催場・同馬場（芝/ダ）で `race_id < target_race_id` の確定済み先行レースのみから内外枠バイアス（`rail_bias_index`）と先行/差しバイアス（`style_bias_index`）を経験ベイズ縮小（`k / (k + 3.0)`）付きでゼロリーク抽出し、後半レースの勝率・EV・展開ドリフトへ動的反映
+  - **② 大衆コモディティAIプロキシ逆張りシールド (`crowd_shield` / `KEIBA_ALPHA_CROWD_SHIELD`)**: 一般的な機械学習予想が偏重する表層5指標（スピード指数・上がり3F・騎手勝率・調教師勝率・斤量）のみから「大衆AI想定勝率 (`crowd_ai_prob`)」を構築し、大衆AI上位かつオッズが売れているのに深層36特徴量モデル評価が低い **`🤖AI過剰人気警戒`** トラップ馬を減点・非混雑領域で浮上する **`💎非混雑アルファ`** 馬を加点
+  - **③ 前走制裁・物理的不利備考（PIT）＆条件替わり触媒 (`trouble_notes` / `KEIBA_ALPHA_TROUBLE_NOTES`)**: レース結果HTMLの備考・制裁・出来事欄から加害馬（`斜行癖注意`）と被害馬（`進路狭不利` / `道中接触不利` / `落鉄` / `出遅れ` / `発馬躓き`）を識別して `race_telemetry.realized_incident_note` に分離保存（当該走の事前シェルには一切混入させないゼロリーク設計）。次走推論時に直近1走前の不利巻き返しと出馬表メモ触媒（`初ブリンカー`・`去勢明け`・`初ダート`・外回しロス激減等）を統合補正
+  - **④ 時系列オッズモメンタム＆直前AIボット縮小ガード (`odds_momentum` / `KEIBA_ALPHA_ODDS_MOMENTUM`)**: 単勝オッズ取得のたびにタイムスタンプ付き履歴（`market_odds_snapshots`）を蓄積し、非人気馬への急激な資金流入（`🔥スマートマネー`）や異常なオッズ急騰（`📉オッズ急騰`）を検知するとともに、締切直前の自動投票ボット集中でオッズ急落しやすい大衆AI人気馬に保守的実効オッズ係数（`effective_odds_factor`）を適用
+  - **⑤ 展開相関ドリフト適応型モンテカルロ連勝式 (`pace_exotics` / `KEIBA_ALPHA_PACE_EXOTICS`)**: 出走メンバーの逃げ・先行馬比率と当日脚質バイアスから潜在ペースショックの期待ドリフト（`_infer_structural_pace_drift`）を推定し、「前崩れ時の差し・追込ワンツー」「スロー前残り粘り込み」の連勝式同時突入確率を `generate_top_exotic_candidates` および複合馬券バックテストへ統合
+  - **⑥ 超効率市場スルー＆カオス優位選別ゲート (`selectivity_gate` / `KEIBA_ALPHA_SELECTIVITY_GATE`)**: 大衆AI・市場オッズ・純粋MLが1番人気で一致しKL情報量が極小な超効率レースを `hyper_efficient_skip` と判定して要求最小EVを自動引上げ（`+0.08`）し、逆に履歴未成熟・距離ショック・強馬場バイアス等の大衆AI盲点レース（`chaos_alpha_edge`）へ資金を集中
+- **全施策の個別 ON/OFF 切替 & 効果検証・廃止判定アブレーション基盤 (`src/keiba_ai/alpha/ablation.py`, `ablation` CLI, `GET /api/ablation`, Web Dashboard)**
+  - `.env`（`KEIBA_ALPHA_*=true/false`）、CLI（`--disable-alpha` / `--only-alpha`）、Web ダッシュボードの6施策個別チェックボックスにより、一定期間試して効果がない施策をコード無修正・1設定で即時廃止（無効化）可能
+  - `keiba-ai ablation` サブコマンド（および `GET /api/ablation`）を追加し、Baseline（全OFF）・単一施策のみON（6通り）・全施策ON・1施策ずつ除外（Leave-One-Out 6通り）の計14構成を同一ホールドアウト上で一括比較し、`recommended_keep_modules`（継続推奨）と `recommended_disable_modules`（廃止候補）を自動出力
+
+---
+
 ## [1.8.0] - 2026-12-14
 
 ### 追加 (Added)
