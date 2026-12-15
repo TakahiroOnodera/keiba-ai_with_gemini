@@ -40,9 +40,11 @@ from keiba_ai.pipeline import (
     HybridKeibaPipeline,
     execute_live_race_pipeline,
     scan_live_day_races,
+    sync_intraday_prior_results,
 )
 from keiba_ai.review.engine import run_race_review
-from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport
+from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport, Win5StrategyMode
+from keiba_ai.win5 import compare_win5_days, run_win5_simulation
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="ja">
@@ -104,9 +106,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.8.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.10.0</span></h1>
   <div class="sub">
-    36次元条件付きBenter較正 × 当日高EVスクリーナー × 連勝実オッズ歪み検知 × AI自動回顧&反省ループ
+    36次元Benter較正 × 市場ハック6施策 × 先行R自動同期 × WIN5逆張り最適化 × AI自動回顧ループ
   </div>
 
   <div class="card controls" style="border-color:rgba(56,189,248,0.45);">
@@ -118,13 +120,63 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     </select>
     <input id="liveRaceInput" type="text"
       placeholder="12桁 race_id (例: 202609050311) または出馬表URL"
-      style="width:220px;">
+      style="width:210px;">
+    <label style="font-size:0.8rem;color:var(--pos);"
+      title="予想前に同日の確定済み先行R結果を自動同期して当日馬場バイアス・台帳精算を更新">
+      <input id="syncIntradayToggle" type="checkbox" checked> 先行R自動同期
+    </label>
     <button onclick="runLiveRace(true)" class="secondary">出馬表+実オッズ取得 & 定量予想</button>
     <button onclick="runLiveRace(false)">一括取得 & Geminiフル予想</button>
     <button onclick="runScanDay()" class="secondary"
       title="選択日の後半特別・メイン戦(9R〜12R)を自動巡回し高EV歪みレースを選別">後半戦(9-12R)高EVスキャン</button>
+    <button onclick="toggleWin5Panel()" class="secondary"
+      title="WIN5期待値シミュレーション・大衆AI逆張りフォーメーション・土日比較">WIN5逆張り&土日比較</button>
     <button onclick="runSettleDay()" class="secondary"
       title="選択日の確定済み結果・払戻を一括取得し台帳精算と自動回顧を実行">当日結果回収&自動回顧</button>
+  </div>
+
+  <div id="win5Card" class="card" style="display:none;border-color:rgba(56,189,248,0.55);">
+    <h3 style="margin-top:0;">
+      WIN5 専用期待値シミュレーター & 大衆AI逆張りフォーメーション / 土日比較
+    </h3>
+    <div class="controls" style="margin-bottom:10px;">
+      <label>対象日A:
+        <input id="win5DateInput" type="date" style="width:132px;">
+      </label>
+      <label>比較日B(任意・土日比較):
+        <input id="win5CompareDateInput" type="date" style="width:132px;">
+      </label>
+      <label>WIN5予算(円):
+        <input id="win5BudgetInput" type="number" value="6000" min="100" step="500"
+          style="width:92px;">
+      </label>
+      <label>CO加算(万円):
+        <input id="win5CarryoverManInput" type="number" value="0" min="0" step="1000"
+          style="width:86px;">
+      </label>
+      <label>戦略:
+        <select id="win5StrategySelect">
+          <option value="ev_anti_crowd" selected>大衆AI逆張りEV最適</option>
+          <option value="balanced">バランス (EV×突破率)</option>
+          <option value="hit_prob">5R突破確率最大化</option>
+        </select>
+      </label>
+      <button onclick="runWin5Sim(false)">単日WIN5フォーメーション算出</button>
+      <button onclick="runWin5Sim(true)" class="secondary">2開催日(土 vs 日)期待値比較</button>
+    </div>
+    <div id="win5Summary" style="font-size:0.86rem;color:var(--muted);margin-bottom:8px;">
+      開催日を指定してWIN5シミュレーションを実行してください。
+    </div>
+    <table id="win5Table">
+      <thead>
+        <tr>
+          <th>Leg</th><th>開催R (発走)</th><th>レース名 (コース)</th>
+          <th>役割 / 人気トラップ判定</th><th>推奨選定馬 (WIN5エッジ)</th><th>突破率</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div id="win5TopCombos" style="font-size:0.8rem;color:var(--muted);margin-top:8px;"></div>
   </div>
 
   <div id="scanCard" class="card" style="display:none;border-color:rgba(16,185,129,0.45);">
@@ -900,12 +952,13 @@ async function runLiveRace(dryRun) {
   if (!target) return;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const fbEv = document.getElementById('fbEvToggle').checked;
+  const syncIntra = document.getElementById('syncIntradayToggle').checked;
   const disableAlpha = getDisabledAlphaCsv();
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
   const pMode = document.getElementById('allocModeSelect').value;
   const maxT = parseInt(document.getElementById('maxTicketsSelect').value || '5', 10);
   const st = document.getElementById('statusText');
-  st.textContent = '出馬表 + JRA 全券種実オッズ一括取得 & 34特徴量補完・歪み解析中...';
+  st.textContent = '先行確定R同期 + 出馬表 + JRA全券種実オッズ取得・市場ハック解析中...';
   try {
     const res = await fetch('/api/live-race', {
       method: 'POST',
@@ -918,7 +971,8 @@ async function runLiveRace(dryRun) {
         portfolio_mode: pMode,
         max_tickets: maxT,
         enable_feedback_ev: fbEv,
-        disable_alpha: disableAlpha
+        disable_alpha: disableAlpha,
+        sync_intraday: syncIntra
       })
     });
     const out = await res.json();
@@ -932,11 +986,18 @@ async function runLiveRace(dryRun) {
     ).join('');
     sel.value = out.norm_race_id;
     await runPredict(dryRun);
+    if (out.intraday_sync && out.intraday_sync.newly_synced_races > 0) {
+      await loadLedger();
+      await loadReviews();
+    }
     const dtNote = out.official_odds_datetime ? ` / オッズ時刻 ${out.official_odds_datetime}` : '';
+    const syncNote = out.intraday_sync
+      ? ` | 先行R新規同期 ${out.intraday_sync.newly_synced_races}件`
+      : '';
     st.textContent =
       `取得完了: ${out.race_name} (${out.course}) | ` +
       `過去走 ${out.matched_horses}/${out.ingested_horses}頭・騎手 ${out.matched_jockeys}名 | ` +
-      `実オッズ ${out.ingested_market_odds.toLocaleString()}通り反映${dtNote}`;
+      `実オッズ ${out.ingested_market_odds.toLocaleString()}通り反映${syncNote}${dtNote}`;
   } catch (e) {
     st.textContent = '当日自動取得エラー: ' + e.message;
   }
@@ -953,9 +1014,10 @@ async function runScanDay() {
   const dt = document.getElementById('liveDateInput').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
   const budget = parseInt(document.getElementById('budgetInput').value || '5000', 10);
+  const syncIntra = document.getElementById('syncIntradayToggle').checked;
   const disableAlpha = getDisabledAlphaCsv();
   const st = document.getElementById('statusText');
-  st.textContent = `${dt} の後半戦 (9R〜12R) をレート制限遵守で一括高EVスキャン中...`;
+  st.textContent = `${dt} の先行確定R同期 & 後半戦 (9R〜12R) 高EVスキャン実行中...`;
   try {
     const res = await fetch('/api/scan-day', {
       method: 'POST',
@@ -966,7 +1028,8 @@ async function runScanDay() {
         max_race_no: 12,
         score_mode: scoreMode,
         total_budget: budget,
-        disable_alpha: disableAlpha
+        disable_alpha: disableAlpha,
+        sync_intraday: syncIntra
       })
     });
     const out = await res.json();
@@ -978,10 +1041,17 @@ async function runScanDay() {
       `<option value="${r.race_id}">` +
       `${r.race_id} ${r.race_name} (${r.course}/${r.head_count}頭)</option>`
     ).join('');
+    if (out.intraday_sync && out.intraday_sync.newly_synced_races > 0) {
+      await loadLedger();
+      await loadReviews();
+    }
+    const syncInfo = out.intraday_sync
+      ? ` | 先行R自動同期: <b>+${out.intraday_sync.newly_synced_races}R</b>`
+      : '';
     document.getElementById('scanCard').style.display = 'block';
     document.getElementById('scanSummary').innerHTML =
       `対象日: <b>${out.kaisai_date}</b> | スキャン完了: <b>${out.scanned_races}R</b> | ` +
-      `参戦推奨お宝レース: <b class="ev-high">${out.invest_recommended_count}R</b>`;
+      `参戦推奨お宝レース: <b class="ev-high">${out.invest_recommended_count}R</b>${syncInfo}`;
     document.querySelector('#scanTable tbody').innerHTML = out.rankings.map(it => {
       const bCls = it.should_invest ? 'ok' : 'ng';
       const bTxt = it.should_invest ? '参戦推奨' : '見送り';
@@ -1008,6 +1078,132 @@ async function runScanDay() {
       `一括スキャン完了: ${out.scanned_races}R中 参戦推奨 ${out.invest_recommended_count}R を抽出`;
   } catch (e) {
     st.textContent = '一括スキャンエラー: ' + e.message;
+  }
+}
+
+function toggleWin5Panel() {
+  const panel = document.getElementById('win5Card');
+  const dtIn = document.getElementById('win5DateInput');
+  if (!dtIn.value) {
+    dtIn.value = document.getElementById('liveDateInput').value;
+  }
+  panel.style.display = panel.style.display === 'none' ? 'block' : 'none';
+}
+
+function renderWin5SingleTable(rep, headerNote) {
+  const actMap = {
+    invest_win5: ['ok', 'WIN5参戦好機'],
+    small_formation: ['ok', '少額絞込み推奨'],
+    skip_win5: ['ng', '見送り推奨']
+  };
+  const [bCls, bTxt] = actMap[rep.recommended_action] || ['ng', rep.recommended_action];
+  const evCls = rep.formation_ev >= 1.0 ? 'ev-high' : '';
+  const formStr = (rep.leg_counts || []).join(' × ');
+  let html = headerNote
+    ? `<div style="margin-bottom:6px;color:var(--accent);"><b>${headerNote}</b></div>`
+    : '';
+  html += `<span class="badge ${bCls}">${bTxt}</span> ` +
+    `対象日: <b>${rep.kaisai_date}</b> | 魅力度: <b>${rep.win5_attractiveness_score}/100</b> | ` +
+    `構成: <b>${formStr} = ${rep.total_tickets}点 ` +
+    `(¥${rep.total_cost_yen.toLocaleString()})</b> | ` +
+    `5R突破率: <b>${(rep.formation_hit_prob * 100).toFixed(2)}%</b> | ` +
+    `期待値倍率: <b class="${evCls}">${rep.formation_ev.toFixed(2)}倍</b> ` +
+    `(想定配当中央値 ¥${rep.median_estimated_payout_yen.toLocaleString()})` +
+    `<div style="margin-top:4px;color:var(--text);">${rep.recommendation_reason_ja}</div>`;
+  document.getElementById('win5Summary').innerHTML = html;
+
+  document.querySelector('#win5Table tbody').innerHTML = (rep.legs || []).map(lg => {
+    const selSet = new Set(lg.selected_horse_numbers || []);
+    const selHtml = (lg.candidates || []).filter(c => selSet.has(c.horse_number)).map(c => {
+      const eCls = c.win5_edge_ratio >= 1.1 ? 'ev-high' : '';
+      const tStr = (c.alpha_tags || []).slice(0, 2).join(' ');
+      const tBadge = tStr
+        ? ` <span style="font-size:0.74rem;color:var(--accent);">[${tStr}]</span>`
+        : '';
+      return `<b>#${c.horse_number} ${c.horse_name}</b> ` +
+        `(${c.odds}倍 / 勝率${(c.model_win_prob * 100).toFixed(1)}% / ` +
+        `<span class="${eCls}">Edge ${c.win5_edge_ratio.toFixed(2)}x</span>)${tBadge}`;
+    }).join('<br>');
+    const trapBadge = lg.favorite_is_ai_trap
+      ? ' <span class="badge ng">🤖人気トラップ</span>'
+      : '';
+    const chaosBadge = lg.is_handicap_or_chaos
+      ? ' <span class="badge">波乱/ハンデ</span>'
+      : '';
+    const tPart = lg.post_time ? ` (${lg.post_time})` : '';
+    return `<tr>` +
+      `<td><b>Leg ${lg.leg_number}</b></td>` +
+      `<td><b>${lg.venue_name}${lg.race_number}R</b>${tPart}</td>` +
+      `<td>${lg.race_name}<br><span style="font-size:0.78rem;color:var(--muted);">` +
+      `${lg.course} / ${lg.head_count}頭</span></td>` +
+      `<td>${lg.leg_role_label}${trapBadge}${chaosBadge}</td>` +
+      `<td>${selHtml}</td>` +
+      `<td><b>${(lg.leg_hit_prob * 100).toFixed(1)}%</b></td></tr>`;
+  }).join('');
+
+  const topC = (rep.top_combinations || []).slice(0, 5).map(tc =>
+    `<span class="badge">${tc.combination} (EV ${tc.expected_value.toFixed(2)} / ` +
+    `想定¥${tc.estimated_payout_yen.toLocaleString()})</span>`
+  ).join(' ');
+  document.getElementById('win5TopCombos').innerHTML =
+    topC ? `高EV上位目: ${topC}` : '';
+}
+
+async function runWin5Sim(isCompare) {
+  const dtA = (
+    document.getElementById('win5DateInput').value ||
+    document.getElementById('liveDateInput').value
+  );
+  const dtB = isCompare ? document.getElementById('win5CompareDateInput').value : '';
+  if (!dtA) return;
+  if (isCompare && !dtB) {
+    document.getElementById('win5Summary').textContent =
+      '2開催日比較を行う場合は「比較日B (例: 日曜の日付)」を入力してください。';
+    return;
+  }
+  const budget = parseInt(document.getElementById('win5BudgetInput').value || '6000', 10);
+  const coMan = parseInt(document.getElementById('win5CarryoverManInput').value || '0', 10);
+  const strat = document.getElementById('win5StrategySelect').value;
+  const scoreMode = document.getElementById('scoreModeSelect').value;
+  const syncIntra = document.getElementById('syncIntradayToggle').checked;
+  const disableAlpha = getDisabledAlphaCsv();
+  const st = document.getElementById('statusText');
+  st.textContent = isCompare
+    ? `WIN5 2開催日比較 (${dtA} vs ${dtB}) の対象10レースを取得・最適化中...`
+    : `WIN5 (${dtA}) の対象5レース取得 & 大衆AI逆張りフォーメーション最適化中...`;
+  try {
+    const res = await fetch('/api/win5', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        date: dtA,
+        compare_date: dtB,
+        budget_yen: budget,
+        carryover_yen: coMan * 10000,
+        compare_carryover_yen: coMan * 10000,
+        strategy_mode: strat,
+        score_mode: scoreMode,
+        disable_alpha: disableAlpha,
+        sync_intraday: syncIntra
+      })
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || 'WIN5算出失敗');
+    document.getElementById('win5Card').style.display = 'block';
+    if (out.compare_report && out.primary_report) {
+      const pickRep = out.recommended_date === out.primary_date
+        ? out.primary_report
+        : out.compare_report;
+      renderWin5SingleTable(pickRep, out.comparison_summary_ja);
+      st.textContent = `WIN5 2開催日比較完了: 推奨日 ${out.recommended_date}`;
+    } else {
+      renderWin5SingleTable(out, '');
+      st.textContent = `WIN5最適化完了: ${out.kaisai_date} ` +
+        `(${out.total_tickets}点 / EV ${out.formation_ev.toFixed(2)}倍)`;
+    }
+  } catch (e) {
+    st.textContent = 'WIN5算出エラー: ' + e.message;
+    document.getElementById('win5Summary').textContent = 'エラー: ' + e.message;
   }
 }
 
@@ -1358,6 +1554,7 @@ class DashboardApp:
                 inc_exotic = bool(payload.get("include_exotic_odds", True))
                 raw_fb = payload.get("enable_feedback_ev")
                 fb_ev_live = bool(raw_fb) if raw_fb is not None else None
+                sync_intra = bool(payload.get("sync_intraday", False))
                 live_alpha = parse_alpha_overrides(
                     self.settings.to_alpha_config(),
                     disable_csv=str(payload.get("disable_alpha", "")),
@@ -1380,7 +1577,10 @@ class DashboardApp:
                     include_exotic_odds=inc_exotic,
                     enable_feedback_ev=fb_ev_live,
                     alpha_config=live_alpha,
+                    sync_intraday=sync_intra,
                 )
+                if live_out.intraday_sync and live_out.intraday_sync.newly_synced_races > 0:
+                    self._bt_cache.clear()
                 return (
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
@@ -1418,6 +1618,7 @@ class DashboardApp:
                 sc_sm: ScoreMode = "pure" if raw_sm == "pure" else "benter"
                 budget = int(str(payload.get("total_budget", 5_000)))
                 inc_exotic = bool(payload.get("include_exotic_odds", True))
+                sync_intra_sc = bool(payload.get("sync_intraday", False))
                 sc_alpha = parse_alpha_overrides(
                     self.settings.to_alpha_config(),
                     disable_csv=str(payload.get("disable_alpha", "")),
@@ -1438,11 +1639,121 @@ class DashboardApp:
                     total_budget=budget,
                     include_exotic_odds=inc_exotic,
                     alpha_config=sc_alpha,
+                    sync_intraday=sync_intra_sc,
                 )
+                if scan_out.intraday_sync and scan_out.intraday_sync.newly_synced_races > 0:
+                    self._bt_cache.clear()
                 return (
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     scan_out.model_dump_json(),
+                )
+
+            if path == "/api/sync-intraday":
+                jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+                raw_dt = str(payload.get("date", jst_today)).strip() or jst_today
+                before_r = max(1, min(13, int(str(payload.get("before_race_number", 12)))))
+                venue_f = str(payload.get("venue_filter", "")).strip()
+                sync_out = sync_intraday_prior_results(
+                    repository=self.repository,
+                    feature_store=self.feature_store,
+                    fetcher=self.html_fetcher,
+                    kaisai_date=raw_dt,
+                    before_race_number=before_r,
+                    venue_filter=venue_f,
+                    settings=self.settings,
+                    analyzer=self.analyzer,
+                )
+                if sync_out.newly_synced_races > 0:
+                    self._bt_cache.clear()
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    sync_out.model_dump_json(),
+                )
+
+            if path == "/api/win5":
+                jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
+                raw_dt = str(payload.get("date", jst_today)).strip() or jst_today
+                cmp_dt = str(payload.get("compare_date", "")).strip()
+                budget_w5 = max(100, int(str(payload.get("budget_yen", 6_000))))
+                pool_w5 = max(1_000_000, int(str(payload.get("pool_yen", 600_000_000))))
+                co_w5 = max(0, int(str(payload.get("carryover_yen", 0))))
+                cmp_co_w5 = max(0, int(str(payload.get("compare_carryover_yen", 0))))
+                max_leg = max(1, min(8, int(str(payload.get("max_per_leg", 6)))))
+                offline_w5 = bool(payload.get("offline", False))
+                sync_w5 = bool(payload.get("sync_intraday", False)) and not offline_w5
+                raw_sm_w5 = str(payload.get("score_mode", "benter")).strip()
+                w5_sm: ScoreMode = "pure" if raw_sm_w5 == "pure" else "benter"
+                raw_st_w5 = str(payload.get("strategy_mode", "ev_anti_crowd")).strip()
+                w5_strat: Win5StrategyMode = (
+                    "hit_prob"
+                    if raw_st_w5 == "hit_prob"
+                    else ("balanced" if raw_st_w5 == "balanced" else "ev_anti_crowd")
+                )
+                w5_alpha = parse_alpha_overrides(
+                    self.settings.to_alpha_config(),
+                    disable_csv=str(payload.get("disable_alpha", "")),
+                    only_csv=str(payload.get("only_alpha", "")),
+                )
+                raw_races_val = payload.get("races", "")
+                if isinstance(raw_races_val, list):
+                    explicit_r = [str(x).strip() for x in raw_races_val if str(x).strip()] or None
+                else:
+                    explicit_r = [
+                        s.strip() for s in str(raw_races_val).split(",") if s.strip()
+                    ] or None
+
+                if cmp_dt:
+                    cmp_out = compare_win5_days(
+                        repository=self.repository,
+                        feature_store=self.feature_store,
+                        pipeline=self.pipeline,
+                        predictor=self.predictor,
+                        settings=self.settings,
+                        fetcher=None if offline_w5 else self.html_fetcher,
+                        primary_date=raw_dt,
+                        compare_date=cmp_dt,
+                        budget_yen=budget_w5,
+                        pool_yen=pool_w5,
+                        primary_carryover_yen=co_w5,
+                        compare_carryover_yen=cmp_co_w5,
+                        strategy_mode=w5_strat,
+                        score_mode=w5_sm,
+                        max_per_leg=max_leg,
+                        alpha_config=w5_alpha,
+                        sync_intraday=sync_w5,
+                        offline=offline_w5,
+                    )
+                    return (
+                        int(HTTPStatus.OK),
+                        "application/json; charset=utf-8",
+                        cmp_out.model_dump_json(),
+                    )
+
+                w5_out = run_win5_simulation(
+                    repository=self.repository,
+                    feature_store=self.feature_store,
+                    pipeline=self.pipeline,
+                    predictor=self.predictor,
+                    settings=self.settings,
+                    fetcher=None if offline_w5 else self.html_fetcher,
+                    kaisai_date=raw_dt,
+                    explicit_races=explicit_r,
+                    budget_yen=budget_w5,
+                    pool_yen=pool_w5,
+                    carryover_yen=co_w5,
+                    strategy_mode=w5_strat,
+                    score_mode=w5_sm,
+                    max_per_leg=max_leg,
+                    alpha_config=w5_alpha,
+                    sync_intraday=sync_w5,
+                    offline=offline_w5,
+                )
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    w5_out.model_dump_json(),
                 )
 
             if path == "/api/dutching":

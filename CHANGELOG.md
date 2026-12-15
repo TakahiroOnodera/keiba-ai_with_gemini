@@ -4,6 +4,19 @@
 
 ---
 
+## [1.10.0] - 2026-12-15
+
+### 追加 (Added)
+- **当日先行確定レース結果・ワンクリック自動同期 (`sync_intraday_prior_results`, `--sync-intraday`, `sync-intraday` CLI, `POST /api/sync-intraday`, Web Dashboard)**
+  - `live-race`・`scan-day`・`win5` 実行時に、同開催日の未取込・確定済み先行レース結果（タイム・ラップ・4角外回し深度・制裁/不利備考・全7券種払戻）を自動検出し、予想実行前に一括同期する機能を実装（CLI 既定 ON・`--no-sync-intraday` でスキップ可、Web UI チェックボックス既定 ON）
+  - 取得済みレースの通信ゼロスキップ、一覧 HTML 上の `result.html` 確定リンク判定および開催場別番号順の早期打切りにより、未発走レースへの無駄なリクエストを排除。同期と同時に **①当日リアルタイム馬場バイアス (`intraday_bias`) 更新・実戦ベット台帳 (`bet_ledger`) 自動精算・2段階AI自動回顧 (`race_reviews`)** までワンクリックで全自動完結
+- **WIN5 専用期待値シミュレーター & 大衆AI逆張りフォーメーション最適化・土日比較エンジン (`src/keiba_ai/win5/engine.py`, `win5` CLI, `POST /api/win5`, Web Dashboard)**
+  - **WIN5 対象5レース自動特定 (`discover_win5_target_races`)**: 開催日一覧 HTML から発走時刻（`HH:MM`）および WIN5 バッジを抽出し、2場/3場開催を問わず JRA WIN5 対象5鞍（Leg 1〜5）を時系列順で自動特定
+  - **大衆 WIN5 支持シェア推定 & 5次元累積テンソル厳密最適化 (`estimate_public_win5_shares`, `optimize_win5_formation`)**: JRA WIN5 還元率（`70.0% + キャリーオーバー加算`）と法定払戻上限（100円あたり `6億円`）を反映し、WIN5特有の1番人気シングル偏重（$m^{1.08}$）と大衆AIプロキシ（`crowd_ai_prob`）から大衆シェアを推定（前日オッズ発売前でも稼働）。5次元累積和テンソルにより予算上限内の全フォーメーション構成（$\prod_{l=1}^5 k_l \le \lfloor \text{Budget}/100 \rfloor$）を近似なしで厳密全探索し、**「抜ける軸は1頭シングル突破・大衆AI過剰人気トラップ/ハンデ荒れ戦は多点網」** を自動構築
+  - **2開催日（土曜 vs 日曜）定量 WIN5 期待値比較 (`compare_win5_days`, `--compare-date`)**: 土曜・日曜双方の最適フォーメーションEV・突破率・波乱鞍数・AI人気トラップ数・総合魅力度スコア（0〜100）を横並び比較し、資金を集中すべき開催日（または両日見送り）を定量判定
+
+---
+
 ## [1.9.0] - 2026-12-15
 
 ### 追加 (Added)
