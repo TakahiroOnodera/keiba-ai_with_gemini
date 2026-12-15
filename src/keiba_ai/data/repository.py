@@ -12,6 +12,7 @@ import re
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from keiba_ai.schemas import (
     HorseReviewSignal,
     LedgerModeStats,
     MarketOddsRecord,
+    MarketOddsSnapshotRecord,
     PredictionSnapshotRecord,
     RacePayoutRecord,
     RaceReviewReport,
@@ -290,8 +292,15 @@ class RaceDataRepository:
                 race_pace_diff DOUBLE,
                 race_class_code INTEGER DEFAULT 2,
                 distance_m INTEGER DEFAULT 1800,
+                realized_incident_note VARCHAR DEFAULT '',
                 PRIMARY KEY (race_id, horse_number)
             )
+            """
+        )
+        self._conn.execute(
+            """
+            ALTER TABLE race_telemetry
+            ADD COLUMN IF NOT EXISTS realized_incident_note VARCHAR DEFAULT ''
             """
         )
         self._conn.execute(
@@ -315,6 +324,19 @@ class RaceDataRepository:
                 odds DOUBLE NOT NULL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (race_id, bet_type, combination)
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS market_odds_snapshots (
+                race_id VARCHAR NOT NULL,
+                captured_at VARCHAR NOT NULL,
+                official_odds_datetime VARCHAR DEFAULT '',
+                bet_type VARCHAR NOT NULL,
+                combination VARCHAR NOT NULL,
+                odds DOUBLE NOT NULL,
+                PRIMARY KEY (race_id, captured_at, bet_type, combination)
             )
             """
         )
@@ -1243,6 +1265,7 @@ class RaceDataRepository:
                 r.race_pace_diff,
                 r.race_class_code,
                 r.distance_m,
+                r.realized_incident_note,
             )
             for r in deduped.values()
         ]
@@ -1257,8 +1280,8 @@ class RaceDataRepository:
                         race_id, horse_number, horse_name,
                         realized_speed_fig, realized_last3f, realized_closing_kick,
                         realized_corner_gain, realized_outside_loss, realized_style,
-                        race_pace_diff, race_class_code, distance_m
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        race_pace_diff, race_class_code, distance_m, realized_incident_note
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     params,
                 )
@@ -1389,12 +1412,23 @@ class RaceDataRepository:
             by_year=by_year,
         )
 
-    def ingest_market_odds(self, records: list[MarketOddsRecord]) -> int:
-        """連勝式・複勝等の発走前実オッズを (race_id, bet_type, combination) 単位で冪等更新する。"""
+    def ingest_market_odds(
+        self,
+        records: list[MarketOddsRecord],
+        official_odds_datetime: str | None = None,
+        captured_at: str | None = None,
+    ) -> int:
+        """連勝式・複勝・単勝等の発走前実オッズを最新状態へ冪等更新し、時系列履歴にも追記する。"""
         if not records:
             return 0
         deduped = {(r.race_id, r.bet_type, r.combination): r for r in records}
+        snap_ts = captured_at or datetime.now(UTC).isoformat(timespec="microseconds")
+        off_dt = (official_odds_datetime or "").strip()
         params = [(r.race_id, r.bet_type, r.combination, r.odds) for r in deduped.values()]
+        snap_params = [
+            (r.race_id, snap_ts, off_dt, r.bet_type, r.combination, r.odds)
+            for r in deduped.values()
+        ]
         with self._lock:
             cur = self._conn.cursor()
             try:
@@ -1405,6 +1439,14 @@ class RaceDataRepository:
                     VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
                     """,
                     params,
+                )
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO market_odds_snapshots
+                        (race_id, captured_at, official_odds_datetime, bet_type, combination, odds)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    snap_params,
                 )
             finally:
                 cur.close()
@@ -1734,7 +1776,7 @@ class RaceDataRepository:
                         race_id, horse_number, horse_name, realized_speed_fig,
                         realized_last3f, realized_closing_kick, realized_corner_gain,
                         realized_outside_loss, realized_style, race_pace_diff,
-                        race_class_code, distance_m
+                        race_class_code, distance_m, realized_incident_note
                     FROM race_telemetry
                     WHERE race_id = ?
                     ORDER BY horse_number ASC
@@ -1757,6 +1799,7 @@ class RaceDataRepository:
                 race_pace_diff=float(r[9]) if r[9] is not None else None,
                 race_class_code=int(r[10] if r[10] is not None else 2),
                 distance_m=int(r[11] if r[11] is not None else 1800),
+                realized_incident_note=str(r[12] or ""),
             )
             for r in rows
         ]
@@ -2214,6 +2257,132 @@ class RaceDataRepository:
             recent_reviews=recent_revs,
             recent_value_signals=recent_vals,
         )
+
+    def fetch_win_odds_snapshots(self, race_id: str) -> list[MarketOddsSnapshotRecord]:
+        """指定レースの時系列単勝オッズスナップショットを取得時刻昇順で返す。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    """
+                    SELECT
+                        race_id, bet_type, combination, odds,
+                        captured_at, official_odds_datetime
+                    FROM market_odds_snapshots
+                    WHERE race_id = ?
+                      AND bet_type = '単勝'
+                    ORDER BY captured_at ASC, combination ASC
+                    """,
+                    [race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        return [
+            MarketOddsSnapshotRecord(
+                race_id=str(r[0]),
+                bet_type=str(r[1]),
+                combination=str(r[2]),
+                odds=float(r[3]),
+                captured_at=str(r[4]),
+                official_odds_datetime=str(r[5]) if r[5] else None,
+            )
+            for r in rows
+        ]
+
+    def fetch_same_day_prior_races(
+        self,
+        target_race_id: str,
+        venue_name: str,
+        surface: str,
+    ) -> dict[str, tuple[list[HorseEntry], dict[int, RaceTelemetryRecord]]]:
+        """同日・同場・同馬場で target_race_id より前の確定レース群を取得する。"""
+        if len(target_race_id) < 10 or not target_race_id[:8].isdigit():
+            return {}
+        day_prefix = target_race_id[:8]
+        venue_prefix = target_race_id[:10] if target_race_id[:10].isdigit() else ""
+
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cand_rows = cur.execute(
+                    """
+                    SELECT DISTINCT race_id, MAX(course)
+                    FROM race_entries
+                    WHERE race_id >= ?
+                      AND race_id < ?
+                      AND finish_position IS NOT NULL
+                    GROUP BY race_id
+                    ORDER BY race_id ASC
+                    """,
+                    [f"{day_prefix}0000", target_race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+
+        matched_ids: list[str] = []
+        for raw_rid, raw_course in cand_rows:
+            rid = str(raw_rid)
+            course_str = str(raw_course or "")
+            same_venue = (bool(venue_name) and venue_name in course_str) or (
+                bool(venue_prefix) and rid.startswith(venue_prefix)
+            )
+            if not same_venue:
+                continue
+            row_surf = "ダ" if "ダ" in course_str else "芝"
+            if row_surf != surface:
+                continue
+            matched_ids.append(rid)
+
+        result: dict[str, tuple[list[HorseEntry], dict[int, RaceTelemetryRecord]]] = {}
+        for rid in matched_ids:
+            ents = self.get_race_entries(rid)
+            tels = {t.horse_number: t for t in self.get_race_telemetry(rid)}
+            if ents:
+                result[rid] = (ents, tels)
+        return result
+
+    def fetch_prior_horse_incident_notes(
+        self,
+        horse_names: list[str],
+        before_race_id: str,
+    ) -> dict[str, tuple[str, str]]:
+        """直近1走前 (race_id < before_race_id) の不利・制裁備考をPIT取得する。"""
+        clean_names = sorted({n.strip() for n in horse_names if n and n.strip()})
+        if not clean_names:
+            return {}
+        ph = ", ".join(["?"] * len(clean_names))
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                rows = cur.execute(
+                    f"""
+                    WITH ranked_prior AS (
+                        SELECT
+                            re.horse_name,
+                            re.race_id,
+                            COALESCE(rt.realized_incident_note, '') AS inc_note,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY re.horse_name
+                                ORDER BY re.race_id DESC
+                            ) AS rn
+                        FROM race_entries re
+                        LEFT JOIN race_telemetry rt
+                          ON re.race_id = rt.race_id
+                         AND re.horse_number = rt.horse_number
+                        WHERE re.horse_name IN ({ph})
+                          AND re.race_id < ?
+                          AND re.finish_position IS NOT NULL
+                    )
+                    SELECT horse_name, race_id, inc_note
+                    FROM ranked_prior
+                    WHERE rn = 1
+                      AND inc_note != ''
+                    """,  # noqa: S608
+                    [*clean_names, before_race_id],
+                ).fetchall()
+            finally:
+                cur.close()
+        return {str(r[0]): (str(r[1]), str(r[2])) for r in rows}
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""

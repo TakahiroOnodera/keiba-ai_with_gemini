@@ -178,6 +178,35 @@ class ScoredHorse(BaseModel):
         default=0.0,
         description="回顧ループの上限付き微小補正による推定勝率変化量",
     )
+    crowd_ai_prob: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="時計・上がり・騎手偏重の大衆コモディティAIプロキシ推定勝率",
+    )
+    crowd_ai_rank: int = Field(
+        default=1,
+        ge=1,
+        description="大衆コモディティAIプロキシ単独での評価順位 (1=最上位)",
+    )
+    alpha_tags: list[str] = Field(
+        default_factory=list,
+        description="市場ハック施策群で検知された個別アルファ・警戒タグ一覧",
+    )
+    alpha_prob_delta: float = Field(
+        default=0.0,
+        description="市場ハック施策群の上限付き補正による推定勝率変化量",
+    )
+    effective_odds_factor: float = Field(
+        default=1.0,
+        ge=0.70,
+        le=1.05,
+        description="直前AIボット投票によるオッズ縮小（クラッシュ）見込みディスカウント係数",
+    )
+    odds_drop_pct: float | None = Field(
+        default=None,
+        description="時系列オッズスナップショット間の単勝オッズ変化率（負値=オッズ下落・資金流入）",
+    )
 
 
 class ExoticTicketCandidate(BaseModel):
@@ -221,6 +250,20 @@ class MarketOddsRecord(BaseModel):
     odds: float = Field(
         ge=1.0,
         description="実オッズ（範囲表記は下限値・JRA元返し1.0倍許容）",
+    )
+
+
+class MarketOddsSnapshotRecord(BaseModel):
+    """時系列オッズ変動（スマートマネー流入・直前AIクラッシュ）追跡用スナップショットレコード。"""
+
+    race_id: str = Field(description="対象レースID")
+    bet_type: str = Field(description="券種")
+    combination: str = Field(description="正規化済み買い目キー")
+    odds: float = Field(ge=1.0, description="記録時点の実オッズ")
+    captured_at: str = Field(description="取得UTCタイムスタンプ (ISO-8601)")
+    official_odds_datetime: str | None = Field(
+        default=None,
+        description="JRA公式発表時刻テキスト（提供された場合）",
     )
 
 
@@ -273,6 +316,10 @@ class RaceTelemetryRecord(BaseModel):
         description="競走格コード (0:新馬/未勝利, 1:1勝, 2:2勝, 3:3勝, 4:OP/L, 5:G3, 6:G2, 7:G1)",
     )
     distance_m: int = Field(default=1800, ge=800, le=4000, description="競走距離 (m)")
+    realized_incident_note: str = Field(
+        default="",
+        description="確定結果の備考・制裁欄から抽出した当該走不利・出遅れ・落鉄記録（次走PIT専用）",
+    )
 
 
 class CrawlProgressSummary(BaseModel):
@@ -792,6 +839,10 @@ class HybridPipelineResult(BaseModel):
         default=None,
         description="過去レース回顧ループから自動注入された次走シグナル・反省ルール情報",
     )
+    applied_alpha: AlphaContextBundle | None = Field(
+        default=None,
+        description="脱コモディティAI・市場ハック施策群の適用コンテキスト（無効時は None）",
+    )
 
 
 class LiveDayRaceItem(BaseModel):
@@ -852,6 +903,21 @@ class DayRaceScanItem(BaseModel):
         default=0,
         ge=0,
         description="過去回顧で次走妙味タグが付与された出走注目馬数",
+    )
+    market_exploitability_score: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="市場非効率度・カオス優位スコア（高いほど大衆AIに対してエッジを取りやすい）",
+    )
+    selectivity_regime: str = Field(
+        default="neutral",
+        description="市場選別レジーム (hyper_efficient_skip / neutral / chaos_alpha_edge)",
+    )
+    alpha_highlight_count: int = Field(
+        default=0,
+        ge=0,
+        description="非混雑アルファ・当日馬場適合・スマートマネー等の好転タグ保有馬数",
     )
 
 
@@ -1024,4 +1090,217 @@ class ReviewLoopSummary(BaseModel):
     )
 
 
+AlphaModuleName = Literal[
+    "intraday_bias",
+    "crowd_shield",
+    "trouble_notes",
+    "odds_momentum",
+    "pace_exotics",
+    "selectivity_gate",
+]
+
+
+class AlphaHackConfig(BaseModel):
+    """脱コモディティAI・市場ハック6施策の個別ON/OFFフラグおよび上限ガードレール設定。"""
+
+    enable_intraday_track_bias: bool = Field(
+        default=True,
+        description="① 当日リアルタイム馬場バイアス（同日・同場・同馬場の直前R傾向）動的補正",
+    )
+    enable_crowd_ai_shield: bool = Field(
+        default=True,
+        description="② 大衆AIプロキシによるAI過剰人気トラップ減点＆非混雑アルファ加点",
+    )
+    enable_trouble_notes_alpha: bool = Field(
+        default=True,
+        description="③ 前走物理的不利・制裁備考および馬具・初条件触媒の非構造文脈補正",
+    )
+    enable_odds_momentum_guard: bool = Field(
+        default=True,
+        description="④ 時系列オッズ変動（スマートマネー検知）および直前AIクラッシュ防衛補正",
+    )
+    enable_pace_correlated_exotics: bool = Field(
+        default=True,
+        description="⑤ 先行圧・当日脚質バイアス適応型の展開相関モンテカルロ連勝式評価",
+    )
+    enable_market_selectivity_gate: bool = Field(
+        default=True,
+        description="⑥ 超効率市場レースの見送り厳格化＆条件激変カオス優位選別ゲート",
+    )
+    max_alpha_total_logit_delta: float = Field(
+        default=0.22,
+        ge=0.0,
+        le=0.45,
+        description="全有効施策の合算による1頭あたり最大ロジット補正幅",
+    )
+
+    @classmethod
+    def all_disabled(cls, max_delta: float = 0.22) -> AlphaHackConfig:
+        """全市場ハック施策をOFFにしたベースライン検証用設定を返す。"""
+        return cls(
+            enable_intraday_track_bias=False,
+            enable_crowd_ai_shield=False,
+            enable_trouble_notes_alpha=False,
+            enable_odds_momentum_guard=False,
+            enable_pace_correlated_exotics=False,
+            enable_market_selectivity_gate=False,
+            max_alpha_total_logit_delta=max_delta,
+        )
+
+    @classmethod
+    def all_enabled(cls, max_delta: float = 0.22) -> AlphaHackConfig:
+        """全市場ハック施策をONにした設定を返す。"""
+        return cls(max_alpha_total_logit_delta=max_delta)
+
+    def enabled_module_names(self) -> list[AlphaModuleName]:
+        """現在有効な施策識別子リストを返す。"""
+        names: list[AlphaModuleName] = []
+        if self.enable_intraday_track_bias:
+            names.append("intraday_bias")
+        if self.enable_crowd_ai_shield:
+            names.append("crowd_shield")
+        if self.enable_trouble_notes_alpha:
+            names.append("trouble_notes")
+        if self.enable_odds_momentum_guard:
+            names.append("odds_momentum")
+        if self.enable_pace_correlated_exotics:
+            names.append("pace_exotics")
+        if self.enable_market_selectivity_gate:
+            names.append("selectivity_gate")
+        return names
+
+    def is_any_enabled(self) -> bool:
+        """少なくとも1つの市場ハック施策が有効かを返す。"""
+        return bool(self.enabled_module_names())
+
+
+class IntradayTrackBiasSummary(BaseModel):
+    """同日・同開催場・同馬場区分の確定済み直前レース群から計測したリアルタイム馬場バイアス。"""
+
+    venue_name: str = Field(description="開催競馬場名")
+    surface: str = Field(description="馬場区分 (芝 / ダ)")
+    prior_race_count: int = Field(
+        ge=0, description="集計対象となった同日・同馬場の先行確定レース数"
+    )
+    shrinkage_weight: float = Field(
+        ge=0.0,
+        le=1.0,
+        description="サンプル数に応じた経験ベイズ信頼度重み (0.0〜1.0)",
+    )
+    rail_bias_index: float = Field(
+        ge=-1.0,
+        le=1.0,
+        description="内外バイアス指数（負値=内ラチ有利 / 正値=外伸び有利 / 0=フラット）",
+    )
+    style_bias_index: float = Field(
+        ge=-1.0,
+        le=1.0,
+        description="脚質バイアス指数（負値=逃げ先行有利 / 正値=差し追込有利 / 0=フラット）",
+    )
+    bias_label: str = Field(description="馬場バイアス短縮ラベル")
+    summary_ja: str = Field(description="推論プロンプトおよびUI表示用の馬場バイアス要約文")
+
+
+class AlphaContextBundle(BaseModel):
+    """1レース推論時に適用された脱コモディティAI・市場ハック施策群の診断サマリー。"""
+
+    enabled_modules: list[str] = Field(
+        default_factory=list,
+        description="当該推論で有効だった市場ハック施策リスト",
+    )
+    intraday_bias: IntradayTrackBiasSummary | None = Field(
+        default=None,
+        description="当日リアルタイム馬場バイアス集計結果（先行確定レース不足時は None）",
+    )
+    market_exploitability_score: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="市場非効率度・カオス優位スコア (0.0=完全効率市場 〜 1.0=高歪みチャンス)",
+    )
+    selectivity_regime: str = Field(
+        default="neutral",
+        description="市場選別レジーム (hyper_efficient_skip / neutral / chaos_alpha_edge)",
+    )
+    effective_min_ev: float = Field(
+        default=1.05,
+        ge=0.0,
+        description="市場選別ゲート適用後の実効最小期待値閾値",
+    )
+    selectivity_note: str = Field(
+        default="",
+        description="市場効率性・カオス優位に関する参戦選別根拠",
+    )
+    ai_trap_horse_numbers: list[int] = Field(
+        default_factory=list,
+        description="大衆AIプロキシによりAI過剰人気トラップと判定された馬番リスト",
+    )
+    orthogonal_alpha_horse_numbers: list[int] = Field(
+        default_factory=list,
+        description="大衆AIが見落としている非混雑アルファ妙味馬番リスト",
+    )
+    smart_money_horse_numbers: list[int] = Field(
+        default_factory=list,
+        description="時系列オッズからスマートマネー流入が検知された馬番リスト",
+    )
+    odds_snapshot_count: int = Field(
+        default=0,
+        ge=0,
+        description="参照した時系列オッズ取得スナップショット回数",
+    )
+
+
+class AblationVariantMetrics(BaseModel):
+    """市場ハック施策の個別ON/OFF・Leave-One-Outアブレーション比較における1構成の検証成績。"""
+
+    variant_name: str = Field(description="実験構成識別名")
+    description: str = Field(description="実験構成の日本語説明")
+    enabled_modules: list[str] = Field(default_factory=list, description="有効化した施策一覧")
+    win_bet_races: int = Field(ge=0, description="単勝参戦レース数")
+    win_bets: int = Field(ge=0, description="単勝総購入点数")
+    win_hit_rate: float = Field(ge=0.0, le=1.0, description="単勝的中率")
+    win_roi_pct: float = Field(ge=0.0, description="単勝回収率 (%)")
+    win_net_profit: int = Field(description="単勝純損益 (円)")
+    win_max_drawdown: int = Field(ge=0, description="単勝最大ドローダウン (円)")
+    exotic_bet_races: int = Field(default=0, ge=0, description="複合馬券参戦レース数")
+    exotic_bets: int = Field(default=0, ge=0, description="複合馬券総購入点数")
+    exotic_hit_rate: float = Field(default=0.0, ge=0.0, le=1.0, description="複合馬券的中率")
+    exotic_roi_pct: float = Field(default=0.0, ge=0.0, description="複合馬券回収率 (%)")
+    exotic_net_profit: int = Field(default=0, description="複合馬券純損益 (円)")
+    win_roi_delta_pct: float = Field(
+        default=0.0,
+        description="ベースライン(全OFF)に対する単勝回収率差分 (%pt)",
+    )
+    exotic_roi_delta_pct: float = Field(
+        default=0.0,
+        description="ベースライン(全OFF)に対する複合馬券回収率差分 (%pt)",
+    )
+
+
+class AblationStudyReport(BaseModel):
+    """市場ハック施策群の効果測定・不要施策廃止判定のためのアブレーション検証レポート。"""
+
+    score_mode: str = Field(description="評価推論モード (benter / pure)")
+    evaluated_races: int = Field(ge=0, description="未知検証対象レース数")
+    payout_matched_races: int = Field(ge=0, description="公式確定払戻突合レース数")
+    min_expected_value: float = Field(ge=0.0, description="基準最小期待値閾値")
+    variants: list[AblationVariantMetrics] = Field(
+        default_factory=list,
+        description="各ON/OFF構成のバックテスト比較結果一覧",
+    )
+    recommended_keep_modules: list[str] = Field(
+        default_factory=list,
+        description="プラス寄与が確認され継続推奨と判定された施策一覧",
+    )
+    recommended_disable_modules: list[str] = Field(
+        default_factory=list,
+        description="寄与がマイナスまたは無風で廃止(false設定)検討対象と判定された施策一覧",
+    )
+    recommendation_summary: str = Field(
+        default="",
+        description="アブレーション結果に基づく施策継続・廃止の推奨サマリー",
+    )
+
+
 FeedbackContextBundle.model_rebuild()
+HybridPipelineResult.model_rebuild()

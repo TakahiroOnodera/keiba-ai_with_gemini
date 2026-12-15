@@ -3,21 +3,31 @@
 from __future__ import annotations
 
 from itertools import combinations, permutations
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
+from keiba_ai.alpha.engine import (
+    IntradayPriorIndex,
+    apply_market_alpha_hacks,
+    build_in_memory_intraday_index,
+)
 from keiba_ai.ml.exotic import (
+    compute_blended_exotic_tables,
     compute_race_exotic_tables,
     estimate_synthetic_market_odds,
     format_combination_key,
 )
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.schemas import (
+    AlphaHackConfig,
     BacktestReport,
     ExoticBacktestReport,
     HorseEntry,
     ScoreMode,
     TicketTypeBreakdown,
 )
+
+if TYPE_CHECKING:
+    from keiba_ai.data.repository import RaceDataRepository
 
 BetSizingStrategy = Literal["flat", "kelly"]
 
@@ -68,10 +78,23 @@ def run_backtest(
     max_odds: float = 40.0,
     min_win_prob: float = 0.04,
     score_mode: ScoreMode = "benter",
+    alpha_config: AlphaHackConfig | None = None,
+    repository: RaceDataRepository | None = None,
+    intraday_index: IntradayPriorIndex | None = None,
 ) -> BacktestReport:
     """確定済みレース群に対して単勝バリュー投資シミュレーションを実行する。"""
     if flat_stake < 100 or flat_stake % 100 != 0:
         raise ValueError("flat_stake は 100円単位の正の整数で指定してください。")
+
+    use_alpha = alpha_config is not None and alpha_config.is_any_enabled()
+    eff_intra_idx = intraday_index
+    if (
+        use_alpha
+        and alpha_config is not None
+        and alpha_config.enable_intraday_track_bias
+        and eff_intra_idx is None
+    ):
+        eff_intra_idx = build_in_memory_intraday_index(completed_races)
 
     bankroll = initial_bankroll
     peak_bankroll = initial_bankroll
@@ -87,13 +110,23 @@ def run_backtest(
         entries = completed_races[race_id]
         entry_by_num = {e.horse_number: e for e in entries}
         scored = predictor.score_race(entries, mode=score_mode)
+        eff_min_ev = min_expected_value
+        if use_alpha and alpha_config is not None:
+            scored, alpha_bundle = apply_market_alpha_hacks(
+                entries=entries,
+                scored_horses=scored,
+                alpha_config=alpha_config,
+                base_min_ev=min_expected_value,
+                repository=repository,
+                intraday_index=eff_intra_idx,
+            )
+            if alpha_config.enable_market_selectivity_gate:
+                eff_min_ev = alpha_bundle.effective_min_ev
 
         candidates = [
             s
             for s in scored
-            if s.expected_value >= min_expected_value
-            and s.odds <= max_odds
-            and s.win_prob >= min_win_prob
+            if s.expected_value >= eff_min_ev and s.odds <= max_odds and s.win_prob >= min_win_prob
         ]
         selected = candidates[:max_bets_per_race]
 
@@ -107,7 +140,7 @@ def run_backtest(
             else:
                 stake = compute_kelly_stake(
                     win_prob=candidate.win_prob,
-                    odds=candidate.odds,
+                    odds=candidate.odds * candidate.effective_odds_factor,
                     bankroll=bankroll,
                     kelly_fraction=kelly_fraction,
                 )
@@ -169,8 +202,11 @@ def run_exotic_backtest(
     max_runner_odds: float = 40.0,
     stern_gamma: float | None = None,
     score_mode: ScoreMode = "benter",
+    alpha_config: AlphaHackConfig | None = None,
+    repository: RaceDataRepository | None = None,
+    intraday_index: IntradayPriorIndex | None = None,
 ) -> ExoticBacktestReport:
-    """JRA 公式確定払戻テーブルと Stern 補正連勝式確率を用いた複合馬券バックテストを実行する。"""
+    """JRA確定払戻とStern/展開相関MC確率で複合馬券バックテストを実行する。"""
     if flat_stake < 100 or flat_stake % 100 != 0:
         raise ValueError("flat_stake は 100円単位の正の整数で指定してください。")
 
@@ -186,6 +222,16 @@ def run_exotic_backtest(
     )
     if active_gamma <= 0.0:
         raise ValueError("stern_gamma は正の実数で指定してください。")
+
+    use_alpha = alpha_config is not None and alpha_config.is_any_enabled()
+    eff_intra_idx = intraday_index
+    if (
+        use_alpha
+        and alpha_config is not None
+        and alpha_config.enable_intraday_track_bias
+        and eff_intra_idx is None
+    ):
+        eff_intra_idx = build_in_memory_intraday_index(completed_races)
 
     bankroll = initial_bankroll
     peak_bankroll = initial_bankroll
@@ -214,13 +260,39 @@ def run_exotic_backtest(
             continue
 
         scored = predictor.score_race(entries, mode=score_mode)
+        eff_min_ev = min_expected_value
+        intra_style = 0.0
+        if use_alpha and alpha_config is not None:
+            scored, alpha_bundle = apply_market_alpha_hacks(
+                entries=entries,
+                scored_horses=scored,
+                alpha_config=alpha_config,
+                base_min_ev=min_expected_value,
+                repository=repository,
+                intraday_index=eff_intra_idx,
+            )
+            if alpha_config.enable_market_selectivity_gate:
+                eff_min_ev = alpha_bundle.effective_min_ev
+            if alpha_config.enable_intraday_track_bias and alpha_bundle.intraday_bias is not None:
+                intra_style = alpha_bundle.intraday_bias.style_bias_index
+
         total_mod = sum(max(s.win_prob, 1e-9) for s in scored)
         model_probs = {s.horse_number: max(s.win_prob, 1e-9) / total_mod for s in scored}
         inv_mkt = {s.horse_number: 1.0 / max(s.odds, 1.01) for s in scored}
         total_mkt = sum(inv_mkt.values())
         mkt_probs = {num: val / max(total_mkt, 1e-12) for num, val in inv_mkt.items()}
 
-        model_tbl = compute_race_exotic_tables(model_probs, stern_gamma=active_gamma)
+        if use_alpha and alpha_config is not None and alpha_config.enable_pace_correlated_exotics:
+            model_tbl = compute_blended_exotic_tables(
+                model_probs,
+                entries=entries,
+                stern_gamma=active_gamma,
+                mc_weight=0.55,
+                intraday_style_bias=intra_style,
+                n_sims=2_500,
+            )
+        else:
+            model_tbl = compute_race_exotic_tables(model_probs, stern_gamma=active_gamma)
         mkt_tbl = compute_race_exotic_tables(mkt_probs, stern_gamma=active_gamma)
         idx_of = model_tbl.index_map
 
@@ -239,8 +311,8 @@ def run_exotic_backtest(
                     sh = scored_by_num[h]
                     p_m = sh.win_prob
                     o_m = sh.odds
-                    ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    ev = sh.expected_value
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, str(h)))
 
             elif bt == "複勝" and n_runners >= 5:
@@ -250,7 +322,7 @@ def run_exotic_backtest(
                     p_k = float(mkt_tbl.place[ih])
                     o_m = estimate_synthetic_market_odds("複勝", p_k)
                     ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, str(h)))
 
             elif bt == "ワイド" and n_runners >= 3 and len(playable_nums) >= 2:
@@ -260,7 +332,7 @@ def run_exotic_backtest(
                     p_k = float(mkt_tbl.wide[ia, ib])
                     o_m = estimate_synthetic_market_odds("ワイド", p_k)
                     ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, format_combination_key(bt, (a, b))))
 
             elif bt == "馬連" and len(playable_nums) >= 2:
@@ -270,7 +342,7 @@ def run_exotic_backtest(
                     p_k = float(mkt_tbl.quinella[ia, ib])
                     o_m = estimate_synthetic_market_odds("馬連", p_k)
                     ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, format_combination_key(bt, (a, b))))
 
             elif bt == "馬単" and len(playable_nums) >= 2:
@@ -280,7 +352,7 @@ def run_exotic_backtest(
                     p_k = float(mkt_tbl.exacta[ia, ib])
                     o_m = estimate_synthetic_market_odds("馬単", p_k)
                     ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, format_combination_key(bt, (a, b))))
 
             elif bt == "三連複" and n_runners >= 3 and len(playable_nums) >= 3:
@@ -290,7 +362,7 @@ def run_exotic_backtest(
                     p_k = float(mkt_tbl.trio[ia, ib, ic])
                     o_m = estimate_synthetic_market_odds("三連複", p_k)
                     ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, format_combination_key(bt, (a, b, c))))
 
             elif bt == "三連単" and n_runners >= 3 and len(playable_nums) >= 3:
@@ -300,7 +372,7 @@ def run_exotic_backtest(
                     p_k = float(mkt_tbl.trifecta[ia, ib, ic])
                     o_m = estimate_synthetic_market_odds("三連単", p_k)
                     ev = p_m * o_m
-                    if p_m >= min_p and o_m <= max_o and ev >= min_expected_value:
+                    if p_m >= min_p and o_m <= max_o and ev >= eff_min_ev:
                         type_pool.append((ev, p_m, o_m, bt, format_combination_key(bt, (a, b, c))))
 
             type_pool.sort(key=lambda item: item[0], reverse=True)
