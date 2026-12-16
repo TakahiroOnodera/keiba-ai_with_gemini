@@ -4,6 +4,22 @@
 
 ---
 
+## [1.11.0] - 2026-12-16
+
+### 追加 (Added)
+- **41次元特徴量拡張（上がり3F順位2特徴量 ＋ ゼロリーク血統3特徴量） (`schemas.py`, `predictor.py`, `feature_store.py`, `kaggle_importer.py`)**
+  - **上がり3Fレース内相対順位特徴量（2次元・追加HTTP不要）**: `prev_last3f_rank_pct`（前走レース内上がり3F順位パーセンタイル `1.0`=最速1位〜`0.0`=最下位）および `recent3_top2_last3f_rate`（直近最大3走におけるレース内上がり3F・2位以内率を経験ベイズ平滑化 `(k + 0.15) / (n + 1.0)` で算出）を追加
+  - **ゼロリーク Point-in-Time 血統特徴量（3次元）**: `sire_cond_win_rate`（父産駒の同一馬場×距離帯における過去勝率・`strength=25.0` 縮小）、`bms_cond_win_rate`（母父産駒の同一馬場×距離帯における過去勝率・`strength=30.0` 縮小）、`sire_closing_kick_avg`（父産駒の同一馬場における過去対レース上がり優位平均・`strength=20.0` 縮小）を追加。全集計を `race_id < target_race_id` に厳密制限し同一レース内産駒の結果リークを完全遮断
+- **1R一括血統パーサー & 貪欲集合被覆バックフィルクローラー (`scraper.py`, `crawler.py`, `repository.py`, `pipeline.py`, `__main__.py`)**
+  - `parse_shutuba_past_pedigrees` を実装し、`shutuba_past.html` 1ページから出走全頭の（父・馬名・母・母父・馬ID）を1リクエストで一括抽出して DuckDB `horse_pedigrees` テーブルへ保存
+  - `crawl-pedigrees` CLI コマンド（`crawl_pedigrees_greedy`）を追加し、既取得レース×出走馬名集合に対して遅延更新マックスヒープによる貪欲集合被覆を実行することで、全レース総当たりの数分の一のリクエスト数で大部分の出走延べ頭数をカバー
+  - `execute_live_race_pipeline` にて血統マスタ未登録馬を含む当日レース推論時に自動で `shutuba_past.html` を1回取得・保存して41次元推論を即時実行
+- **高速インメモリ1パス PIT 特徴量再構築 & Kaggle `上り` パッチ (`feature_store.py`, `kaggle_importer.py`, `repository.py`)**
+  - `rebuild_chronological_features` を従来のレース毎SQL反復から単一パス・インメモリ時系列アキュムレータ＋CSV一括置換（`bulk_replace_entries`）へ刷新し、2万レース規模の再構築を数秒〜十数秒へ高速化
+  - `QuantitativePredictor` にて旧36次元 LightGBM ブースターのスライス後方互換推論をサポート
+
+---
+
 ## [1.10.2] - 2026-12-15
 
 ### 変更 (Changed)

@@ -6,6 +6,7 @@ UTF-8 / EUC-JP / Shift_JIS の自動文字コード判定に対応し、保存�
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 import time
@@ -21,6 +22,7 @@ from keiba_ai.data.repository import normalize_column_name, normalize_running_st
 from keiba_ai.ml.exotic import format_combination_key
 from keiba_ai.schemas import (
     HorseEntry,
+    HorsePedigreeRecord,
     LiveDayRaceItem,
     MarketOddsRecord,
     RacePayoutRecord,
@@ -1357,7 +1359,7 @@ def fetch_live_jra_race_bundle(
     _, _, is_obstacle = extract_normalized_course(meta_joined)
     if is_obstacle:
         raise ValueError(
-            f"対象レース ({site_race_id}) は障害競走のため平地専用34特徴量モデルの対象外です。"
+            f"対象レース ({site_race_id}) は障害競走のため平地専用41特徴量モデルの対象外です。"
         )
 
     raw_entries = parse_shutuba_html(html_text=shutuba_html, race_id=norm_race_id)
@@ -1397,3 +1399,133 @@ def fetch_live_jra_race_bundle(
         market_odds=sorted_odds,
         official_odds_datetime=official_dt,
     )
+
+
+_HORSE_ID_HREF_RE = re.compile(r"/horse/(?:result/recent/)?([0-9a-zA-Z]{6,12})/?")
+
+
+class _ShutubaPastPedigreeParser(HTMLParser):
+    """netkeiba shutuba_past.html から全出走馬の (父, 馬名, 母, 母父) 血統情報を抽出する。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[HorsePedigreeRecord] = []
+        self._in_row = False
+        self._active_slot: str | None = None
+        self._slot_depth = 0
+        self._in_horse_anchor = False
+
+        self._sire_parts: list[str] = []
+        self._horse_parts: list[str] = []
+        self._anchor_parts: list[str] = []
+        self._dam_parts: list[str] = []
+        self._bms_parts: list[str] = []
+        self._horse_id: str = ""
+
+    def _reset_row(self) -> None:
+        self._active_slot = None
+        self._slot_depth = 0
+        self._in_horse_anchor = False
+        self._sire_parts = []
+        self._horse_parts = []
+        self._anchor_parts = []
+        self._dam_parts = []
+        self._bms_parts = []
+        self._horse_id = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls_tokens = set(attr_map.get("class", "").split())
+
+        if tag == "tr":
+            self._in_row = True
+            self._reset_row()
+            return
+
+        if not self._in_row:
+            return
+
+        if tag == "div":
+            if self._active_slot is not None:
+                self._slot_depth += 1
+            elif "Horse01" in cls_tokens:
+                self._active_slot = "Horse01"
+                self._slot_depth = 1
+            elif "Horse02" in cls_tokens:
+                self._active_slot = "Horse02"
+                self._slot_depth = 1
+            elif "Horse03" in cls_tokens:
+                self._active_slot = "Horse03"
+                self._slot_depth = 1
+            elif "Horse04" in cls_tokens:
+                self._active_slot = "Horse04"
+                self._slot_depth = 1
+        elif tag == "a" and self._active_slot == "Horse02":
+            href = attr_map.get("href", "")
+            m_hid = _HORSE_ID_HREF_RE.search(href)
+            if m_hid:
+                self._horse_id = m_hid.group(1)
+                self._in_horse_anchor = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._in_horse_anchor:
+            self._in_horse_anchor = False
+        elif tag == "div" and self._active_slot is not None:
+            self._slot_depth -= 1
+            if self._slot_depth <= 0:
+                self._active_slot = None
+                self._slot_depth = 0
+        elif tag == "tr" and self._in_row:
+            self._finalize_row()
+            self._in_row = False
+            self._reset_row()
+
+    def handle_data(self, data: str) -> None:
+        if not self._in_row or self._active_slot is None:
+            return
+        if self._active_slot == "Horse01":
+            self._sire_parts.append(data)
+        elif self._active_slot == "Horse02":
+            self._horse_parts.append(data)
+            if self._in_horse_anchor:
+                self._anchor_parts.append(data)
+        elif self._active_slot == "Horse03":
+            self._dam_parts.append(data)
+        elif self._active_slot == "Horse04":
+            self._bms_parts.append(data)
+
+    def _finalize_row(self) -> None:
+        sire = re.sub(r"\s+", " ", html_lib.unescape("".join(self._sire_parts))).strip()
+        raw_horse = (
+            "".join(self._anchor_parts) if self._anchor_parts else "".join(self._horse_parts)
+        )
+        horse = re.sub(r"\s+", " ", html_lib.unescape(raw_horse)).strip()
+        dam = re.sub(r"\s+", " ", html_lib.unescape("".join(self._dam_parts))).strip()
+        bms_raw = re.sub(r"\s+", " ", html_lib.unescape("".join(self._bms_parts))).strip()
+        bms = re.sub(r"^[(（]+|[)）]+$", "", bms_raw).strip()
+
+        if not sire or not horse:
+            return
+        if sire in ("父", "種牡馬") or horse in ("馬名", "馬名(父/母)"):
+            return
+        if bms in ("母父", "(母父)", "BMS"):
+            bms = ""
+        self.records.append(
+            HorsePedigreeRecord(
+                horse_name=horse,
+                sire_name=sire,
+                dam_name=dam,
+                bms_name=bms,
+                horse_id=self._horse_id,
+            )
+        )
+
+
+def parse_shutuba_past_pedigrees(html_text: str) -> list[HorsePedigreeRecord]:
+    """shutuba_past.html（馬柱ページ）1ページから全出走馬の血統（父・母・母父）を抽出する。"""
+    parser = _ShutubaPastPedigreeParser()
+    parser.feed(html_text)
+    deduped: dict[str, HorsePedigreeRecord] = {}
+    for rec in parser.records:
+        deduped[rec.horse_name] = rec
+    return list(deduped.values())

@@ -32,9 +32,17 @@ from keiba_ai.config import (
     normalize_gemini_model,
     resolve_default_model_path,
 )
-from keiba_ai.data.crawler import HistoricalJraCrawler, ingest_single_result_html
+from keiba_ai.data.crawler import (
+    HistoricalJraCrawler,
+    crawl_pedigrees_greedy,
+    ingest_single_result_html,
+)
 from keiba_ai.data.feature_store import DuckDBFeatureStore
-from keiba_ai.data.kaggle_importer import download_kaggle_jra_csv, prepare_kaggle_jra_dataset
+from keiba_ai.data.kaggle_importer import (
+    backfill_kaggle_last3f_ranks_in_db,
+    download_kaggle_jra_csv,
+    prepare_kaggle_jra_dataset,
+)
 from keiba_ai.data.repository import RaceDataRepository
 from keiba_ai.data.scraper import (
     RateLimitedHtmlFetcher,
@@ -71,6 +79,7 @@ _SUBCOMMANDS = {
     "import-result-html",
     "import-odds",
     "crawl-history",
+    "crawl-pedigrees",
     "crawl-status",
     "live-races",
     "live-race",
@@ -937,7 +946,7 @@ def build_parser() -> argparse.ArgumentParser:
     # enrich サブコマンド
     enrich_parser = subparsers.add_parser(
         "enrich",
-        help="最小構成CSVまたは登録済みレースに対し DuckDB 過去走履歴から26特徴量を自動補完する",
+        help="最小構成CSVまたは登録済みレースに対し DuckDB 過去走履歴から41特徴量を自動補完する",
     )
     enrich_parser.add_argument(
         "--race-id",
@@ -968,6 +977,42 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="再構築を開始する race_id プレフィックス（例: 20240101、省略時は全期間）",
     )
+    rb_parser.add_argument(
+        "--kaggle-raw-csv",
+        type=Path,
+        default=None,
+        help="生 Kaggle CSV（上りカラム）から過去上がり3F順位2特徴量を事前パッチするパス",
+    )
+
+    # crawl-pedigrees サブコマンド
+    ped_parser = subparsers.add_parser(
+        "crawl-pedigrees",
+        help="貪欲集合被覆により shutuba_past.html から最小HTTP負荷で血統マスタを一括収集する",
+    )
+    ped_parser.add_argument(
+        "--since-date",
+        type=str,
+        default="2024-01-01",
+        help="カバー対象の最小開催日 (YYYY-MM-DD)",
+    )
+    ped_parser.add_argument(
+        "--max-races",
+        type=int,
+        default=1200,
+        help="今回フェッチする最大レース数（0 以下で制限なし）",
+    )
+    ped_parser.add_argument(
+        "--min-uncovered",
+        type=int,
+        default=3,
+        help="1レースあたりの新規獲得未登録馬数がこの値を下回ったら終了する閾値",
+    )
+    ped_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.5,
+        help="HTTP リクエスト最小間隔（1.5秒以上）",
+    )
 
     # dutching サブコマンド
     dutch_parser = subparsers.add_parser(
@@ -990,7 +1035,7 @@ def build_parser() -> argparse.ArgumentParser:
     # feature-importance サブコマンド
     fi_parser = subparsers.add_parser(
         "feature-importance",
-        help="学習済み LightGBM モデルの30次元ドメイン特徴量重要度（Gain %%）を表示する",
+        help="学習済み LightGBM モデルの41次元ドメイン特徴量重要度（Gain %%）を表示する",
     )
     fi_parser.add_argument(
         "--model-file",
@@ -1424,6 +1469,16 @@ def run_cli(argv: list[str] | None = None) -> str:
             )
             return batch_sum.model_dump_json(indent=2)
 
+        if args.command == "crawl-pedigrees":
+            ped_sum = crawl_pedigrees_greedy(
+                repository=repo,
+                since_date=args.since_date,
+                max_races=args.max_races,
+                min_uncovered=args.min_uncovered,
+                min_interval_sec=args.interval,
+            )
+            return ped_sum.model_dump_json(indent=2)
+
         if args.command == "enrich":
             if args.csv is not None:
                 repo.ingest_csv(args.csv, allow_minimal=True)
@@ -1435,8 +1490,16 @@ def run_cli(argv: list[str] | None = None) -> str:
             return enrich_summary.model_dump_json(indent=2)
 
         if args.command == "rebuild-features":
+            kag_patched = 0
+            if args.kaggle_raw_csv is not None:
+                kag_patched = backfill_kaggle_last3f_ranks_in_db(
+                    repository=repo,
+                    raw_csv_path=args.kaggle_raw_csv,
+                )
             store = DuckDBFeatureStore(repo)
             rb_out = store.rebuild_chronological_features(since_race_id=args.since)
+            if args.kaggle_raw_csv is not None:
+                rb_out["kaggle_last3f_patched_rows"] = kag_patched
             return json.dumps(rb_out, ensure_ascii=False, indent=2)
 
         if args.command == "predict":

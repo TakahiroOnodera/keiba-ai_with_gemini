@@ -8,12 +8,17 @@ DuckDB のウィンドウ関数 (PRECEDING) を用いて厳密に当該レース
 from __future__ import annotations
 
 import csv
+import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import duckdb
 
 from keiba_ai.ml.exotic import format_combination_key
 from keiba_ai.schemas import KaggleImportSummary, RacePayoutRecord
+
+if TYPE_CHECKING:
+    from keiba_ai.data.repository import RaceDataRepository
 
 DEFAULT_KAGGLE_DATASET = "takamotoki/jra-horse-racing-dataset"
 DEFAULT_RAW_FILENAME = "19860105-20210731_race_result.csv"
@@ -606,7 +611,34 @@ def prepare_kaggle_jra_dataset(
                         THEN (corner34_pos - CAST(finish_position AS DOUBLE))
                              / CAST(head_count - 1 AS DOUBLE)
                         ELSE NULL
-                    END AS this_corner_gain
+                    END AS this_corner_gain,
+                    CASE
+                        WHEN this_last3f IS NOT NULL AND head_count >= 2
+                        THEN ROUND(
+                            LEAST(
+                                GREATEST(
+                                    CAST(head_count - RANK() OVER (
+                                        PARTITION BY norm_race_id
+                                        ORDER BY COALESCE(this_last3f, 999.0) ASC
+                                    ) AS DOUBLE) / CAST(GREATEST(head_count - 1, 1) AS DOUBLE),
+                                    0.0
+                                ),
+                                1.0
+                            ),
+                            4
+                        )
+                        ELSE NULL
+                    END AS this_last3f_rank_pct,
+                    CASE
+                        WHEN this_last3f IS NOT NULL
+                        THEN CASE
+                            WHEN RANK() OVER (
+                                PARTITION BY norm_race_id
+                                ORDER BY COALESCE(this_last3f, 999.0) ASC
+                            ) <= 2 THEN 1.0 ELSE 0.0
+                        END
+                        ELSE NULL
+                    END AS this_top2_last3f_flag
                 FROM deduped
             ),
             per_race_perf AS (
@@ -856,6 +888,37 @@ def prepare_kaggle_jra_dataset(
                         ),
                         2
                     ) AS prev_class_diff,
+                    ROUND(
+                        COALESCE(
+                            LAG(this_last3f_rank_pct, 1) OVER (
+                                PARTITION BY horse_name
+                                ORDER BY race_date ASC, norm_race_id ASC
+                            ),
+                            0.5
+                        ),
+                        4
+                    ) AS prev_last3f_rank_pct,
+                    ROUND(
+                        (
+                            COALESCE(
+                                SUM(this_top2_last3f_flag) OVER (
+                                    PARTITION BY horse_name
+                                    ORDER BY race_date ASC, norm_race_id ASC
+                                    ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING
+                                ),
+                                0.0
+                            ) + 0.15
+                        ) / (
+                            CAST(
+                                COUNT(this_top2_last3f_flag) OVER (
+                                    PARTITION BY horse_name
+                                    ORDER BY race_date ASC, norm_race_id ASC
+                                    ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING
+                                ) AS DOUBLE
+                            ) + 1.0
+                        ),
+                        4
+                    ) AS recent3_top2_last3f_rate,
                     sex_age,
                     finish_position
                 FROM per_race_perf
@@ -935,7 +998,9 @@ def prepare_kaggle_jra_dataset(
                 c.prev_outside_loss,
                 c.jockey_win_rate_delta,
                 c.distance_change_m,
-                c.prev_class_diff
+                c.prev_class_diff,
+                c.prev_last3f_rank_pct,
+                c.recent3_top2_last3f_rate
             FROM causal_all c
             INNER JOIN (
                 SELECT DISTINCT race_id FROM selected_race_bridge
@@ -1006,3 +1071,129 @@ def prepare_kaggle_jra_dataset(
         laptime_matched_races=laptime_matched,
         corner_matched_races=corner_matched,
     )
+
+
+def backfill_kaggle_last3f_ranks_in_db(
+    repository: RaceDataRepository,
+    raw_csv_path: Path,
+    lookback_date: str = "2017-01-01",
+) -> int:
+    """生 Kaggle CSV の『上り』カラムから既登録レースの上がり順位2特徴量を補完する。"""
+    if not raw_csv_path.exists():
+        return 0
+    conn = duckdb.connect(":memory:")
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            patch_csv = Path(tmpdir) / "kaggle_last3f_patch.csv"
+            escaped_patch = str(patch_csv).replace("'", "''")
+            conn.execute(
+                """
+                CREATE TEMP TABLE tmp_kag_3f AS
+                WITH raw_filtered AS (
+                    SELECT
+                        TRIM(COALESCE("レース日付", '')) AS race_date,
+                        REPLACE(TRIM("レース日付"), '-', '')
+                            || LPAD(TRIM("競馬場コード"), 2, '0')
+                            || LPAD(TRIM("レース番号"), 2, '0') AS race_id,
+                        TRY_CAST(TRIM("馬番") AS INTEGER) AS horse_number,
+                        TRIM("馬名") AS horse_name,
+                        TRY_CAST(TRIM("着順") AS INTEGER) AS finish_position,
+                        CASE
+                            WHEN TRY_CAST(TRIM("上り") AS DOUBLE) BETWEEN 31.0 AND 44.5
+                            THEN TRY_CAST(TRIM("上り") AS DOUBLE)
+                            ELSE NULL
+                        END AS this_last3f
+                    FROM read_csv_auto(?, header=true, all_varchar=true)
+                    WHERE TRIM(COALESCE("障害区分", '')) = ''
+                      AND TRIM(COALESCE("芝・ダート区分", '')) IN ('芝', 'ダート')
+                      AND TRIM(COALESCE("レース日付", '')) >= ?
+                      AND TRIM(COALESCE("馬名", '')) != ''
+                      AND TRY_CAST(TRIM("着順") AS INTEGER) BETWEEN 1 AND 18
+                      AND TRY_CAST(TRIM("馬番") AS INTEGER) BETWEEN 1 AND 18
+                ),
+                deduped AS (
+                    SELECT
+                        *,
+                        COUNT(*) OVER (PARTITION BY race_id) AS head_count
+                    FROM raw_filtered
+                    QUALIFY ROW_NUMBER() OVER (
+                        PARTITION BY race_id, horse_number ORDER BY finish_position ASC
+                    ) = 1
+                ),
+                per_race AS (
+                    SELECT
+                        race_id,
+                        race_date,
+                        horse_number,
+                        horse_name,
+                        CASE
+                            WHEN this_last3f IS NOT NULL AND head_count >= 2
+                            THEN ROUND(
+                                LEAST(
+                                    GREATEST(
+                                        CAST(head_count - RANK() OVER (
+                                            PARTITION BY race_id
+                                            ORDER BY COALESCE(this_last3f, 999.0) ASC
+                                        ) AS DOUBLE) / CAST(GREATEST(head_count - 1, 1) AS DOUBLE),
+                                        0.0
+                                    ),
+                                    1.0
+                                ),
+                                4
+                            )
+                            ELSE NULL
+                        END AS this_last3f_rank_pct,
+                        CASE
+                            WHEN this_last3f IS NOT NULL
+                            THEN CASE
+                                WHEN RANK() OVER (
+                                    PARTITION BY race_id
+                                    ORDER BY COALESCE(this_last3f, 999.0) ASC
+                                ) <= 2 THEN 1.0 ELSE 0.0
+                            END
+                            ELSE NULL
+                        END AS this_top2_last3f_flag
+                    FROM deduped
+                )
+                SELECT
+                    race_id,
+                    horse_number,
+                    ROUND(
+                        COALESCE(
+                            LAG(this_last3f_rank_pct, 1) OVER (
+                                PARTITION BY horse_name
+                                ORDER BY race_date ASC, race_id ASC
+                            ),
+                            0.5
+                        ),
+                        4
+                    ) AS prev_last3f_rank_pct,
+                    ROUND(
+                        (
+                            COALESCE(
+                                SUM(this_top2_last3f_flag) OVER (
+                                    PARTITION BY horse_name
+                                    ORDER BY race_date ASC, race_id ASC
+                                    ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING
+                                ),
+                                0.0
+                            ) + 0.15
+                        ) / (
+                            CAST(
+                                COUNT(this_top2_last3f_flag) OVER (
+                                    PARTITION BY horse_name
+                                    ORDER BY race_date ASC, race_id ASC
+                                    ROWS BETWEEN 3 PRECEDING AND 1 PRECEDING
+                                ) AS DOUBLE
+                            ) + 1.0
+                        ),
+                        4
+                    ) AS recent3_top2_last3f_rate
+                FROM per_race
+                """,
+                [str(raw_csv_path), lookback_date],
+            )
+            conn.execute(f"COPY tmp_kag_3f TO '{escaped_patch}' (HEADER, DELIMITER ',')")
+            return repository.update_last3f_ranks_from_csv(patch_csv)
+    finally:
+        conn.close()

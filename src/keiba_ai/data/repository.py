@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+import tempfile
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
@@ -23,6 +24,7 @@ from keiba_ai.schemas import (
     BetLedgerSummary,
     CrawlProgressSummary,
     HorseEntry,
+    HorsePedigreeRecord,
     HorseReviewSignal,
     LedgerModeStats,
     MarketOddsRecord,
@@ -79,6 +81,13 @@ _OPTIONAL_NUMERIC_COLUMNS = (
     "prev_class_diff",
     "trainer_name",
     "sex_age",
+    "sire_name",
+    "bms_name",
+    "prev_last3f_rank_pct",
+    "recent3_top2_last3f_rate",
+    "sire_cond_win_rate",
+    "bms_cond_win_rate",
+    "sire_closing_kick_avg",
 )
 
 # 日本語 CSV カラム名 -> 標準スキーマ名へのエイリアスマップ
@@ -131,6 +140,14 @@ _COLUMN_ALIASES: dict[str, str] = {
     "調教師名": "trainer_name",
     "厩舎": "trainer_name",
     "性齢": "sex_age",
+    "父": "sire_name",
+    "種牡馬": "sire_name",
+    "母父": "bms_name",
+    "前走上がり順位率": "prev_last3f_rank_pct",
+    "直近上がり2位内率": "recent3_top2_last3f_rate",
+    "父条件勝率": "sire_cond_win_rate",
+    "母父条件勝率": "bms_cond_win_rate",
+    "父上がり優位": "sire_closing_kick_avg",
 }
 
 _RUNNING_STYLE_ALIASES: dict[str, str] = {
@@ -174,7 +191,40 @@ _ALL_DB_COLUMNS = (
     "prev_class_diff",
     "trainer_name",
     "sex_age",
+    "sire_name",
+    "bms_name",
+    "prev_last3f_rank_pct",
+    "recent3_top2_last3f_rate",
+    "sire_cond_win_rate",
+    "bms_cond_win_rate",
+    "sire_closing_kick_avg",
 )
+
+_HORSE_PREFIX_TAG_RE = re.compile(r"^(?:\[(?:外|地|父|市|抽|東|西)\]|\((?:外|地|父|市|抽)\))+")
+_REPO_DIST_RE = re.compile(r"(\d{3,4})\s*m?")
+
+
+def normalize_pedigree_horse_name(name: str) -> str:
+    """血統マスタ突合用に馬名先頭の [外]/[地] 等と前後空白を除去する。"""
+    cleaned = name.strip()
+    cleaned = _HORSE_PREFIX_TAG_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _course_surface_and_bucket(course: str) -> tuple[str, str]:
+    """コース文字列から馬場区分 ('芝'/'ダ') と距離帯バケットを返す。"""
+    surface = "芝" if "芝" in course else "ダ"
+    m = _REPO_DIST_RE.search(course)
+    dist_m = int(m.group(1)) if m else 1800
+    if dist_m <= 1400:
+        bucket = "sprint"
+    elif dist_m <= 1700:
+        bucket = "mile"
+    elif dist_m <= 2100:
+        bucket = "mid"
+    else:
+        bucket = "long"
+    return surface, bucket
 
 
 def normalize_column_name(raw_name: str) -> str:
@@ -237,6 +287,13 @@ class RaceDataRepository:
                 prev_class_diff DOUBLE DEFAULT 0.0,
                 trainer_name VARCHAR DEFAULT '',
                 sex_age VARCHAR DEFAULT '',
+                sire_name VARCHAR DEFAULT '',
+                bms_name VARCHAR DEFAULT '',
+                prev_last3f_rank_pct DOUBLE DEFAULT 0.5,
+                recent3_top2_last3f_rate DOUBLE DEFAULT 0.15,
+                sire_cond_win_rate DOUBLE DEFAULT 0.07,
+                bms_cond_win_rate DOUBLE DEFAULT 0.07,
+                sire_closing_kick_avg DOUBLE DEFAULT 0.0,
                 PRIMARY KEY (race_id, horse_number)
             )
             """
@@ -260,11 +317,30 @@ class RaceDataRepository:
             ("prev_class_diff", "DOUBLE DEFAULT 0.0"),
             ("trainer_name", "VARCHAR DEFAULT ''"),
             ("sex_age", "VARCHAR DEFAULT ''"),
+            ("sire_name", "VARCHAR DEFAULT ''"),
+            ("bms_name", "VARCHAR DEFAULT ''"),
+            ("prev_last3f_rank_pct", "DOUBLE DEFAULT 0.5"),
+            ("recent3_top2_last3f_rate", "DOUBLE DEFAULT 0.15"),
+            ("sire_cond_win_rate", "DOUBLE DEFAULT 0.07"),
+            ("bms_cond_win_rate", "DOUBLE DEFAULT 0.07"),
+            ("sire_closing_kick_avg", "DOUBLE DEFAULT 0.0"),
         )
         for col_name, col_def in extra_cols:
             self._conn.execute(
                 f"ALTER TABLE race_entries ADD COLUMN IF NOT EXISTS {col_name} {col_def}"
             )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS horse_pedigrees (
+                horse_name VARCHAR PRIMARY KEY,
+                sire_name VARCHAR NOT NULL,
+                dam_name VARCHAR DEFAULT '',
+                bms_name VARCHAR DEFAULT '',
+                horse_id VARCHAR DEFAULT '',
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS race_payouts (
@@ -533,6 +609,13 @@ class RaceDataRepository:
                 e.prev_class_diff,
                 e.trainer_name,
                 e.sex_age,
+                e.sire_name,
+                e.bms_name,
+                e.prev_last3f_rank_pct,
+                e.recent3_top2_last3f_rate,
+                e.sire_cond_win_rate,
+                e.bms_cond_win_rate,
+                e.sire_closing_kick_avg,
             )
             for e in entries
         ]
@@ -608,6 +691,23 @@ class RaceDataRepository:
             prev_class_diff=float(row[29] or 0.0),
             trainer_name=str(row[30] or "") if len(row) > 30 else "",
             sex_age=str(row[31] or "") if len(row) > 31 else "",
+            sire_name=str(row[32] or "") if len(row) > 32 else "",
+            bms_name=str(row[33] or "") if len(row) > 33 else "",
+            prev_last3f_rank_pct=float(row[34] if row[34] is not None else 0.5)
+            if len(row) > 34
+            else 0.5,
+            recent3_top2_last3f_rate=float(row[35] if row[35] is not None else 0.15)
+            if len(row) > 35
+            else 0.15,
+            sire_cond_win_rate=float(row[36] if row[36] is not None else 0.07)
+            if len(row) > 36
+            else 0.07,
+            bms_cond_win_rate=float(row[37] if row[37] is not None else 0.07)
+            if len(row) > 37
+            else 0.07,
+            sire_closing_kick_avg=float(row[38] if row[38] is not None else 0.0)
+            if len(row) > 38
+            else 0.0,
         )
 
     def get_completed_races(self) -> dict[str, list[HorseEntry]]:
@@ -733,6 +833,21 @@ class RaceDataRepository:
                     if "sex_age" in present_cols
                     else "CAST('' AS VARCHAR)"
                 )
+                sire_expr = (
+                    "COALESCE(CAST(sire_name AS VARCHAR), '')"
+                    if "sire_name" in present_cols
+                    else "CAST('' AS VARCHAR)"
+                )
+                bms_expr = (
+                    "COALESCE(CAST(bms_name AS VARCHAR), '')"
+                    if "bms_name" in present_cols
+                    else "CAST('' AS VARCHAR)"
+                )
+                p3f_expr = _opt_expr("prev_last3f_rank_pct", "DOUBLE", "0.5")
+                r3t2_expr = _opt_expr("recent3_top2_last3f_rate", "DOUBLE", "0.15")
+                scwr_expr = _opt_expr("sire_cond_win_rate", "DOUBLE", "0.07")
+                bcwr_expr = _opt_expr("bms_cond_win_rate", "DOUBLE", "0.07")
+                scka_expr = _opt_expr("sire_closing_kick_avg", "DOUBLE", "0.0")
 
                 cur.execute(
                     f"""
@@ -769,7 +884,14 @@ class RaceDataRepository:
                         {dcm_expr} AS distance_change_m,
                         {pcd_expr} AS prev_class_diff,
                         {trn_expr} AS trainer_name,
-                        {sa_expr} AS sex_age
+                        {sa_expr} AS sex_age,
+                        {sire_expr} AS sire_name,
+                        {bms_expr} AS bms_name,
+                        {p3f_expr} AS prev_last3f_rank_pct,
+                        {r3t2_expr} AS recent3_top2_last3f_rate,
+                        {scwr_expr} AS sire_cond_win_rate,
+                        {bcwr_expr} AS bms_cond_win_rate,
+                        {scka_expr} AS sire_closing_kick_avg
                     FROM tmp_raw_csv
                     """  # noqa: S608
                 )
@@ -958,6 +1080,24 @@ class RaceDataRepository:
                         WHERE re.finish_position IS NOT NULL
                         GROUP BY re.race_id
                     ),
+                    race_3f_ranks AS (
+                        SELECT
+                            re.race_id,
+                            re.horse_number,
+                            CASE
+                                WHEN rt.realized_last3f IS NOT NULL
+                                THEN RANK() OVER (
+                                    PARTITION BY re.race_id
+                                    ORDER BY COALESCE(rt.realized_last3f, 999.0) ASC
+                                )
+                                ELSE NULL
+                            END AS realized_last3f_rank
+                        FROM race_entries re
+                        INNER JOIN target_races tr ON re.race_id = tr.race_id
+                        LEFT JOIN race_telemetry rt
+                            ON re.race_id = rt.race_id AND re.horse_number = rt.horse_number
+                        WHERE re.finish_position IS NOT NULL
+                    ),
                     ranked AS (
                         SELECT
                             re.horse_name,
@@ -978,6 +1118,7 @@ class RaceDataRepository:
                             re.prev_outside_loss,
                             rt.realized_speed_fig,
                             rt.realized_last3f,
+                            r3f.realized_last3f_rank,
                             rt.realized_closing_kick,
                             rt.realized_corner_gain,
                             rt.realized_outside_loss,
@@ -992,6 +1133,8 @@ class RaceDataRepository:
                             ) AS rn
                         FROM race_entries re
                         INNER JOIN race_sizes rs ON re.race_id = rs.race_id
+                        LEFT JOIN race_3f_ranks r3f
+                            ON re.race_id = r3f.race_id AND re.horse_number = r3f.horse_number
                         LEFT JOIN race_telemetry rt
                             ON re.race_id = rt.race_id AND re.horse_number = rt.horse_number
                         WHERE re.race_id < ?
@@ -2383,6 +2526,489 @@ class RaceDataRepository:
             finally:
                 cur.close()
         return {str(r[0]): (str(r[1]), str(r[2])) for r in rows}
+
+    def upsert_horse_pedigrees(self, records: list[HorsePedigreeRecord]) -> int:
+        """馬名キーで父・母・母父の血統マスタレコードを DuckDB へ冪等保存する。"""
+        if not records:
+            return 0
+        deduped: dict[str, HorsePedigreeRecord] = {}
+        for rec in records:
+            raw_name = rec.horse_name.strip()
+            sire = rec.sire_name.strip()
+            if not raw_name or not sire:
+                continue
+            deduped[raw_name] = rec
+            norm_name = normalize_pedigree_horse_name(raw_name)
+            if norm_name and norm_name not in deduped:
+                deduped[norm_name] = rec.model_copy(update={"horse_name": norm_name})
+        if not deduped:
+            return 0
+
+        params = [
+            (
+                key,
+                r.sire_name.strip(),
+                r.dam_name.strip(),
+                r.bms_name.strip(),
+                r.horse_id.strip(),
+            )
+            for key, r in deduped.items()
+        ]
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.executemany(
+                    """
+                    INSERT OR REPLACE INTO horse_pedigrees
+                        (horse_name, sire_name, dam_name, bms_name, horse_id, updated_at)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    """,
+                    params,
+                )
+            finally:
+                cur.close()
+        return len(params)
+
+    def get_pedigree_map(
+        self,
+        horse_names: Iterable[str] | None = None,
+    ) -> dict[str, HorsePedigreeRecord]:
+        """登録済み血統マスタを馬名キーで取得する（正規化名フォールバック対応）。"""
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                if horse_names is None:
+                    rows = cur.execute(
+                        """
+                        SELECT horse_name, sire_name, dam_name, bms_name, horse_id
+                        FROM horse_pedigrees
+                        """
+                    ).fetchall()
+                else:
+                    query_names = {n.strip() for n in horse_names if n and n.strip()} | {
+                        normalize_pedigree_horse_name(n)
+                        for n in horse_names
+                        if n and normalize_pedigree_horse_name(n)
+                    }
+                    if not query_names:
+                        return {}
+                    sorted_q = sorted(query_names)
+                    ph = ", ".join(["?"] * len(sorted_q))
+                    rows = cur.execute(
+                        f"""
+                        SELECT horse_name, sire_name, dam_name, bms_name, horse_id
+                        FROM horse_pedigrees
+                        WHERE horse_name IN ({ph})
+                        """,  # noqa: S608
+                        sorted_q,
+                    ).fetchall()
+            finally:
+                cur.close()
+
+        raw_map: dict[str, HorsePedigreeRecord] = {}
+        for r in rows:
+            rec = HorsePedigreeRecord(
+                horse_name=str(r[0]),
+                sire_name=str(r[1] or ""),
+                dam_name=str(r[2] or ""),
+                bms_name=str(r[3] or ""),
+                horse_id=str(r[4] or ""),
+            )
+            raw_map[rec.horse_name] = rec
+            norm_k = normalize_pedigree_horse_name(rec.horse_name)
+            if norm_k and norm_k not in raw_map:
+                raw_map[norm_k] = rec
+
+        if horse_names is None:
+            return raw_map
+
+        resolved: dict[str, HorsePedigreeRecord] = {}
+        for orig in horse_names:
+            clean = orig.strip()
+            if not clean:
+                continue
+            hit = raw_map.get(clean) or raw_map.get(normalize_pedigree_horse_name(clean))
+            if hit is not None:
+                resolved[orig] = hit
+        return resolved
+
+    def get_completed_race_horse_sets_for_pedigree(
+        self,
+        since_date: str = "20240101",
+    ) -> tuple[dict[str, tuple[str, set[str]]], set[str], dict[str, int]]:
+        """貪欲集合被覆向けに取得済みレースの出走馬集合・済PED ID・馬別出走数を返す。"""
+        kdt = since_date.strip().replace("-", "")
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                race_rows = cur.execute(
+                    """
+                    SELECT
+                        cp.site_race_id,
+                        cp.norm_race_id,
+                        re.horse_name
+                    FROM crawl_checkpoints cp
+                    INNER JOIN race_entries re
+                      ON cp.norm_race_id = re.race_id
+                    WHERE cp.status = 'done'
+                      AND cp.site_race_id NOT LIKE 'DAY:%'
+                      AND cp.site_race_id NOT LIKE 'MONTH:%'
+                      AND cp.site_race_id NOT LIKE 'PED:%'
+                      AND LENGTH(cp.site_race_id) = 12
+                      AND cp.kaisai_date >= ?
+                      AND re.finish_position IS NOT NULL
+                    """,
+                    [kdt],
+                ).fetchall()
+                attempted_rows = cur.execute(
+                    """
+                    SELECT SUBSTR(site_race_id, 5)
+                    FROM crawl_checkpoints
+                    WHERE status = 'done'
+                      AND site_race_id LIKE 'PED:%'
+                    """
+                ).fetchall()
+                count_rows = cur.execute(
+                    """
+                    SELECT horse_name, COUNT(*)
+                    FROM race_entries
+                    WHERE finish_position IS NOT NULL
+                      AND LENGTH(race_id) >= 8
+                      AND SUBSTR(race_id, 1, 8) >= ?
+                    GROUP BY horse_name
+                    """,
+                    [kdt],
+                ).fetchall()
+            finally:
+                cur.close()
+
+        race_map: dict[str, tuple[str, set[str]]] = {}
+        for sid, nid, hname in race_rows:
+            s_str = str(sid)
+            n_str = str(nid)
+            h_clean = normalize_pedigree_horse_name(str(hname or ""))
+            if not h_clean:
+                continue
+            if s_str not in race_map:
+                race_map[s_str] = (n_str, set())
+            race_map[s_str][1].add(h_clean)
+
+        attempted_ped_sids = {str(r[0]) for r in attempted_rows if r[0]}
+        horse_start_counts: dict[str, int] = defaultdict(int)
+        for hname, cnt in count_rows:
+            h_clean = normalize_pedigree_horse_name(str(hname or ""))
+            if h_clean:
+                horse_start_counts[h_clean] += int(cnt)
+        return race_map, attempted_ped_sids, dict(horse_start_counts)
+
+    def fetch_prior_pedigree_stats(
+        self,
+        sire_names: list[str],
+        bms_names: list[str],
+        before_race_id: str,
+    ) -> tuple[
+        dict[tuple[str, str, str], tuple[int, int]],
+        dict[tuple[str, str, str], tuple[int, int]],
+        dict[tuple[str, str], tuple[int, float]],
+    ]:
+        """指定 race_id より前 (race_id < before_race_id) の父・母父実績を集計する。"""
+        clean_sires = sorted({s.strip() for s in sire_names if s and s.strip()})
+        clean_bmss = sorted({b.strip() for b in bms_names if b and b.strip()})
+        if not clean_sires and not clean_bmss:
+            return {}, {}, {}
+
+        sire_cond_stats: dict[tuple[str, str, str], list[int]] = {}
+        bms_cond_stats: dict[tuple[str, str, str], list[int]] = {}
+        sire_kick_stats: dict[tuple[str, str], list[float]] = {}
+
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                if clean_sires:
+                    s_ph = ", ".join(["?"] * len(clean_sires))
+                    sire_rows = cur.execute(
+                        f"""
+                        WITH horse_sires AS (
+                            SELECT
+                                re.race_id,
+                                re.course,
+                                re.finish_position,
+                                COALESCE(NULLIF(re.sire_name, ''), hp.sire_name, '') AS eff_sire,
+                                COALESCE(
+                                    rt.realized_closing_kick, re.closing_kick_index
+                                ) AS eff_kick
+                            FROM race_entries re
+                            LEFT JOIN horse_pedigrees hp
+                              ON re.horse_name = hp.horse_name
+                            LEFT JOIN race_telemetry rt
+                              ON re.race_id = rt.race_id AND re.horse_number = rt.horse_number
+                            WHERE re.race_id < ?
+                              AND re.finish_position IS NOT NULL
+                        )
+                        SELECT
+                            eff_sire,
+                            course,
+                            finish_position,
+                            eff_kick
+                        FROM horse_sires
+                        WHERE eff_sire IN ({s_ph})
+                        """,  # noqa: S608
+                        [before_race_id, *clean_sires],
+                    ).fetchall()
+                    for eff_sire, course, pos, eff_kick in sire_rows:
+                        s_name = str(eff_sire)
+                        surf, bucket = _course_surface_and_bucket(str(course or ""))
+                        key3 = (s_name, surf, bucket)
+                        pair = sire_cond_stats.get(key3)
+                        if pair is None:
+                            pair = [0, 0]
+                            sire_cond_stats[key3] = pair
+                        pair[0] += 1
+                        if int(pos) == 1:
+                            pair[1] += 1
+
+                        if eff_kick is not None:
+                            key2 = (s_name, surf)
+                            kpair = sire_kick_stats.get(key2)
+                            if kpair is None:
+                                kpair = [0.0, 0.0]
+                                sire_kick_stats[key2] = kpair
+                            kpair[0] += 1.0
+                            kpair[1] += float(eff_kick)
+
+                if clean_bmss:
+                    b_ph = ", ".join(["?"] * len(clean_bmss))
+                    bms_rows = cur.execute(
+                        f"""
+                        WITH horse_bmss AS (
+                            SELECT
+                                re.race_id,
+                                re.course,
+                                re.finish_position,
+                                COALESCE(NULLIF(re.bms_name, ''), hp.bms_name, '') AS eff_bms
+                            FROM race_entries re
+                            LEFT JOIN horse_pedigrees hp
+                              ON re.horse_name = hp.horse_name
+                            WHERE re.race_id < ?
+                              AND re.finish_position IS NOT NULL
+                        )
+                        SELECT
+                            eff_bms,
+                            course,
+                            finish_position
+                        FROM horse_bmss
+                        WHERE eff_bms IN ({b_ph})
+                        """,  # noqa: S608
+                        [before_race_id, *clean_bmss],
+                    ).fetchall()
+                    for eff_bms, course, pos in bms_rows:
+                        b_name = str(eff_bms)
+                        surf, bucket = _course_surface_and_bucket(str(course or ""))
+                        key3 = (b_name, surf, bucket)
+                        pair = bms_cond_stats.get(key3)
+                        if pair is None:
+                            pair = [0, 0]
+                            bms_cond_stats[key3] = pair
+                        pair[0] += 1
+                        if int(pos) == 1:
+                            pair[1] += 1
+            finally:
+                cur.close()
+
+        return (
+            {k: (v[0], v[1]) for k, v in sire_cond_stats.items()},
+            {k: (v[0], v[1]) for k, v in bms_cond_stats.items()},
+            {k: (int(v[0]), float(v[1])) for k, v in sire_kick_stats.items()},
+        )
+
+    def fetch_all_entries_and_telemetry_for_rebuild(
+        self,
+    ) -> tuple[
+        list[HorseEntry],
+        dict[tuple[str, int], dict[str, object]],
+        dict[str, tuple[str, str]],
+    ]:
+        """高速インメモリ PIT 再構築向けに全出走馬・テレメトリ順位・血統を一括取得する。"""
+        col_list = ", ".join(_ALL_DB_COLUMNS)
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                entry_rows = cur.execute(
+                    f"""
+                    SELECT {col_list}
+                    FROM race_entries
+                    ORDER BY race_id ASC, horse_number ASC
+                    """  # noqa: S608
+                ).fetchall()
+                tel_rows = cur.execute(
+                    """
+                    WITH race_sizes AS (
+                        SELECT race_id, COUNT(*) AS head_count
+                        FROM race_entries
+                        WHERE finish_position IS NOT NULL
+                        GROUP BY race_id
+                    )
+                    SELECT
+                        rt.race_id,
+                        rt.horse_number,
+                        rt.realized_speed_fig,
+                        rt.realized_last3f,
+                        rt.realized_closing_kick,
+                        rt.realized_corner_gain,
+                        rt.realized_outside_loss,
+                        rt.realized_style,
+                        rt.race_pace_diff,
+                        rt.race_class_code,
+                        rt.distance_m,
+                        CASE
+                            WHEN rt.realized_last3f IS NOT NULL
+                            THEN RANK() OVER (
+                                PARTITION BY rt.race_id
+                                ORDER BY rt.realized_last3f ASC
+                            )
+                            ELSE NULL
+                        END AS realized_last3f_rank,
+                        COALESCE(rs.head_count, 14) AS head_count
+                    FROM race_telemetry rt
+                    LEFT JOIN race_sizes rs ON rt.race_id = rs.race_id
+                    """
+                ).fetchall()
+                ped_rows = cur.execute(
+                    """
+                    SELECT horse_name, sire_name, bms_name
+                    FROM horse_pedigrees
+                    """
+                ).fetchall()
+            finally:
+                cur.close()
+
+        entries = [RaceDataRepository._fast_row_to_entry(r) for r in entry_rows]
+        telemetry_map: dict[tuple[str, int], dict[str, object]] = {}
+        for tr in tel_rows:
+            telemetry_map[(str(tr[0]), int(tr[1]))] = {
+                "realized_speed_fig": tr[2],
+                "realized_last3f": tr[3],
+                "realized_closing_kick": tr[4],
+                "realized_corner_gain": tr[5],
+                "realized_outside_loss": tr[6],
+                "realized_style": tr[7],
+                "race_pace_diff": tr[8],
+                "race_class_code": tr[9],
+                "distance_m": tr[10],
+                "realized_last3f_rank": tr[11],
+                "head_count": tr[12],
+            }
+        ped_map: dict[str, tuple[str, str]] = {}
+        for hname, sname, bname in ped_rows:
+            clean_h = str(hname or "").strip()
+            if clean_h and sname:
+                pair = (str(sname).strip(), str(bname or "").strip())
+                ped_map[clean_h] = pair
+                norm_h = normalize_pedigree_horse_name(clean_h)
+                if norm_h and norm_h not in ped_map:
+                    ped_map[norm_h] = pair
+        return entries, telemetry_map, ped_map
+
+    def bulk_replace_entries(self, entries: list[HorseEntry]) -> int:
+        """大量の HorseEntry 群を一時CSV経由で DuckDB ネイティブ高速置換する。"""
+        if not entries:
+            return 0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "bulk_entries.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as fp:
+                writer = csv.writer(fp, lineterminator="\n")
+                writer.writerow(_ALL_DB_COLUMNS)
+                for e in entries:
+                    safe_note = e.qualitative_note.replace("\r", " ").replace("\n", " ")
+                    safe_rname = e.race_name.replace("\r", " ").replace("\n", " ")
+                    writer.writerow(
+                        [
+                            e.race_id,
+                            safe_rname,
+                            e.course,
+                            e.track_condition,
+                            e.horse_number,
+                            e.horse_name,
+                            e.jockey_name,
+                            e.weight_carried,
+                            e.odds,
+                            e.last_3f_avg,
+                            e.speed_index,
+                            e.running_style.value,
+                            safe_note,
+                            "" if e.finish_position is None else e.finish_position,
+                            e.bracket_number,
+                            e.horse_weight,
+                            e.horse_weight_diff,
+                            e.days_since_last_race,
+                            e.surface_aptitude_index,
+                            e.distance_aptitude_index,
+                            e.jockey_win_rate,
+                            e.trainer_win_rate,
+                            e.closing_kick_index,
+                            e.high_pace_aptitude,
+                            e.slow_pace_aptitude,
+                            e.corner_gain_index,
+                            e.prev_outside_loss,
+                            e.jockey_win_rate_delta,
+                            e.distance_change_m,
+                            e.prev_class_diff,
+                            e.trainer_name,
+                            e.sex_age,
+                            e.sire_name,
+                            e.bms_name,
+                            e.prev_last3f_rank_pct,
+                            e.recent3_top2_last3f_rate,
+                            e.sire_cond_win_rate,
+                            e.bms_cond_win_rate,
+                            e.sire_closing_kick_avg,
+                        ]
+                    )
+            return self.ingest_bulk_normalized_csv(csv_path)
+
+    def update_last3f_ranks_from_csv(self, csv_path: Path) -> int:
+        """前走上がり順位率・直近2位内率を CSV から一括 UPDATE する。"""
+        if not csv_path.exists():
+            return 0
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                cur.execute(
+                    """
+                    CREATE TEMP TABLE tmp_last3f_patch AS
+                    SELECT
+                        CAST(race_id AS VARCHAR) AS race_id,
+                        CAST(horse_number AS INTEGER) AS horse_number,
+                        CAST(prev_last3f_rank_pct AS DOUBLE) AS prev_last3f_rank_pct,
+                        CAST(recent3_top2_last3f_rate AS DOUBLE) AS recent3_top2_last3f_rate
+                    FROM read_csv_auto(?, header=true, all_varchar=true)
+                    """,
+                    [str(csv_path)],
+                )
+                row = cur.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM race_entries re
+                    INNER JOIN tmp_last3f_patch p
+                      ON re.race_id = p.race_id AND re.horse_number = p.horse_number
+                    """
+                ).fetchone()
+                matched = int(row[0]) if row else 0
+                cur.execute(
+                    """
+                    UPDATE race_entries AS re
+                    SET
+                        prev_last3f_rank_pct = p.prev_last3f_rank_pct,
+                        recent3_top2_last3f_rate = p.recent3_top2_last3f_rate
+                    FROM tmp_last3f_patch p
+                    WHERE re.race_id = p.race_id
+                      AND re.horse_number = p.horse_number
+                    """
+                )
+                cur.execute("DROP TABLE tmp_last3f_patch")
+            finally:
+                cur.close()
+        return matched
 
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""
