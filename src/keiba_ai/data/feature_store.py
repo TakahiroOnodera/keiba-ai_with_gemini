@@ -650,9 +650,9 @@ class DuckDBFeatureStore:
                 return len(fq), sum(fq)
             for norm_k, orig_k in norm_to_jockey.items():
                 if norm_k.startswith(stem) or (len(stem) >= 3 and norm_k.endswith(stem)):
-                    fq = jockey_rides.get(orig_k)
-                    if fq:
-                        return len(fq), sum(fq)
+                    fq2 = jockey_rides.get(orig_k)
+                    if fq2:
+                        return len(fq2), sum(fq2)
             return None
 
         def _resolve_trainer_stat(tname: str) -> tuple[int, int] | None:
@@ -670,9 +670,9 @@ class DuckDBFeatureStore:
                 return len(fq), sum(fq)
             for norm_k, orig_k in norm_to_trainer.items():
                 if norm_k.startswith(stem):
-                    fq = trainer_starts.get(orig_k)
-                    if fq:
-                        return len(fq), sum(fq)
+                    fq2 = trainer_starts.get(orig_k)
+                    if fq2:
+                        return len(fq2), sum(fq2)
             return None
 
         rebuilt_races = 0
