@@ -4,6 +4,31 @@
 
 ---
 
+## [1.11.0] - 2026-12-16
+
+### 追加 (Added)
+- **41次元特徴量拡張（上がり3F順位2特徴量 ＋ ゼロリーク血統3特徴量） (`schemas.py`, `predictor.py`, `feature_store.py`, `kaggle_importer.py`)**
+  - **上がり3Fレース内相対順位特徴量（2次元・追加HTTP不要）**: `prev_last3f_rank_pct`（前走レース内上がり3F順位パーセンタイル `1.0`=最速1位〜`0.0`=最下位）および `recent3_top2_last3f_rate`（直近最大3走におけるレース内上がり3F・2位以内率を経験ベイズ平滑化 `(k + 0.15) / (n + 1.0)` で算出）を追加
+  - **ゼロリーク Point-in-Time 血統特徴量（3次元）**: `sire_cond_win_rate`（父産駒の同一馬場×距離帯における過去勝率・`strength=25.0` 縮小）、`bms_cond_win_rate`（母父産駒の同一馬場×距離帯における過去勝率・`strength=30.0` 縮小）、`sire_closing_kick_avg`（父産駒の同一馬場における過去対レース上がり優位平均・`strength=20.0` 縮小）を追加。全集計を `race_id < target_race_id` に厳密制限し同一レース内産駒の結果リークを完全遮断
+- **1R一括血統パーサー & 貪欲集合被覆バックフィルクローラー (`scraper.py`, `crawler.py`, `repository.py`, `pipeline.py`, `__main__.py`)**
+  - `parse_shutuba_past_pedigrees` を実装し、`shutuba_past.html` 1ページから出走全頭の（父・馬名・母・母父・馬ID）を1リクエストで一括抽出して DuckDB `horse_pedigrees` テーブルへ保存
+  - `crawl-pedigrees` CLI コマンド（`crawl_pedigrees_greedy`）を追加し、既取得レース×出走馬名集合に対して遅延更新マックスヒープによる貪欲集合被覆を実行することで、全レース総当たりの数分の一のリクエスト数で大部分の出走延べ頭数をカバー
+  - `execute_live_race_pipeline` にて血統マスタ未登録馬を含む当日レース推論時に自動で `shutuba_past.html` を1回取得・保存して41次元推論を即時実行
+- **高速インメモリ1パス PIT 特徴量再構築 & Kaggle `上り` パッチ (`feature_store.py`, `kaggle_importer.py`, `repository.py`)**
+  - `rebuild_chronological_features` を従来のレース毎SQL反復から単一パス・インメモリ時系列アキュムレータ＋CSV一括置換（`bulk_replace_entries`）へ刷新し、2万レース規模の再構築を数秒〜十数秒へ高速化
+  - `QuantitativePredictor` にて旧36次元 LightGBM ブースターのスライス後方互換推論をサポート
+
+### 定量検証エビデンス (Verified Metrics)
+- **血統バックフィル & 高速 PIT 再構築**: `crawl-pedigrees` 901 リクエスト（サーキットブレーカー停止 0）により `2024〜2026` 年の **`12,524` 頭 / 延べ `91,831` 出走 (`68.09%`)** を取得。Kaggle CSV (`165,896` 行) 上がり3F順位パッチ ＋ `2024〜2026` 年 `9,813` レース (`134,872` 出走) 1パス PIT 再構築を 93 秒で完了
+- **41次元再学習 & 同一ホールドアウト `1,087` R 対決 (`20,654` 学習R / `1,087` 未知検証R)**:
+  - **Benter 勝率1位的中率**: `35.33%` (36D) → **`35.42%`** (41D, `+0.09pt`) / **Pure LogLoss**: `0.2304` (vs 旧 `v1.7.0` `0.2306`) / **NDCG@3**: `0.5300`
+  - **新規特徴量 Gain 寄与**: `prev_last3f_rank_pct` が全41特徴量中 **第8位 (`Gain 1.24%`, 144 splits)**、`recent3_top2_last3f_rate` が **第16位 (`0.24%`, 37 splits)**、`sire_cond_win_rate` `0.07%` (25 splits)、`bms_cond_win_rate` `0.01%` (5 splits)、`sire_closing_kick_avg` `0.01%` (4 splits)
+  - **5施策有効・複合馬券バックテスト ROI (`1,087`R 未知期間)**:
+    - `flat` (定額 1,000円): **`164.07%`** (`+¥37,800`, 56R / 59点 / 的中率 `18.64%` [+1.10pt vs 36D `17.54%`], 馬連 ROI `510.91%`)
+    - `kelly` (ケリー基準): **`83.35%`** (41D, 的中率 `61.54%`) vs `81.38%` (36D, 的中率 `58.33%`)
+
+---
+
 ## [1.10.2] - 2026-12-15
 
 ### 変更 (Changed)
