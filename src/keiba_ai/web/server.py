@@ -106,9 +106,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.10.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.11.0</span></h1>
   <div class="sub">
-    36次元Benter較正 × 市場ハック6施策 × 先行R自動同期 × WIN5逆張り最適化 × AI自動回顧ループ
+    41次元Benter較正（血統×上がり順位）× 市場ハック × 先行R同期 × WIN5最適化 × AI回顧ループ
   </div>
 
   <div class="card controls" style="border-color:rgba(56,189,248,0.45);">
@@ -1234,7 +1234,7 @@ async function runSettleDay() {
 async function runEnrich() {
   const raceId = document.getElementById('raceSelect').value;
   const st = document.getElementById('statusText');
-  st.textContent = 'DuckDB過去走から26特徴量を自動補完中...';
+  st.textContent = 'DuckDB過去走から41特徴量を自動補完中...';
   try {
     const res = await fetch('/api/enrich', {
       method: 'POST',

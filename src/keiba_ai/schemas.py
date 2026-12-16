@@ -135,6 +135,84 @@ class HorseEntry(BaseModel):
         default="",
         description="性齢表記（例: 牡3 / 牝4 / セ5）",
     )
+    sire_name: str = Field(
+        default="",
+        description="父（種牡馬）名",
+    )
+    bms_name: str = Field(
+        default="",
+        description="母父（ブルードメアサイアー）名",
+    )
+    prev_last3f_rank_pct: float = Field(
+        default=0.5,
+        ge=0.0,
+        le=1.0,
+        description="前走レース内上がり3F順位率 (1.0=最速1位〜0.0=最下位)",
+    )
+    recent3_top2_last3f_rate: float = Field(
+        default=0.15,
+        ge=0.0,
+        le=1.0,
+        description="直近最大3走のレース内上がり3F・2位以内ベイズ平滑率",
+    )
+    sire_cond_win_rate: float = Field(
+        default=0.07,
+        ge=0.0,
+        le=1.0,
+        description="父産駒の当該芝ダ×距離帯ゼロリーク経験ベイズ勝率",
+    )
+    bms_cond_win_rate: float = Field(
+        default=0.07,
+        ge=0.0,
+        le=1.0,
+        description="母父産駒の当該芝ダ×距離帯ゼロリーク経験ベイズ勝率",
+    )
+    sire_closing_kick_avg: float = Field(
+        default=0.0,
+        ge=-10.0,
+        le=10.0,
+        description="父産駒の当該芝ダにおける対レース上がり優位経験ベイズ平均",
+    )
+
+
+class HorsePedigreeRecord(BaseModel):
+    """馬名ベースの血統マスタレコード（1レース一括取得した父・母・母父）。"""
+
+    horse_name: str = Field(description="正規化済み競走馬名")
+    sire_name: str = Field(description="父（種牡馬）名")
+    dam_name: str = Field(default="", description="母名")
+    bms_name: str = Field(default="", description="母父（ブルードメアサイアー）名")
+    horse_id: str = Field(default="", description="netkeiba 競走馬ID（取得可能な場合）")
+
+
+class PedigreeCrawlSummary(BaseModel):
+    """貪欲集合被覆によるスマート血統バックフィル実行サマリー。"""
+
+    scanned_races: int = Field(ge=0, description="新規に shutuba_past.html を取得したレース数")
+    newly_upserted_horses: int = Field(ge=0, description="今回のクロールで登録・更新した馬名件数")
+    total_pedigree_horses: int = Field(ge=0, description="DB 内の血統マスタ総登録馬名数")
+    covered_target_horses: int = Field(ge=0, description="対象期間内の出走馬のうち血統登録済み頭数")
+    total_target_horses: int = Field(ge=0, description="対象期間内の確定レースユニーク出走頭数")
+    horse_coverage_pct: float = Field(
+        ge=0.0,
+        le=100.0,
+        description="対象馬ユニーク頭数カバレッジ (%)",
+    )
+    covered_target_starts: int = Field(
+        ge=0,
+        description="対象期間内の延べ出走カバー済み数",
+    )
+    total_target_starts: int = Field(ge=0, description="対象期間内の確定レース延べ出走頭数")
+    start_coverage_pct: float = Field(
+        ge=0.0,
+        le=100.0,
+        description="延べ出走頭数カバレッジ (%)",
+    )
+    stopped_by_circuit_breaker: bool = Field(
+        default=False,
+        description="403 / 429 / CAPTCHA 検知によりサーキットブレーカー停止したか",
+    )
+    stop_reason: str = Field(default="", description="停止または完了理由")
 
 
 class ScoredHorse(BaseModel):
@@ -517,7 +595,7 @@ class KaggleImportSummary(BaseModel):
 
 
 class FeatureEnrichmentSummary(BaseModel):
-    """DuckDB ローカル特徴量ストアによる過去走26特徴量・自動補完結果サマリー。"""
+    """DuckDB ローカル特徴量ストアによる過去走41特徴量・自動補完結果サマリー。"""
 
     race_id: str = Field(description="補完対象のレースID")
     total_runners: int = Field(ge=0, description="対象レースの出走頭数")
@@ -906,7 +984,7 @@ class IntradaySyncSummary(BaseModel):
 
 
 class LiveRacePipelineResponse(BaseModel):
-    """当日レースの出馬表+実オッズ一括取得・34特徴量補完・予想・100円購入シート統合結果。"""
+    """当日レースの出馬表+実オッズ一括取得・41特徴量補完・予想・100円購入シート統合結果。"""
 
     site_race_id: str = Field(description="取得元のサイト固有12桁レースID")
     norm_race_id: str = Field(description="DB格納用の時系列正規化レースID")

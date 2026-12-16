@@ -1,6 +1,6 @@
-"""LightGBM 二値分類 × LambdaMART 着順ランキング学習の30次元アンサンブル予測エンジン。
+"""LightGBM 二値分類 × LambdaMART 着順ランキング学習の41次元アンサンブル予測エンジン。
 
-市場オッズを特徴量から除外した30次元ドメイン特徴量（展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）を用い、
+市場オッズを特徴量から除外した41次元ドメイン特徴量（血統・上がり3F順位・展開ペース・コーナー隊列・開催場形状×馬場含水×枠順バイアス）を用い、
 1着特化の Binary モデルと全着順序列を学習する LambdaMART (lambdarank) モデルをアンサンブル統合する。
 """
 
@@ -76,6 +76,11 @@ FEATURE_NAMES: tuple[str, ...] = (
     "shortening_front_synergy",
     "horse_age",
     "is_female",
+    "prev_last3f_rank_pct",
+    "recent3_top2_last3f_rate",
+    "sire_cond_win_rate",
+    "bms_cond_win_rate",
+    "sire_closing_kick_avg",
 )
 
 FEATURE_LABELS_JA: dict[str, str] = {
@@ -115,6 +120,11 @@ FEATURE_LABELS_JA: dict[str, str] = {
     "shortening_front_synergy": "距離短縮×先行押し切りシナジー",
     "horse_age": "馬齢 (歳・3歳成長/高齢減衰)",
     "is_female": "牝馬フラグ",
+    "prev_last3f_rank_pct": "前走レース内上がり3F順位率",
+    "recent3_top2_last3f_rate": "直近3走上がり3F・2位以内率",
+    "sire_cond_win_rate": "父産駒・芝ダ距離別勝率",
+    "bms_cond_win_rate": "母父産駒・芝ダ距離別勝率",
+    "sire_closing_kick_avg": "父産駒・馬場別上がり優位指数",
 }
 
 _SEX_AGE_REGEX = re.compile(r"([牡牝セ騸])\s*(\d{1,2})")
@@ -166,7 +176,7 @@ def _infer_course_tightness(course: str) -> float:
 
 
 def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
-    """出走馬リストから30次元の競馬ドメイン特徴量行列 (N, 30) を生成する。"""
+    """出走馬リストから41次元の競馬ドメイン特徴量行列 (N, 41) を生成する。"""
     if not entries:
         raise ValueError("出走馬リストが空のため特徴量行列を生成できません。")
 
@@ -256,6 +266,11 @@ def build_feature_matrix(entries: list[HorseEntry]) -> np.ndarray:
                 float(shortening_synergy),
                 float(horse_age),
                 float(is_female),
+                float(entry.prev_last3f_rank_pct),
+                float(entry.recent3_top2_last3f_rate),
+                float(entry.sire_cond_win_rate),
+                float(entry.bms_cond_win_rate),
+                float(entry.sire_closing_kick_avg),
             ]
         )
     return np.asarray(rows, dtype=np.float64)
@@ -444,12 +459,12 @@ class QuantitativePredictor:
                 self._rank_weight = 0.45
         elif model_path is not None and model_path.exists():
             loaded = lgb.Booster(model_file=str(model_path))
-            if loaded.num_feature() == len(FEATURE_NAMES):
+            if loaded.num_feature() in (36, len(FEATURE_NAMES)):
                 self._booster = loaded
                 rank_path = Path(f"{model_path}.rank.txt")
                 if rank_path.exists():
                     loaded_rank = lgb.Booster(model_file=str(rank_path))
-                    if loaded_rank.num_feature() == len(FEATURE_NAMES):
+                    if loaded_rank.num_feature() in (36, len(FEATURE_NAMES)):
                         self._rank_booster = loaded_rank
                         self._binary_weight = 0.55
                         self._rank_weight = 0.45
@@ -547,13 +562,15 @@ class QuantitativePredictor:
             return softmax_probabilities(raw_logits), raw_logits
 
         eps = 1e-6
-        raw_bin = np.asarray(self._booster.predict(features), dtype=np.float64)
+        b_feats = features[:, : self._booster.num_feature()]
+        raw_bin = np.asarray(self._booster.predict(b_feats), dtype=np.float64)
         clipped = np.clip(raw_bin, eps, 1.0 - eps)
         bin_probs = clipped / np.sum(clipped)
         bin_log = np.log(bin_probs + eps)
 
         if self._rank_booster is not None and self._rank_weight > 0.0:
-            raw_rank = np.asarray(self._rank_booster.predict(features), dtype=np.float64)
+            r_feats = features[:, : self._rank_booster.num_feature()]
+            raw_rank = np.asarray(self._rank_booster.predict(r_feats), dtype=np.float64)
             rank_z = (raw_rank - np.mean(raw_rank)) / (np.std(raw_rank) + 1e-6)
             fund_logits = self._binary_weight * bin_log + self._rank_weight * rank_z
             return softmax_probabilities(fund_logits), fund_logits

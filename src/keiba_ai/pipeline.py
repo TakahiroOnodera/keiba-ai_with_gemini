@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import defaultdict
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from keiba_ai.data.scraper import (
     fetch_live_jra_race_bundle,
     parse_full_race_result_html,
     parse_live_day_race_items,
+    parse_shutuba_past_pedigrees,
 )
 from keiba_ai.gemini.analyzer import (
     GeminiRaceAnalyzer,
@@ -488,6 +490,22 @@ def execute_live_race_pipeline(
             settings=settings,
             analyzer=pipeline.analyzer,
         )
+
+    existing_peds = repository.get_pedigree_map([e.horse_name for e in bundle.entries])
+    missing_ped = any(e.horse_name not in existing_peds for e in bundle.entries)
+    if missing_ped:
+        try:
+            past_url = (
+                f"https://race.netkeiba.com/race/shutuba_past.html?race_id={bundle.site_race_id}"
+            )
+            past_html = fetcher.fetch_html_text(past_url)
+            ped_recs = parse_shutuba_past_pedigrees(past_html)
+            if ped_recs:
+                repository.upsert_horse_pedigrees(ped_recs)
+        except CrawlCircuitBreakerError:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).debug("shutuba_past 血統自動補完スキップ: %s", exc)
 
     enriched, enrich_sum = feature_store.enrich_entries(
         bundle.entries,

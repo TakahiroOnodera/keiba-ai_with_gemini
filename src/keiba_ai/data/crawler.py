@@ -7,13 +7,14 @@
 
 from __future__ import annotations
 
+import heapq
 import sys
 from datetime import UTC, date, datetime
 from typing import Protocol
 
 from keiba_ai.config import Settings
 from keiba_ai.data.feature_store import DuckDBFeatureStore
-from keiba_ai.data.repository import RaceDataRepository
+from keiba_ai.data.repository import RaceDataRepository, normalize_pedigree_horse_name
 from keiba_ai.data.scraper import (
     CrawlCircuitBreakerError,
     ParsedFullRaceResult,
@@ -21,10 +22,11 @@ from keiba_ai.data.scraper import (
     parse_full_race_result_html,
     parse_kaisai_dates_from_calendar_html,
     parse_race_ids_from_list_html,
+    parse_shutuba_past_pedigrees,
 )
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.review.engine import run_race_review
-from keiba_ai.schemas import CrawlBatchSummary
+from keiba_ai.schemas import CrawlBatchSummary, PedigreeCrawlSummary
 
 
 class HtmlTextProviderProtocol(Protocol):
@@ -329,3 +331,128 @@ class HistoricalJraCrawler:
             last_processed_date=last_date,
             stopped_reason=stopped_reason,
         )
+
+
+def crawl_pedigrees_greedy(
+    repository: RaceDataRepository,
+    fetcher: HtmlTextProviderProtocol | None = None,
+    since_date: str = "2024-01-01",
+    max_races: int = 1200,
+    min_uncovered: int = 3,
+    min_interval_sec: float = 1.5,
+    progress_every: int = 25,
+    url_template: str = "https://race.netkeiba.com/race/shutuba_past.html?race_id={site_race_id}",
+) -> PedigreeCrawlSummary:
+    """貪欲集合被覆を用いて最小リクエスト数で確定出走馬の血統マスタを一括収集する。"""
+    if min_interval_sec < 1.5 and fetcher is None:
+        raise ValueError("公開サイト保護のため min_interval_sec は 1.5 秒以上で指定してください。")
+
+    eff_fetcher: HtmlTextProviderProtocol = fetcher or RateLimitedHtmlFetcher(
+        min_interval_sec=min_interval_sec
+    )
+    since_ymd = since_date.strip().replace("-", "")
+    race_map, attempted_ped_sids, horse_start_counts = (
+        repository.get_completed_race_horse_sets_for_pedigree(since_date=since_ymd)
+    )
+    covered_horses: set[str] = {
+        normalize_pedigree_horse_name(k)
+        for k in repository.get_pedigree_map().keys()
+        if normalize_pedigree_horse_name(k)
+    }
+
+    # 遅延更新マックスヒープ (-未カバー頭数, -数値norm_race_id, site_race_id)
+    heap: list[tuple[int, int, str]] = []
+    for sid, (nid, hset) in race_map.items():
+        if sid in attempted_ped_sids:
+            continue
+        uncov = len(hset - covered_horses)
+        if uncov >= min_uncovered:
+            nid_num = int(nid) if nid.isdigit() else 0
+            heap.append((-uncov, -nid_num, sid))
+    heapq.heapify(heap)
+
+    scanned_races = 0
+    newly_upserted = 0
+    stopped_cb = False
+    stop_reason = "exhausted"
+
+    try:
+        while heap:
+            if max_races > 0 and scanned_races >= max_races:
+                stop_reason = "max_races_reached"
+                break
+
+            neg_est, neg_nid, sid = heapq.heappop(heap)
+            nid, hset = race_map[sid]
+            actual_uncov = len(hset - covered_horses)
+            if actual_uncov < min_uncovered:
+                continue
+            if heap and actual_uncov < -heap[0][0]:
+                heapq.heappush(heap, (-actual_uncov, neg_nid, sid))
+                continue
+
+            url = url_template.format(site_race_id=sid)
+            try:
+                html_text = eff_fetcher.fetch_html_text(url)
+            except CrawlCircuitBreakerError:
+                raise
+            except Exception as exc:
+                repository.record_crawl_checkpoint(
+                    site_race_id=f"PED:{sid}",
+                    norm_race_id=nid,
+                    kaisai_date=nid[:8],
+                    status="failed",
+                    error_message=str(exc),
+                )
+                continue
+
+            records = parse_shutuba_past_pedigrees(html_text)
+            scanned_races += 1
+            if records:
+                repository.upsert_horse_pedigrees(records)
+                for rec in records:
+                    norm_h = normalize_pedigree_horse_name(rec.horse_name)
+                    if norm_h and norm_h not in covered_horses:
+                        covered_horses.add(norm_h)
+                        newly_upserted += 1
+
+            repository.record_crawl_checkpoint(
+                site_race_id=f"PED:{sid}",
+                norm_race_id=nid,
+                kaisai_date=nid[:8],
+                status="done",
+            )
+            if progress_every > 0 and scanned_races % progress_every == 0:
+                print(
+                    f"[pedigree] {scanned_races}R fetched | +{newly_upserted} horses "
+                    f"| last_gain={actual_uncov} | total_peds={len(covered_horses)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        else:
+            stop_reason = f"min_uncovered_reached (<{min_uncovered})"
+    except CrawlCircuitBreakerError as cb_exc:
+        stopped_cb = True
+        stop_reason = f"circuit_breaker: {cb_exc}"
+
+    total_ped_horses = len(repository.get_pedigree_map())
+    total_target_horses = len(horse_start_counts)
+    covered_target_horses = sum(1 for h in horse_start_counts if h in covered_horses)
+    total_target_starts = sum(horse_start_counts.values())
+    covered_target_starts = sum(cnt for h, cnt in horse_start_counts.items() if h in covered_horses)
+    h_pct = (covered_target_horses / total_target_horses * 100.0) if total_target_horses else 0.0
+    s_pct = (covered_target_starts / total_target_starts * 100.0) if total_target_starts else 0.0
+
+    return PedigreeCrawlSummary(
+        scanned_races=scanned_races,
+        newly_upserted_horses=newly_upserted,
+        total_pedigree_horses=total_ped_horses,
+        covered_target_horses=covered_target_horses,
+        total_target_horses=total_target_horses,
+        horse_coverage_pct=round(h_pct, 2),
+        covered_target_starts=covered_target_starts,
+        total_target_starts=total_target_starts,
+        start_coverage_pct=round(s_pct, 2),
+        stopped_by_circuit_breaker=stopped_cb,
+        stop_reason=stop_reason,
+    )
