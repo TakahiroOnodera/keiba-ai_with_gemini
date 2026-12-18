@@ -39,11 +39,19 @@ from keiba_ai.ml.trainer import select_validation_races
 from keiba_ai.pipeline import (
     HybridKeibaPipeline,
     execute_live_race_pipeline,
+    execute_place_ev_pipeline,
+    run_place_ev_for_stored_race,
     scan_live_day_races,
     sync_intraday_prior_results,
 )
 from keiba_ai.review.engine import run_race_review
-from keiba_ai.schemas import HybridPipelineResult, ScoreMode, WalkForwardReport, Win5StrategyMode
+from keiba_ai.schemas import (
+    HorseEntry,
+    HybridPipelineResult,
+    ScoreMode,
+    WalkForwardReport,
+    Win5StrategyMode,
+)
 from keiba_ai.win5 import compare_win5_days, run_win5_simulation
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -106,9 +114,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.11.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.12.0</span></h1>
   <div class="sub">
-    41次元Benter較正（血統×上がり順位）× 市場ハック × 先行R同期 × WIN5最適化 × AI回顧ループ
+    41次元Benter較正（Pureアンカー×コース傾向ベイズ馬券内EV）× 市場ハック × 先行R同期
+    × WIN5最適化 × AI回顧ループ
   </div>
 
   <div class="card controls" style="border-color:rgba(56,189,248,0.45);">
@@ -126,6 +135,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       <input id="syncIntradayToggle" type="checkbox" checked> 先行R自動同期
     </label>
     <button onclick="runLiveRace(true)" class="secondary">出馬表+実オッズ取得 & 定量予想</button>
+    <button onclick="runPlaceEv(true)" class="secondary"
+      title="Pureアンカー×コース過去傾向で馬券内EVランキングを算出（木曜HTML対応）">
+      馬券内EVランキング (Live)
+    </button>
     <button onclick="runLiveRace(false)">一括取得 & Geminiフル予想</button>
     <button onclick="runScanDay()" class="secondary"
       title="選択日の後半特別・メイン戦(9R〜12R)を自動巡回し高EV歪みレースを選別">後半戦(9-12R)高EVスキャン</button>
@@ -277,13 +290,34 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3 style="margin-top:0;">単勝定量スコア・純粋ML評価 vs 市場乖離 & 回顧次走シグナル</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;
+          flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+          <h3 style="margin:0;">Pureアンカー × コース傾向ベイズ補正・馬券内EV & 単勝定量スコア</h3>
+          <div style="display:flex;gap:8px;align-items:center;font-size:0.82rem;">
+            <label>並び順:
+              <select id="horseSortSelect" onchange="renderHorseTable()">
+                <option value="place_ev" selected>馬券内EV順 (複勝期待値)</option>
+                <option value="win_ev">単勝EV順</option>
+                <option value="horse_number">馬番順</option>
+              </select>
+            </label>
+            <button onclick="runPlaceEv(false)" class="secondary" style="padding:5px 10px;">
+              選択Rで馬券内EV再算出
+            </button>
+          </div>
+        </div>
+        <div id="courseProfileBar"
+          style="display:none;margin-bottom:8px;padding:8px 10px;border-radius:6px;
+          background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.3);
+          font-size:0.82rem;">
+        </div>
         <table id="horseTable">
           <thead>
             <tr>
               <th>馬番</th><th>馬名</th><th>単勝(人気)</th>
-              <th>純粋ML勝率(順位)</th><th>市場乖離 / 回顧FB</th>
-              <th>適用勝率</th><th>期待値 EV</th>
+              <th>純粋ML勝率(順位)</th><th>コース傾向合致</th>
+              <th>真の馬券内率 (複想定)</th><th>馬券内EV (#順位)</th>
+              <th>市場乖離 / 回顧FB</th><th>適用単勝(EV)</th>
             </tr>
           </thead>
           <tbody></tbody>
@@ -798,6 +832,212 @@ function getSelectedOnlyAlphaCsv() {
   return enabled.length > 0 ? enabled.join(',') : 'none';
 }
 
+function renderCourseProfileBar(cp, extraReport) {
+  const bar = document.getElementById('courseProfileBar');
+  if (!cp) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    return;
+  }
+  const insights = (cp.key_insights || []).map(
+    t => `<span class="badge ok" style="margin-right:4px;">${t}</span>`
+  ).join(' ');
+  let extraHtml = '';
+  if (extraReport) {
+    const chips = [];
+    if (extraReport.is_predraw_unnumbered) {
+      chips.push('<span class="badge ng">枠順未確定（仮馬番）</span>');
+    }
+    if (extraReport.is_dummy_uniform_odds) {
+      chips.push('<span class="badge ok">均一オッズ検知: Pure 100%独立モード</span>');
+    }
+    if ((extraReport.top_axis_candidates || []).length > 0) {
+      const ax = extraReport.top_axis_candidates.join(', ');
+      chips.push(`<span class="badge ok">軸候補: ${ax}番</span>`);
+    }
+    if ((extraReport.value_hole_candidates || []).length > 0) {
+      const vh = extraReport.value_hole_candidates.join(', ');
+      chips.push(`<span class="badge ok">高EV穴: ${vh}番</span>`);
+    }
+    if ((extraReport.danger_favorites || []).length > 0) {
+      const df = extraReport.danger_favorites.join(', ');
+      chips.push(`<span class="badge ng">⚠️危険人気: ${df}番</span>`);
+    }
+    extraHtml = `<div style="margin-top:4px;">${chips.join(' ')}</div>`;
+  }
+  const basePct = (cp.baseline_top3_rate * 100).toFixed(1);
+  const gBadge = cp.is_graded_blended
+    ? ` <span class="badge ok">同名重賞 ${cp.graded_race_count}Rブレンド</span>` : '';
+  bar.innerHTML =
+    `<div><b style="color:var(--accent);">コース経験ベイズ傾向 (${cp.scope_label}):</b> ` +
+    `過去 ${cp.total_races}R / ${cp.total_runners}頭 (基準複勝圏 ${basePct}%)` +
+    `${gBadge}</div>` +
+    (insights ? `<div style="margin-top:4px;">${insights}</div>` : '') +
+    extraHtml;
+  bar.style.display = 'block';
+}
+
+function renderHorseTable() {
+  const sortMode = (document.getElementById('horseSortSelect') || {}).value || 'place_ev';
+  const peRep = window._lastPlaceEvReport || null;
+  const predOut = window._lastPredictResult || null;
+  const tbody = document.querySelector('#horseTable tbody');
+
+  let rows = [];
+  if (peRep && Array.isArray(peRep.rankings) && peRep.rankings.length > 0) {
+    renderCourseProfileBar(peRep.course_profile, peRep);
+    rows = peRep.rankings.map(r => ({
+      horse_number: r.horse_number,
+      horse_name: r.horse_name,
+      odds: r.win_odds,
+      market_rank: null,
+      pure_win_prob: r.pure_win_prob,
+      pure_rank: r.true_prob_rank,
+      course_fit_multiplier: r.course_fit_multiplier,
+      course_trend_tags: r.course_trend_tags || [],
+      true_top3_prob: r.true_top3_prob,
+      estimated_place_odds: r.estimated_place_odds,
+      real_place_odds_min: r.real_place_odds_min,
+      place_expected_value: r.place_expected_value,
+      place_ev_rank: r.place_ev_rank,
+      place_recommendation_tier: r.tier,
+      is_danger_favorite: r.is_danger_favorite,
+      rank_divergence: 0,
+      feedback_signal: 'none',
+      feedback_note: '',
+      alpha_tags: [],
+      win_prob: r.true_win_prob,
+      expected_value: r.win_expected_value
+    }));
+  } else if (predOut && Array.isArray(predOut.scored_horses)) {
+    renderCourseProfileBar(predOut.course_profile, null);
+    rows = predOut.scored_horses.map(h => ({
+      ...h,
+      is_danger_favorite: h.place_recommendation_tier === '危険人気'
+    }));
+  } else {
+    tbody.innerHTML = '';
+    return;
+  }
+
+  const sorted = [...rows].sort((a, b) => {
+    if (sortMode === 'place_ev') {
+      return (b.place_expected_value ?? b.expected_value ?? 0) -
+        (a.place_expected_value ?? a.expected_value ?? 0);
+    }
+    if (sortMode === 'horse_number') {
+      return a.horse_number - b.horse_number;
+    }
+    return (b.expected_value ?? 0) - (a.expected_value ?? 0);
+  });
+
+  tbody.innerHTML = sorted.map(h => {
+    const evCls = (h.expected_value ?? 0) >= 1.05 ? 'ev-high' : '';
+    const peEv = h.place_expected_value;
+    const peCls = (peEv != null && peEv >= 1.05) ? 'ev-high' : '';
+    const cMult = h.course_fit_multiplier ?? 1.0;
+    const cColor = cMult >= 1.05 ? 'var(--pos)' : (cMult <= 0.94 ? 'var(--neg)' : 'var(--muted)');
+    const cTags = (h.course_trend_tags || []).map(tag => {
+      const isPos = tag.startsWith('+');
+      const isNeg = tag.startsWith('-');
+      const cls = isPos ? 'ok' : (isNeg ? 'ng' : 'secondary');
+      return `<span class="badge ${cls}">${tag}</span>`;
+    }).join(' ');
+    const courseCell = `<b style="color:${cColor};">${cMult.toFixed(2)}x</b> ${cTags}`;
+
+    const top3Pct = h.true_top3_prob != null ? `${(h.true_top3_prob * 100).toFixed(1)}%` : '-';
+    const realBadge = h.real_place_odds_min != null
+      ? ` <span class="badge ok">実${h.real_place_odds_min.toFixed(1)}</span>` : '';
+    const estPOdds = h.estimated_place_odds != null
+      ? `${h.estimated_place_odds.toFixed(2)}倍${realBadge}` : '-';
+
+    const tier = h.place_recommendation_tier || '';
+    let tierBadge = '';
+    if (h.is_danger_favorite || tier === '危険人気') {
+      tierBadge = '<span class="badge ng">⚠️危険人気</span>';
+    } else if (tier === 'S' || tier === 'A' || tier === '穴') {
+      tierBadge = `<span class="badge ok">Tier ${tier}</span>`;
+    } else if (tier) {
+      tierBadge = `<span style="color:var(--muted);font-size:0.78rem;">${tier}</span>`;
+    }
+    const peRankTxt = h.place_ev_rank ?? '-';
+    const peValTxt = peEv != null
+      ? `<b>${peEv.toFixed(2)}</b> <span style="color:var(--accent);">(#${peRankTxt})</span>` +
+        ` ${tierBadge}`
+      : '-';
+
+    const div = h.rank_divergence ?? 0;
+    let divHtml = `<span style="color:var(--muted);">適正 (${div >= 0 ? '+' : ''}${div})</span>`;
+    if (div >= 2) {
+      divHtml = `<span class="badge ok">穴妙味 +${div}</span>`;
+    } else if (div <= -2) {
+      divHtml = `<span class="badge ng">過剰人気 ${div}</span>`;
+    }
+    if (h.feedback_signal === 'next_out_value') {
+      const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
+      divHtml += ` <span class="badge ok" title="${tip}">★次走特注</span>`;
+    } else if (h.feedback_signal === 'overbet_trap') {
+      const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
+      divHtml += ` <span class="badge ng" title="${tip}">⚠恵まれ警戒</span>`;
+    }
+    (h.alpha_tags || []).forEach(tag => {
+      const isWarn = tag.includes('警戒') || tag.includes('逆行') || tag.includes('急騰');
+      divHtml += ` <span class="badge ${isWarn ? 'ng' : 'ok'}">${tag}</span>`;
+    });
+    const pProb = ((h.pure_win_prob ?? h.win_prob) * 100).toFixed(1);
+    const pRank = h.pure_rank ?? '-';
+    const mRankTxt = h.market_rank != null
+      ? ` <span style="color:var(--muted);">(${h.market_rank}人)</span>` : '';
+    const wPct = (h.win_prob * 100).toFixed(1);
+    const wEv = (h.expected_value ?? 0).toFixed(2);
+    return `<tr><td>${h.horse_number}</td><td>${h.horse_name}</td>` +
+      `<td>${h.odds}倍${mRankTxt}</td>` +
+      `<td><b>${pProb}%</b> <span style="color:var(--accent);">(#${pRank})</span></td>` +
+      `<td>${courseCell}</td>` +
+      `<td><b>${top3Pct}</b> <span style="color:var(--muted);">(${estPOdds})</span></td>` +
+      `<td class="${peCls}">${peValTxt}</td>` +
+      `<td>${divHtml}</td>` +
+      `<td class="${evCls}">${wPct}% (${wEv})</td></tr>`;
+  }).join('');
+}
+
+async function runPlaceEv(fromLiveInput) {
+  const st = document.getElementById('statusText');
+  const body = {};
+  if (fromLiveInput) {
+    const target = (
+      document.getElementById('liveRaceInput').value.trim() ||
+      document.getElementById('liveRaceSelect').value
+    );
+    if (!target) {
+      st.textContent = '12桁 race_id またはURLを指定してください。';
+      return;
+    }
+    body.race = target;
+  } else {
+    const raceId = document.getElementById('raceSelect').value;
+    if (!raceId) return;
+    body.race_id = raceId;
+  }
+  st.textContent = 'Pureアンカー×コース過去実データ ベイズ馬券内EVランキングを算出中...';
+  try {
+    const res = await fetch('/api/place-ev', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error(out.error || 'Place EV API Error');
+    window._lastPlaceEvReport = out;
+    const sortSel = document.getElementById('horseSortSelect');
+    if (sortSel) sortSel.value = 'place_ev';
+    renderHorseTable();
+    st.textContent = out.summary_ja || '馬券内EVランキング算出完了';
+  } catch (err) {
+    st.textContent = '馬券内EVエラー: ' + err.message;
+  }
+}
+
 async function runPredict(dryRun) {
   const raceId = document.getElementById('raceSelect').value;
   const scoreMode = document.getElementById('scoreModeSelect').value;
@@ -820,40 +1060,12 @@ async function runPredict(dryRun) {
     const out = await res.json();
     if (!res.ok) throw new Error(out.error || 'API Error');
     window._lastPredictResult = out;
+    window._lastPlaceEvReport = null;
     if (!dryRun && out.strategy && out.strategy.tickets && out.strategy.tickets.length > 0) {
       document.getElementById('allocModeSelect').value = 'gemini';
     }
 
-    document.querySelector('#horseTable tbody').innerHTML = out.scored_horses.map(h => {
-      const evCls = h.expected_value >= 1.05 ? 'ev-high' : '';
-      const div = h.rank_divergence ?? 0;
-      let divHtml = `<span style="color:var(--muted);">適正 (${div >= 0 ? '+' : ''}${div})</span>`;
-      if (div >= 2) {
-        divHtml = `<span class="badge ok">穴妙味 +${div}</span>`;
-      } else if (div <= -2) {
-        divHtml = `<span class="badge ng">過剰人気 ${div}</span>`;
-      }
-      if (h.feedback_signal === 'next_out_value') {
-        const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
-        divHtml += ` <span class="badge ok" title="${tip}">★次走特注</span>`;
-      } else if (h.feedback_signal === 'overbet_trap') {
-        const tip = (h.feedback_note || '').replace(/"/g, '&quot;');
-        divHtml += ` <span class="badge ng" title="${tip}">⚠恵まれ警戒</span>`;
-      }
-      (h.alpha_tags || []).forEach(tag => {
-        const isWarn = tag.includes('警戒') || tag.includes('逆行') || tag.includes('急騰');
-        divHtml += ` <span class="badge ${isWarn ? 'ng' : 'ok'}">${tag}</span>`;
-      });
-      const pProb = ((h.pure_win_prob ?? h.win_prob) * 100).toFixed(1);
-      const pRank = h.pure_rank ?? '-';
-      const mRank = h.market_rank ?? '-';
-      return `<tr><td>${h.horse_number}</td><td>${h.horse_name}</td>` +
-        `<td>${h.odds}倍 <span style="color:var(--muted);">(${mRank}人)</span></td>` +
-        `<td><b>${pProb}%</b> <span style="color:var(--accent);">(#${pRank})</span></td>` +
-        `<td>${divHtml}</td>` +
-        `<td>${(h.win_prob * 100).toFixed(1)}%</td>` +
-        `<td class="${evCls}">${h.expected_value.toFixed(2)}</td></tr>`;
-    }).join('');
+    renderHorseTable();
 
     document.querySelector('#exoticTable tbody').innerHTML = out.top_exotic_candidates.map(c => {
       const hasReal = c.market_odds != null;
@@ -1584,6 +1796,63 @@ class DashboardApp:
                     int(HTTPStatus.OK),
                     "application/json; charset=utf-8",
                     live_out.model_dump_json(),
+                )
+
+            if path == "/api/place-ev":
+                race_target = str(payload.get("race", "")).strip()
+                raw_rid = payload.get("race_id")
+                race_id_val = str(raw_rid).strip() if raw_rid else ""
+                raw_pw = payload.get("pure_weight", 0.75)
+                pure_w = float(str(raw_pw))
+                raw_cw = payload.get("course_weight", 0.55)
+                course_w = float(str(raw_cw))
+                inc_exotic = bool(payload.get("include_exotic_odds", False))
+                sync_intra = bool(payload.get("sync_intraday", False))
+                allow_predraw = bool(payload.get("allow_unnumbered_predraw", True))
+                raw_entries = payload.get("entries")
+
+                if race_target:
+                    pe_out = execute_place_ev_pipeline(
+                        repository=self.repository,
+                        feature_store=self.feature_store,
+                        predictor=self.predictor,
+                        settings=self.settings,
+                        fetcher=self.html_fetcher,
+                        race_or_url=race_target,
+                        norm_race_id_override=race_id_val or None,
+                        pure_weight=pure_w,
+                        course_weight=course_w,
+                        include_exotic_odds=inc_exotic,
+                        sync_intraday=sync_intra,
+                        allow_unnumbered_predraw=allow_predraw,
+                    )
+                elif isinstance(raw_entries, list) and raw_entries:
+                    parsed_entries = [HorseEntry.model_validate(item) for item in raw_entries]
+                    eff_rid = race_id_val or parsed_entries[0].race_id
+                    pe_out = run_place_ev_for_stored_race(
+                        repository=self.repository,
+                        predictor=self.predictor,
+                        race_id=eff_rid,
+                        pure_weight=pure_w,
+                        course_weight=course_w,
+                        entries_override=parsed_entries,
+                        feature_store=self.feature_store,
+                    )
+                elif race_id_val:
+                    pe_out = run_place_ev_for_stored_race(
+                        repository=self.repository,
+                        predictor=self.predictor,
+                        race_id=race_id_val,
+                        pure_weight=pure_w,
+                        course_weight=course_w,
+                    )
+                else:
+                    raise ValueError("race, race_id, または entries のいずれかを指定してください。")
+
+                return (
+                    int(HTTPStatus.OK),
+                    "application/json; charset=utf-8",
+                    pe_out.model_dump_json(),
                 )
 
             if path == "/api/review-race":

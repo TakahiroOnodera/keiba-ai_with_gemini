@@ -304,6 +304,7 @@ def parse_shutuba_html(
     default_race_name: str = "取得レース",
     default_course: str = "芝2000m",
     default_condition: str = "良",
+    allow_unnumbered_predraw: bool = False,
 ) -> list[HorseEntry]:
     """出馬表 HTML テキストから HorseEntry リストを抽出・正規化する。"""
     parser = _ShutubaTableHTMLParser()
@@ -342,6 +343,7 @@ def parse_shutuba_html(
     has_explicit_last3f = "last_3f_avg" in target_headers
 
     entries: list[HorseEntry] = []
+    seq_horse_no = 1
     for row in target_rows:
         if len(row) < len(target_headers):
             padded = [*row, *([""] * (len(target_headers) - len(row)))]
@@ -350,7 +352,13 @@ def parse_shutuba_html(
 
         row_map = dict(zip(target_headers, padded, strict=True))
         raw_num = row_map.get("horse_number", "").strip()
-        if not raw_num.isdigit():
+        horse_name_tok = row_map.get("horse_name", "").strip()
+        if raw_num.isdigit():
+            horse_no = int(raw_num)
+        elif allow_unnumbered_predraw and horse_name_tok:
+            horse_no = seq_horse_no
+            seq_horse_no += 1
+        else:
             continue
 
         raw_bracket = row_map.get("bracket_number", "").strip()
@@ -396,8 +404,8 @@ def parse_shutuba_html(
                 course=course,
                 track_condition=track_condition,
                 bracket_number=bracket_val,
-                horse_number=int(raw_num),
-                horse_name=row_map.get("horse_name", "").strip(),
+                horse_number=horse_no,
+                horse_name=horse_name_tok,
                 jockey_name=raw_jockey or "未定",
                 trainer_name=clean_trainer,
                 sex_age=clean_sa,
@@ -1317,6 +1325,7 @@ class LiveRaceBundle:
     entries: list[HorseEntry]
     market_odds: list[MarketOddsRecord]
     official_odds_datetime: str | None
+    is_predraw_unnumbered: bool = False
 
 
 def fetch_live_jra_race_bundle(
@@ -1324,6 +1333,7 @@ def fetch_live_jra_race_bundle(
     race_or_url: str,
     norm_race_id_override: str | None = None,
     include_exotic_odds: bool = True,
+    allow_unnumbered_predraw: bool = False,
     shutuba_url_template: str = "https://race.netkeiba.com/race/shutuba.html?race_id={site_race_id}",
     odds_api_url_template: str = (
         "https://race.netkeiba.com/api/api_get_jra_odds.html"
@@ -1362,9 +1372,28 @@ def fetch_live_jra_race_bundle(
             f"対象レース ({site_race_id}) は障害競走のため平地専用41特徴量モデルの対象外です。"
         )
 
-    raw_entries = parse_shutuba_html(html_text=shutuba_html, race_id=norm_race_id)
+    is_predraw_unnumbered = False
+    try:
+        raw_entries = parse_shutuba_html(
+            html_text=shutuba_html,
+            race_id=norm_race_id,
+            allow_unnumbered_predraw=False,
+        )
+    except ValueError:
+        if not allow_unnumbered_predraw:
+            raise
+        raw_entries = parse_shutuba_html(
+            html_text=shutuba_html,
+            race_id=norm_race_id,
+            allow_unnumbered_predraw=True,
+        )
+        is_predraw_unnumbered = True
 
-    odds_types = ("1", "4", "5", "6", "7") if include_exotic_odds else ("1",)
+    odds_types = (
+        ()
+        if is_predraw_unnumbered
+        else (("1", "4", "5", "6", "7") if include_exotic_odds else ("1",))
+    )
     merged_win_odds: dict[int, float] = {}
     merged_market_map: dict[tuple[str, str], MarketOddsRecord] = {}
     official_dt: str | None = None
@@ -1398,6 +1427,7 @@ def fetch_live_jra_race_bundle(
         entries=updated_entries,
         market_odds=sorted_odds,
         official_odds_datetime=official_dt,
+        is_predraw_unnumbered=is_predraw_unnumbered,
     )
 
 

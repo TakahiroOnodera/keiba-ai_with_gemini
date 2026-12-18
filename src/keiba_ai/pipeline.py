@@ -25,10 +25,12 @@ from keiba_ai.gemini.analyzer import (
     is_uniform_dummy_odds,
 )
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, generate_top_exotic_candidates
+from keiba_ai.ml.place_ev import build_course_empirical_profile, compute_place_ev_ranking
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.review.engine import apply_feedback_to_scored_horses, run_race_review
 from keiba_ai.schemas import (
     AlphaHackConfig,
+    CourseEmpiricalProfile,
     DayRaceScanItem,
     DayRaceScanReport,
     HorseEntry,
@@ -37,6 +39,7 @@ from keiba_ai.schemas import (
     InvestmentDecision,
     LiveDayRaceItem,
     LiveRacePipelineResponse,
+    PlaceEvRankingReport,
     PredictionSnapshotRecord,
     RaceStrategyReport,
     ScoredHorse,
@@ -160,6 +163,13 @@ class HybridKeibaPipeline:
         )
 
         market_odds_map = self._repository.get_race_market_odds_map(race_id)
+        scored_horses, course_profile = _attach_place_ev_to_scored_horses(
+            repository=self._repository,
+            entries=entries,
+            scored_horses=scored_horses,
+            race_id=race_id,
+            market_odds_map=market_odds_map or None,
+        )
         exotic_candidates = generate_top_exotic_candidates(
             scored_horses=scored_horses,
             min_expected_value=eff_min_ev,
@@ -211,6 +221,7 @@ class HybridKeibaPipeline:
                 strategy=None,
                 applied_feedback=active_fb,
                 applied_alpha=active_alpha,
+                course_profile=course_profile,
             )
 
         decision = self._analyzer.evaluate_investment_gate(
@@ -240,6 +251,7 @@ class HybridKeibaPipeline:
                 strategy=None,
                 applied_feedback=active_fb,
                 applied_alpha=active_alpha,
+                course_profile=course_profile,
             )
 
         strategy = self._analyzer.synthesize_race_strategy(
@@ -270,7 +282,219 @@ class HybridKeibaPipeline:
             used_model=self._analyzer.last_used_model,
             applied_feedback=active_fb,
             applied_alpha=active_alpha,
+            course_profile=course_profile,
         )
+
+
+def _attach_place_ev_to_scored_horses(
+    repository: RaceDataRepository,
+    entries: list[HorseEntry],
+    scored_horses: list[ScoredHorse],
+    race_id: str,
+    market_odds_map: dict[str, float] | None = None,
+) -> tuple[list[ScoredHorse], CourseEmpiricalProfile]:
+    """ScoredHorse リストに Pureアンカー×コース傾向ベイズ補正の複勝EV各指標を付与する。"""
+    raw_pure = {s.horse_number: max(float(s.pure_win_prob), 1e-6) for s in scored_horses}
+    pure_sum = max(sum(raw_pure.values()), 1e-12)
+    pure_probs = {hno: val / pure_sum for hno, val in raw_pure.items()}
+
+    stats_payload = repository.fetch_prior_course_empirical_stats(
+        course=entries[0].course,
+        before_race_id=race_id,
+        horse_names=[e.horse_name for e in entries],
+        race_name=entries[0].race_name,
+    )
+    course_profile = build_course_empirical_profile(
+        stats_payload=stats_payload,
+        target_race_id=race_id,
+    )
+    report = compute_place_ev_ranking(
+        entries=entries,
+        pure_probs=pure_probs,
+        course_profile=course_profile,
+        stats_payload=stats_payload,
+        market_odds_map=market_odds_map,
+        race_id=race_id,
+        race_name=entries[0].race_name,
+        course=entries[0].course,
+        track_condition=entries[0].track_condition,
+    )
+    by_hno = {item.horse_number: item for item in report.rankings}
+    updated: list[ScoredHorse] = []
+    for sh in scored_horses:
+        item = by_hno.get(sh.horse_number)
+        if item is None:
+            updated.append(sh)
+            continue
+        updated.append(
+            sh.model_copy(
+                update={
+                    "true_top3_prob": item.true_top3_prob,
+                    "estimated_place_odds": item.estimated_place_odds,
+                    "place_expected_value": item.place_expected_value,
+                    "place_ev_rank": item.place_ev_rank,
+                    "course_fit_multiplier": item.course_fit_multiplier,
+                    "place_recommendation_tier": item.tier,
+                    "course_trend_tags": item.course_trend_tags,
+                }
+            )
+        )
+    return updated, course_profile
+
+
+def run_place_ev_for_stored_race(
+    repository: RaceDataRepository,
+    predictor: QuantitativePredictor,
+    race_id: str,
+    pure_weight: float = 0.75,
+    course_weight: float = 0.55,
+    entries_override: list[HorseEntry] | None = None,
+    feature_store: DuckDBFeatureStore | None = None,
+    n_sims: int = 8_000,
+) -> PlaceEvRankingReport:
+    """DB格納済みレースまたは明示 HorseEntry リストに対して馬券内期待値ランキングを算出する。"""
+    entries = (
+        list(entries_override)
+        if entries_override is not None
+        else repository.get_race_entries(race_id)
+    )
+    if not entries:
+        raise ValueError(f"指定された race_id の出走データが存在しません: {race_id}")
+    if entries_override is not None and feature_store is not None:
+        entries, _ = feature_store.enrich_entries(entries, overwrite_core_stats=True)
+
+    pure_scored = predictor.score_race(entries, mode="pure")
+    pure_probs = {s.horse_number: max(float(s.pure_win_prob), 1e-6) for s in pure_scored}
+    stats_payload = repository.fetch_prior_course_empirical_stats(
+        course=entries[0].course,
+        before_race_id=race_id,
+        horse_names=[e.horse_name for e in entries],
+        race_name=entries[0].race_name,
+    )
+    course_profile = build_course_empirical_profile(
+        stats_payload=stats_payload,
+        target_race_id=race_id,
+    )
+    mkt_map = repository.get_race_market_odds_map(race_id)
+    return compute_place_ev_ranking(
+        entries=entries,
+        pure_probs=pure_probs,
+        course_profile=course_profile,
+        stats_payload=stats_payload,
+        market_odds_map=mkt_map or None,
+        race_id=race_id,
+        race_name=entries[0].race_name,
+        course=entries[0].course,
+        track_condition=entries[0].track_condition,
+        pure_weight=pure_weight,
+        course_weight=course_weight,
+        n_sims=n_sims,
+    )
+
+
+def execute_place_ev_pipeline(
+    repository: RaceDataRepository,
+    feature_store: DuckDBFeatureStore,
+    predictor: QuantitativePredictor,
+    settings: Settings,
+    fetcher: LiveHtmlFetcherProtocol,
+    race_or_url: str,
+    norm_race_id_override: str | None = None,
+    pure_weight: float = 0.75,
+    course_weight: float = 0.55,
+    include_exotic_odds: bool = False,
+    sync_intraday: bool = False,
+    allow_unnumbered_predraw: bool = True,
+    n_sims: int = 8_000,
+) -> PlaceEvRankingReport:
+    """ライブ取得（枠順未確定木曜HTML含む）から41次元PIT補完・コース傾向ベイズ馬券内EVを算出する。"""
+    bundle = fetch_live_jra_race_bundle(
+        fetcher=fetcher,
+        race_or_url=race_or_url,
+        norm_race_id_override=norm_race_id_override,
+        include_exotic_odds=include_exotic_odds,
+        allow_unnumbered_predraw=allow_unnumbered_predraw,
+    )
+    if (
+        sync_intraday
+        and not bundle.is_predraw_unnumbered
+        and len(bundle.norm_race_id) >= 12
+        and bundle.norm_race_id[:8].isdigit()
+    ):
+        target_r_no = int(bundle.site_race_id[10:12])
+        v_code = bundle.site_race_id[4:6]
+        sync_intraday_prior_results(
+            repository=repository,
+            feature_store=feature_store,
+            fetcher=fetcher,
+            kaisai_date=bundle.norm_race_id[:8],
+            before_race_number=target_r_no,
+            venue_filter=v_code,
+            site_race_prefix=bundle.site_race_id[:10],
+            settings=settings,
+        )
+
+    existing_peds = repository.get_pedigree_map([e.horse_name for e in bundle.entries])
+    if any(e.horse_name not in existing_peds for e in bundle.entries):
+        try:
+            past_url = (
+                f"https://race.netkeiba.com/race/shutuba_past.html?race_id={bundle.site_race_id}"
+            )
+            past_html = fetcher.fetch_html_text(past_url)
+            ped_recs = parse_shutuba_past_pedigrees(past_html)
+            if ped_recs:
+                repository.upsert_horse_pedigrees(ped_recs)
+        except CrawlCircuitBreakerError:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).debug("shutuba_past 血統自動補完スキップ: %s", exc)
+
+    enriched, _ = feature_store.enrich_entries(bundle.entries, overwrite_core_stats=True)
+
+    # 枠順未確定（仮馬番）は race_entries テーブルを汚染しないよう永続化をスキップする
+    if not bundle.is_predraw_unnumbered:
+        repository.ingest_entries(enriched)
+        repository.ingest_market_odds(
+            bundle.market_odds,
+            official_odds_datetime=bundle.official_odds_datetime,
+        )
+        mkt_map = repository.get_race_market_odds_map(bundle.norm_race_id)
+    else:
+        mkt_map = {}
+
+    for rec in bundle.market_odds:
+        mkt_map.setdefault(f"{rec.bet_type}:{rec.combination}", rec.odds)
+
+    pure_scored = predictor.score_race(enriched, mode="pure")
+    pure_probs = {s.horse_number: max(float(s.pure_win_prob), 1e-6) for s in pure_scored}
+
+    stats_payload = repository.fetch_prior_course_empirical_stats(
+        course=enriched[0].course,
+        before_race_id=bundle.norm_race_id,
+        horse_names=[e.horse_name for e in enriched],
+        race_name=enriched[0].race_name,
+    )
+    course_profile = build_course_empirical_profile(
+        stats_payload=stats_payload,
+        target_race_id=bundle.norm_race_id,
+    )
+    return compute_place_ev_ranking(
+        entries=enriched,
+        pure_probs=pure_probs,
+        course_profile=course_profile,
+        stats_payload=stats_payload,
+        market_odds_map=mkt_map or None,
+        race_id=bundle.norm_race_id,
+        site_race_id=bundle.site_race_id,
+        race_name=enriched[0].race_name,
+        course=enriched[0].course,
+        track_condition=enriched[0].track_condition,
+        is_predraw_unnumbered=bundle.is_predraw_unnumbered,
+        pure_weight=pure_weight,
+        course_weight=course_weight,
+        official_odds_datetime=bundle.official_odds_datetime,
+        n_sims=n_sims,
+    )
 
 
 def sync_intraday_prior_results(

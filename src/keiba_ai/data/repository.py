@@ -3010,6 +3010,156 @@ class RaceDataRepository:
                 cur.close()
         return matched
 
+    def fetch_prior_course_empirical_stats(
+        self,
+        course: str,
+        before_race_id: str,
+        horse_names: list[str] | None = None,
+        race_name: str = "",
+        min_course_runners: int = 60,
+    ) -> dict[str, Any]:
+        """before_race_id 未満の過去確定走からコース・同名重賞・各馬同コース成績を集計する。"""
+        base_cols = (
+            "re.race_id, re.race_name, re.bracket_number, re.distance_change_m, "
+            "re.prev_last3f_rank_pct, re.running_style, re.sex_age, re.finish_position"
+        )
+
+        def _rows_to_dicts(rows: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                rid = str(r[0])
+                month_val = int(rid[4:6]) if len(rid) >= 6 and rid[4:6].isdigit() else None
+                out.append(
+                    {
+                        "race_id": rid,
+                        "month": month_val,
+                        "race_name": str(r[1] or ""),
+                        "bracket_number": int(r[2]) if r[2] is not None else 0,
+                        "distance_change_m": float(r[3]) if r[3] is not None else None,
+                        "prev_last3f_rank_pct": float(r[4]) if r[4] is not None else None,
+                        "running_style": str(r[5] or "stalk"),
+                        "sex_age": str(r[6] or ""),
+                        "finish_position": int(r[7]),
+                    }
+                )
+            return out
+
+        # 重賞・特別の同名判定用コア文字列抽出（例: "ターコイズS(G3)" -> "ターコイズ"）
+        core_race = re.sub(r"第\d+回", "", race_name or "").strip()
+        core_race = re.sub(r"[\(（\[\s]*(?:G[ⅠⅡⅢ123]|Jpn[ⅠⅡⅢ123]|L|OP).*$", "", core_race)
+        core_race = re.sub(r"(?:ステークス|カップ|賞|記念|トロフィー|ハンデ|Ｓ|S)$", "", core_race)
+        core_race = core_race.strip()
+
+        with self._lock:
+            cur = self._conn.cursor()
+            try:
+                exact_rows = cur.execute(
+                    f"""
+                    SELECT {base_cols}
+                    FROM race_entries re
+                    WHERE re.course = ?
+                      AND re.race_id < ?
+                      AND re.finish_position IS NOT NULL
+                      AND re.finish_position >= 1
+                    """,  # noqa: S608
+                    [course, before_race_id],
+                ).fetchall()
+
+                if len(exact_rows) >= min_course_runners:
+                    sample_rows = _rows_to_dicts(exact_rows)
+                    scope_label = f"{course} 直接集計"
+                else:
+                    target_sb = _course_surface_and_bucket(course)
+                    all_courses = cur.execute(
+                        "SELECT DISTINCT course FROM race_entries WHERE course IS NOT NULL"
+                    ).fetchall()
+                    matched_courses = [
+                        str(c[0])
+                        for c in all_courses
+                        if _course_surface_and_bucket(str(c[0])) == target_sb
+                    ]
+                    if not matched_courses:
+                        sample_rows = _rows_to_dicts(exact_rows)
+                        scope_label = f"{course} 少標本フォールバック"
+                    else:
+                        placeholders = ", ".join(["?"] * len(matched_courses))
+                        fb_rows = cur.execute(
+                            f"""
+                            SELECT {base_cols}
+                            FROM race_entries re
+                            WHERE re.course IN ({placeholders})
+                              AND re.race_id < ?
+                              AND re.finish_position IS NOT NULL
+                              AND re.finish_position >= 1
+                            """,  # noqa: S608
+                            [*matched_courses, before_race_id],
+                        ).fetchall()
+                        sample_rows = _rows_to_dicts(fb_rows)
+                        scope_label = f"{target_sb[0]}{target_sb[1]} フォールバック"
+
+                graded_rows: list[dict[str, Any]] = []
+                if len(core_race) >= 3:
+                    g_raw = cur.execute(
+                        f"""
+                        SELECT {base_cols}
+                        FROM race_entries re
+                        WHERE re.course = ?
+                          AND re.race_id < ?
+                          AND re.finish_position IS NOT NULL
+                          AND re.finish_position >= 1
+                          AND re.race_name LIKE ?
+                        """,  # noqa: S608
+                        [course, before_race_id, f"%{core_race}%"],
+                    ).fetchall()
+                    graded_rows = _rows_to_dicts(g_raw)
+
+                horse_course_records: dict[str, dict[str, Any]] = {}
+                clean_names = [n.strip() for n in (horse_names or []) if n and n.strip()]
+                if clean_names:
+                    h_placeholders = ", ".join(["?"] * len(clean_names))
+                    h_rows = cur.execute(
+                        f"""
+                        SELECT
+                            re.horse_name,
+                            COUNT(*) AS starts,
+                            SUM(CASE WHEN re.finish_position = 1 THEN 1 ELSE 0 END) AS wins,
+                            SUM(CASE WHEN re.finish_position = 2 THEN 1 ELSE 0 END) AS seconds,
+                            SUM(CASE WHEN re.finish_position = 3 THEN 1 ELSE 0 END) AS thirds
+                        FROM race_entries re
+                        WHERE re.course = ?
+                          AND re.race_id < ?
+                          AND re.finish_position IS NOT NULL
+                          AND re.finish_position >= 1
+                          AND re.horse_name IN ({h_placeholders})
+                        GROUP BY re.horse_name
+                        """,  # noqa: S608
+                        [course, before_race_id, *clean_names],
+                    ).fetchall()
+                    for hr in h_rows:
+                        hname = str(hr[0])
+                        starts = int(hr[1] or 0)
+                        wins = int(hr[2] or 0)
+                        seconds = int(hr[3] or 0)
+                        thirds = int(hr[4] or 0)
+                        outs = max(0, starts - wins - seconds - thirds)
+                        horse_course_records[hname] = {
+                            "starts": starts,
+                            "wins": wins,
+                            "top3": wins + seconds + thirds,
+                            "record_str": f"[{wins}-{seconds}-{thirds}-{outs}]",
+                        }
+            finally:
+                cur.close()
+
+        return {
+            "course": course,
+            "scope_label": scope_label,
+            "before_race_id": before_race_id,
+            "rows": sample_rows,
+            "graded_rows": graded_rows,
+            "horse_course_records": horse_course_records,
+        }
+
     def close(self) -> None:
         """DuckDB 接続を明示的にクローズする。"""
         with self._lock:
