@@ -4,6 +4,20 @@
 
 ---
 
+## [1.12.0] - 2026-12-18
+
+### 追加 (Added)
+- **Pureアンカー × コース過去実データ ベイズ補正 馬券内期待値ランキングエンジン (`ml/place_ev.py`, `repository.py`, `schemas.py`)**
+  - 標準 Benter 較正による市場予想オッズ追従を回避するため、オッズ完全非参照の Pure ML 単勝確率と市場暗示勝率を対数オッズ空間で混合（`pure_weight=0.75`、均一ダミーオッズ時は自動 `1.0`）した上、JRA 実証複勝上限に基づく大穴テールガード（単勝 70 倍以上を `<= 1.85 * p_mkt` へ抑制）を組み込んだ新エンジンを実装
+  - `RaceDataRepository.fetch_prior_course_empirical_stats` により PIT リーク防止境界 (`race_id < target_race_id`) 内で対象コース（標本 60 走未満時は芝/ダ×距離帯フォールバック）と同名重賞（15 走以上でブレンド）の 5 軸（枠帯・季節ブレンド・距離変化・前走上がり順位率・脚質・馬齢）および各馬の厳密同コース成績を集計し Empirical Bayes 平滑化でコース傾向倍率 (`course_fit_multiplier`) を算出
+  - Harville + 展開相関 MC による真の 3 着内率と Gumbel-max 8,000 回試行の JRA パリミュチュエル複勝配分シミュレーション（実複勝下限オッズ取得時は加重ブレンド）から `place_expected_value`・推奨 Tier (`S / A / 穴 / B / 見送り / 危険人気`) を決定
+- **木曜枠順未確定出馬表の仮馬番非永続サポート & CLI/API/ダッシュボード統合 (`scraper.py`, `pipeline.py`, `__main__.py`, `web/server.py`)**
+  - `parse_shutuba_html` / `fetch_live_jra_race_bundle` に `allow_unnumbered_predraw` オプションを追加し、枠順発表前の未確定出馬表 HTML を仮馬番で推論しつつ `race_entries` テーブルを汚さない `execute_place_ev_pipeline` を追加
+  - `HybridKeibaPipeline.run_race` で全 `ScoredHorse` へ馬券内 EV 各項目および `HybridPipelineResult.course_profile` を自動付与
+  - CLI サブコマンド `keiba-ai place-ev` (`--race`, `--race-id`, `--table` 等) および Web ダッシュボード `POST /api/place-ev`・コース傾向バー (`#courseProfileBar`)・ソート可能な馬券内 EV テーブル・`⚠️危険人気` バッジを追加
+
+---
+
 ## [1.11.0] - 2026-12-16
 
 ### 追加 (Added)
