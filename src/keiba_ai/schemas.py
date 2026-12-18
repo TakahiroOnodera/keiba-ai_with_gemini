@@ -285,6 +285,160 @@ class ScoredHorse(BaseModel):
         default=None,
         description="時系列オッズスナップショット間の単勝オッズ変化率（負値=オッズ下落・資金流入）",
     )
+    true_top3_prob: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Pureアンカー＋コース傾向ベイズ補正・Harville補正による真の3着内率",
+    )
+    estimated_place_odds: float | None = Field(
+        default=None,
+        ge=1.0,
+        description="推定複勝オッズ（実複勝下限オッズ＋JRAパリミュチュエル模擬配分の加重値）",
+    )
+    place_expected_value: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="馬券内（複勝）期待値 = true_top3_prob * estimated_place_odds",
+    )
+    place_ev_rank: int | None = Field(
+        default=None,
+        ge=1,
+        description="馬券内期待値のレース内順位",
+    )
+    course_fit_multiplier: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="当該コース過去実データのベイズ補正倍率（純勝率調整係数）",
+    )
+    place_recommendation_tier: str = Field(
+        default="",
+        description="馬券内推奨Tier（S / A / B / 危険人気 / 穴 / 見送り 等）",
+    )
+    course_trend_tags: list[str] = Field(
+        default_factory=list,
+        description="コース過去実データの好走パターンに合致・逆行した項目タグ一覧",
+    )
+
+
+class CourseTrendBucketStat(BaseModel):
+    """特定コース・距離帯におけるカテゴリ別好走実績（ベイズ事前・事後率）統計。"""
+
+    dimension: str = Field(
+        description="集計軸（bracket / dist_rotation / prev_last3f / running_style / age）"
+    )
+    bucket_key: str = Field(description="内部バケット識別子")
+    label: str = Field(description="日本語表示ラベル")
+    sample_count: int = Field(ge=0, description="標本出走頭数")
+    top3_count: int = Field(ge=0, description="3着内好走頭数")
+    win_count: int = Field(ge=0, description="1着頭数")
+    raw_top3_rate: float = Field(ge=0.0, le=1.0, description="生3着内率")
+    smoothed_top3_rate: float = Field(
+        ge=0.0, le=1.0, description="Empirical Bayes平滑化後の3着内率"
+    )
+    lift_multiplier: float = Field(gt=0.0, description="全体ベースライン比の勝率換算リフト倍率")
+    is_significant: bool = Field(default=False, description="標本数・差分の統計的有意性フラグ")
+
+
+class CourseEmpiricalProfile(BaseModel):
+    """DuckDB過去確定レースから自動集計した当該コース・同名重賞の好走傾向プロファイル。"""
+
+    course: str = Field(description="対象コース文字列（例: 中山芝1600m）")
+    scope_label: str = Field(
+        description="集計スコープ表示（例: 中山芝1600m 直接集計 / 芝マイル帯 フォールバック）"
+    )
+    before_race_id: str = Field(
+        description="PITリーク防止境界（このrace_id未満の過去確定走のみ集計）"
+    )
+    total_races: int = Field(ge=0, description="集計対象となった過去確定レース数")
+    total_runners: int = Field(ge=0, description="集計対象となった過去確定出走頭数")
+    baseline_top3_rate: float = Field(ge=0.0, le=1.0, description="全体ベースライン3着内率")
+    is_graded_blended: bool = Field(
+        default=False, description="同名レース傾向をベイズブレンドしたか"
+    )
+    graded_race_count: int = Field(
+        default=0, ge=0, description="ブレンド対象となった同名過去レース数"
+    )
+    buckets: list[CourseTrendBucketStat] = Field(
+        default_factory=list,
+        description="各軸のバケット別好走統計リスト",
+    )
+    key_insights: list[str] = Field(
+        default_factory=list,
+        description="上位・下位リフトから自動抽出された日本語コース傾向サマリー（最大4件）",
+    )
+
+
+class PlaceEvRankingItem(BaseModel):
+    """Pureアンカー×コース傾向ベイズ補正による馬券内期待値ランキング1頭分レコード。"""
+
+    horse_number: int = Field(ge=1, description="馬番（枠順未確定時は登録順仮馬番）")
+    bracket_number: int = Field(default=0, ge=0, le=8, description="枠番（未確定時は0）")
+    horse_name: str = Field(description="馬名")
+    sex_age: str = Field(default="", description="性齢")
+    jockey_name: str = Field(default="", description="騎手名")
+    running_style: str = Field(default="stalk", description="脚質")
+    win_odds: float = Field(ge=1.0, description="単勝オッズ（予想または確定）")
+    market_implied_prob: float = Field(ge=0.0, le=1.0, description="市場単勝オッズ由来暗示勝率")
+    pure_win_prob: float = Field(ge=0.0, le=1.0, description="Pureモデル（オッズ非参照）単勝確率")
+    course_fit_multiplier: float = Field(gt=0.0, description="コース傾向ベイズ補正倍率")
+    true_win_prob: float = Field(ge=0.0, le=1.0, description="最終較正単勝確率")
+    true_top3_prob: float = Field(
+        ge=0.0, le=1.0, description="Harville補正後・真の3着内率（複勝的中率）"
+    )
+    estimated_place_odds: float = Field(ge=1.0, description="推定複勝オッズ")
+    real_place_odds_min: float | None = Field(
+        default=None, description="JRA公式実複勝下限オッズ（取得時）"
+    )
+    place_expected_value: float = Field(ge=0.0, description="馬券内（複勝）期待値")
+    win_expected_value: float = Field(ge=0.0, description="単勝期待値")
+    place_ev_rank: int = Field(ge=1, description="馬券内期待値順位")
+    true_prob_rank: int = Field(ge=1, description="真の3着内率順位")
+    tier: str = Field(description="推奨Tier（S / A / B / 危険人気 / 穴 / 見送り）")
+    is_danger_favorite: bool = Field(default=False, description="市場過剰評価の危険人気馬フラグ")
+    course_trend_tags: list[str] = Field(
+        default_factory=list, description="合致/逆行コース傾向タグ"
+    )
+    same_course_record: str = Field(
+        default="", description="当該コース過去実績文字列（例: [1-1-0-2]）"
+    )
+
+
+class PlaceEvRankingReport(BaseModel):
+    """レース単位の馬券内期待値ランキング＆コース傾向プロファイル統合レポート。"""
+
+    race_id: str = Field(description="正規化12桁レースID")
+    site_race_id: str = Field(default="", description="netkeiba 12桁レースID")
+    race_name: str = Field(description="レース名")
+    course: str = Field(description="コース文字列")
+    track_condition: str = Field(default="良", description="馬場状態")
+    is_predraw_unnumbered: bool = Field(
+        default=False, description="木曜枠順未確定（仮馬番）モードで生成されたか"
+    )
+    is_dummy_uniform_odds: bool = Field(
+        default=False, description="均一ダミーオッズ入力のためPure完全独立モードになったか"
+    )
+    pure_weight: float = Field(ge=0.0, le=1.0, description="Pureモデル対数オッズ混合重み")
+    course_weight: float = Field(ge=0.0, le=1.5, description="コース過去実データベイズ補正重み")
+    official_odds_datetime: str | None = Field(
+        default=None, description="JRA公式オッズ発表時刻（取得時）"
+    )
+    course_profile: CourseEmpiricalProfile = Field(
+        description="当該コースの過去実データ傾向プロファイル"
+    )
+    rankings: list[PlaceEvRankingItem] = Field(
+        description="馬券内EV降順（または指定順）のランキング一覧"
+    )
+    top_axis_candidates: list[int] = Field(
+        default_factory=list, description="馬券内軸候補馬番リスト"
+    )
+    value_hole_candidates: list[int] = Field(
+        default_factory=list, description="高期待値ヒモ穴候補馬番リスト"
+    )
+    danger_favorites: list[int] = Field(
+        default_factory=list, description="危険な人気馬（切り推奨）馬番リスト"
+    )
+    summary_ja: str = Field(description="プロ仕様のコース傾向・期待値配分サマリー")
 
 
 class ExoticTicketCandidate(BaseModel):
@@ -920,6 +1074,10 @@ class HybridPipelineResult(BaseModel):
     applied_alpha: AlphaContextBundle | None = Field(
         default=None,
         description="脱コモディティAI・市場ハック施策群の適用コンテキスト（無効時は None）",
+    )
+    course_profile: CourseEmpiricalProfile | None = Field(
+        default=None,
+        description="当該コース過去確定データから集計された好走傾向プロファイル",
     )
 
 

@@ -54,11 +54,14 @@ from keiba_ai.data.scraper import (
 )
 from keiba_ai.gemini.analyzer import GeminiRaceAnalyzer
 from keiba_ai.ml.exotic import build_ticket_portfolio_sheet, compute_dutching_allocation
+from keiba_ai.ml.place_ev import format_place_ev_report_table
 from keiba_ai.ml.predictor import QuantitativePredictor
 from keiba_ai.ml.trainer import select_validation_races, train_and_evaluate_from_races
 from keiba_ai.pipeline import (
     HybridKeibaPipeline,
     execute_live_race_pipeline,
+    execute_place_ev_pipeline,
+    run_place_ev_for_stored_race,
     scan_live_day_races,
     sync_intraday_prior_results,
 )
@@ -83,6 +86,7 @@ _SUBCOMMANDS = {
     "crawl-status",
     "live-races",
     "live-race",
+    "place-ev",
     "scan-day",
     "sync-intraday",
     "win5",
@@ -704,6 +708,68 @@ def build_parser() -> argparse.ArgumentParser:
     _add_sync_intraday_cli_args(live_parser)
     _add_alpha_cli_args(live_parser)
 
+    # place-ev サブコマンド
+    place_ev_parser = subparsers.add_parser(
+        "place-ev",
+        help="Pureアンカー×コース過去実データ ベイズ補正による馬券内期待値ランキングを算出",
+    )
+    place_ev_parser.add_argument(
+        "--race",
+        type=str,
+        default=None,
+        help="12桁の site_race_id（例: 202606050511）または netkeiba 出馬表 URL",
+    )
+    place_ev_parser.add_argument(
+        "--race-id",
+        type=str,
+        default=None,
+        help="正規化 12桁 race_id（DB既登録レース指定、または --race 指定時の上書き）",
+    )
+    place_ev_parser.add_argument(
+        "--pure-weight",
+        type=float,
+        default=0.75,
+        help="Pureモデル対数オッズ混合重み (0.0〜1.0、均一ダミーオッズ時は自動 1.0)",
+    )
+    place_ev_parser.add_argument(
+        "--course-weight",
+        type=float,
+        default=0.55,
+        help="コース過去実データの Empirical Bayes 補正強度 (0.0〜1.5)",
+    )
+    place_ev_parser.add_argument(
+        "--no-exotic-odds",
+        action="store_true",
+        help="連勝式オッズ取得をスキップし単複オッズのみで高速化する",
+    )
+    place_ev_parser.add_argument(
+        "--sync-intraday",
+        action="store_true",
+        help="当日先行確定レースの自動同期を有効化する",
+    )
+    place_ev_parser.add_argument(
+        "--no-predraw",
+        action="store_true",
+        help="木曜枠順未確定（仮馬番）出馬表の自動フォールバックを無効化する",
+    )
+    place_ev_parser.add_argument(
+        "--interval",
+        type=float,
+        default=1.2,
+        help="HTTP リクエスト最小間隔（1.0秒以上）",
+    )
+    place_ev_parser.add_argument(
+        "--model-file",
+        type=Path,
+        default=resolve_default_model_path(),
+        help="学習済み LightGBM モデルファイルパス",
+    )
+    place_ev_parser.add_argument(
+        "--table",
+        action="store_true",
+        help="JSON ではなく日本語 Markdown ランキング表を標準出力に表示する",
+    )
+
     # scan-day サブコマンド
     scan_parser = subparsers.add_parser(
         "scan-day",
@@ -1245,6 +1311,40 @@ def run_cli(argv: list[str] | None = None) -> str:
                     score_mode=rec_mode,
                 )
             return live_resp.model_dump_json(indent=2)
+
+        if args.command == "place-ev":
+            predictor = QuantitativePredictor(model_path=args.model_file)
+            store = DuckDBFeatureStore(repo)
+            if args.race:
+                fetcher = RateLimitedHtmlFetcher(min_interval_sec=args.interval)
+                pe_report = execute_place_ev_pipeline(
+                    repository=repo,
+                    feature_store=store,
+                    predictor=predictor,
+                    settings=settings,
+                    fetcher=fetcher,
+                    race_or_url=args.race,
+                    norm_race_id_override=args.race_id,
+                    pure_weight=float(args.pure_weight),
+                    course_weight=float(args.course_weight),
+                    include_exotic_odds=not bool(args.no_exotic_odds),
+                    sync_intraday=bool(args.sync_intraday),
+                    allow_unnumbered_predraw=not bool(args.no_predraw),
+                )
+            elif args.race_id:
+                pe_report = run_place_ev_for_stored_race(
+                    repository=repo,
+                    predictor=predictor,
+                    race_id=str(args.race_id).strip(),
+                    pure_weight=float(args.pure_weight),
+                    course_weight=float(args.course_weight),
+                )
+            else:
+                raise ValueError("--race または --race-id のいずれかを指定してください。")
+
+            if args.table:
+                return format_place_ev_report_table(pe_report)
+            return pe_report.model_dump_json(indent=2)
 
         if args.command == "scan-day":
             jst_today = (datetime.now(UTC) + timedelta(hours=9)).strftime("%Y%m%d")
