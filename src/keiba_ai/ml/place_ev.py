@@ -38,8 +38,10 @@ _AGE_DIGITS_RE = re.compile(r"(\d+)$")
 
 _BUCKET_SPECS: tuple[tuple[str, str, str], ...] = (
     ("bracket", "inner", "内枠(1-2枠)"),
-    ("bracket", "mid", "中枠(3-6枠)"),
-    ("bracket", "outer", "外枠(7-8枠)"),
+    ("bracket", "mid_in", "中内枠(3-4枠)"),
+    ("bracket", "mid_out", "中外枠(5-6枠)"),
+    ("bracket", "outer7", "7枠"),
+    ("bracket", "outer8", "大外8枠"),
     ("dist_rotation", "shorten", "距離短縮"),
     ("dist_rotation", "same", "同距離"),
     ("dist_rotation", "lengthen", "距離延長"),
@@ -80,16 +82,36 @@ def _parse_age_bucket(sex_age: str) -> str | None:
     return "age6p"
 
 
+def _bracket_bucket(br: int) -> str | None:
+    """枠番 (1〜8) を 5 区分バケットキーへ分類する。"""
+    if 1 <= br <= 2:
+        return "inner"
+    if 3 <= br <= 4:
+        return "mid_in"
+    if 5 <= br <= 6:
+        return "mid_out"
+    if br == 7:
+        return "outer7"
+    if br == 8:
+        return "outer8"
+    return None
+
+
+def _last3f_bucket(l3_val: float) -> str:
+    """前走上がり3F順位率 (1.0=最速1位〜0.0=最下位) を 3 区分バケットキーへ分類する。"""
+    if l3_val >= 0.75:
+        return "fast"
+    if l3_val >= 0.30:
+        return "mid"
+    return "slow"
+
+
 def _classify_row_buckets(row: dict[str, Any]) -> dict[str, str]:
     """過去確定走レコード辞書から各集計軸のバケットキーを抽出する。"""
     out: dict[str, str] = {}
-    br = int(row.get("bracket_number") or 0)
-    if 1 <= br <= 2:
-        out["bracket"] = "inner"
-    elif 3 <= br <= 6:
-        out["bracket"] = "mid"
-    elif 7 <= br <= 8:
-        out["bracket"] = "outer"
+    br_key = _bracket_bucket(int(row.get("bracket_number") or 0))
+    if br_key is not None:
+        out["bracket"] = br_key
 
     dc = row.get("distance_change_m")
     if dc is not None:
@@ -103,13 +125,7 @@ def _classify_row_buckets(row: dict[str, Any]) -> dict[str, str]:
 
     l3r = row.get("prev_last3f_rank_pct")
     if l3r is not None:
-        l3_val = float(l3r)
-        if l3_val <= 0.25:
-            out["prev_last3f"] = "fast"
-        elif l3_val <= 0.55:
-            out["prev_last3f"] = "mid"
-        else:
-            out["prev_last3f"] = "slow"
+        out["prev_last3f"] = _last3f_bucket(float(l3r))
 
     style = str(row.get("running_style") or "").strip().lower()
     if style in ("escape", "lead", "stalk", "closer"):
@@ -124,12 +140,9 @@ def _classify_row_buckets(row: dict[str, Any]) -> dict[str, str]:
 def _classify_entry_buckets(entry: HorseEntry) -> dict[str, str]:
     """出走馬 HorseEntry からコース傾向照合用の各軸バケットキーを抽出する。"""
     out: dict[str, str] = {}
-    if 1 <= entry.bracket_number <= 2:
-        out["bracket"] = "inner"
-    elif 3 <= entry.bracket_number <= 6:
-        out["bracket"] = "mid"
-    elif 7 <= entry.bracket_number <= 8:
-        out["bracket"] = "outer"
+    br_key = _bracket_bucket(entry.bracket_number)
+    if br_key is not None:
+        out["bracket"] = br_key
 
     if entry.distance_change_m is not None:
         dc_val = float(entry.distance_change_m)
@@ -141,13 +154,7 @@ def _classify_entry_buckets(entry: HorseEntry) -> dict[str, str]:
             out["dist_rotation"] = "same"
 
     if entry.prev_last3f_rank_pct is not None:
-        l3_val = float(entry.prev_last3f_rank_pct)
-        if l3_val <= 0.25:
-            out["prev_last3f"] = "fast"
-        elif l3_val <= 0.55:
-            out["prev_last3f"] = "mid"
-        else:
-            out["prev_last3f"] = "slow"
+        out["prev_last3f"] = _last3f_bucket(float(entry.prev_last3f_rank_pct))
 
     style = entry.running_style.value
     if style in ("escape", "lead", "stalk", "closer"):
@@ -207,6 +214,7 @@ def build_course_empirical_profile(
         (dim, key): [0, 0] for dim, key, _ in _BUCKET_SPECS
     }
     seasonal_total = 0
+    seasonal_top3 = 0
 
     for row in rows:
         pos = int(row.get("finish_position") or 99)
@@ -215,6 +223,7 @@ def build_course_empirical_profile(
         same_season = _is_same_season(target_month, row.get("month"))
         if same_season:
             seasonal_total += 1
+            seasonal_top3 += is_top3
         cls_map = _classify_row_buckets(row)
         for dim, bkey in cls_map.items():
             pair = (dim, bkey)
@@ -248,6 +257,9 @@ def build_course_empirical_profile(
 
     graded_weight = min(0.45, len(graded_rows) / 80.0) if is_graded_blended else 0.0
     use_seasonal_bracket = seasonal_total >= 40
+    sea_p0 = (
+        min(max(seasonal_top3 / seasonal_total, 0.08), 0.50) if seasonal_total > 0 else baseline_p0
+    )
 
     bucket_stats: list[CourseTrendBucketStat] = []
     for dim, bkey, label in _BUCKET_SPECS:
@@ -261,22 +273,29 @@ def build_course_empirical_profile(
         if dim == "bracket" and use_seasonal_bracket:
             n_sea, t3_sea = seasonal_counts[(dim, bkey)]
             if n_sea >= 8:
-                smooth_sea = (t3_sea + 12.0 * baseline_p0) / (n_sea + 12.0)
-                smooth_all = 0.55 * smooth_all + 0.45 * smooth_sea
+                # 季節内の出走頭数差（冬開催のフルゲート増による全体3着内率低下）を補正
+                smooth_sea = (t3_sea + 12.0 * sea_p0) / (n_sea + 12.0)
+                adj_smooth_sea = smooth_sea * (baseline_p0 / max(sea_p0, 0.08))
+                smooth_all = 0.70 * smooth_all + 0.30 * adj_smooth_sea
 
         final_smooth = smooth_all
-        if is_graded_blended and dim in ("age", "dist_rotation", "bracket", "running_style"):
+        # 枠番は物理コース形状のため少標本の同名重賞ブレンド対象から除外する
+        if is_graded_blended and dim in ("age", "dist_rotation", "running_style"):
             n_g, t3_g = graded_counts[(dim, bkey)]
             if n_g >= 3:
+                # 重賞フルゲート頭数差（graded_p0 < baseline_p0）を補正して純粋な相対傾向を統合
                 smooth_g = (t3_g + 10.0 * graded_p0) / (n_g + 10.0)
-                # 同名重賞の標本十分度に応じて加重ブレンド
+                adj_smooth_g = smooth_g * (baseline_p0 / max(graded_p0, 0.08))
                 local_gw = graded_weight * min(1.0, n_g / 12.0)
-                final_smooth = (1.0 - local_gw) * smooth_all + local_gw * smooth_g
+                final_smooth = (1.0 - local_gw) * smooth_all + local_gw * adj_smooth_g
 
         final_smooth = min(max(final_smooth, 0.02), 0.75)
         raw_lift = final_smooth / max(baseline_p0, 1e-6)
-        lift_mult = round(min(1.38, max(0.72, raw_lift)), 4)
-        is_sig = n_all >= 12 and abs(final_smooth - baseline_p0) >= 0.032
+        lift_mult = round(min(1.38, max(0.65, raw_lift)), 4)
+        is_sig = n_all >= 12 and (
+            abs(final_smooth - baseline_p0) >= 0.025
+            or (n_all >= 200 and abs(raw_lift - 1.0) >= 0.065)
+        )
 
         bucket_stats.append(
             CourseTrendBucketStat(
@@ -347,9 +366,9 @@ def _simulate_jra_place_dividends(
     p_arr = np.array([max(true_win_probs.get(hno, 1e-6), 1e-7) for hno in horse_numbers])
     p_arr = p_arr / np.sum(p_arr)
 
-    # JRA 複勝票シェアは単勝暗示確率のややフラット化（人気集中緩和 p^0.82）で近似
+    # JRA 複勝票シェアは単勝暗示確率のフラット化（大穴側の相手買われすぎ p^0.68）で近似
     raw_share = np.array(
-        [max(market_implied_probs.get(hno, 1e-4), 1e-4) ** 0.82 for hno in horse_numbers]
+        [max(market_implied_probs.get(hno, 1e-4), 1e-4) ** 0.68 for hno in horse_numbers]
     )
     share = raw_share / np.sum(raw_share)
 
@@ -471,7 +490,10 @@ def compute_place_ev_ranking(
             bstat = bucket_lookup.get((dim, bkey))
             if bstat is None:
                 continue
-            dim_exp = (0.38 if bstat.is_significant else 0.12) * eff_course_w
+            if dim == "bracket":
+                dim_exp = (0.72 if bstat.is_significant else 0.30) * eff_course_w
+            else:
+                dim_exp = (0.40 if bstat.is_significant else 0.12) * eff_course_w
             mult *= bstat.lift_multiplier**dim_exp
             if bstat.is_significant and abs(bstat.lift_multiplier - 1.0) >= 0.05:
                 sign = "+" if bstat.lift_multiplier >= 1.0 else "-"
@@ -506,7 +528,7 @@ def compute_place_ev_ranking(
         p_blend = 1.0 / (1.0 + math.exp(-logit))
         raw_candidates[hno] = p_blend * mult
 
-    # 70倍以上の超穴馬テールガード（過去JRA実測で過剰な期待値暴走を防ぐ）を反復投影で保証
+    # 50倍〜80倍以上の中穴・超穴馬テールガード（JRA実測平均配当に基づき過剰浮上を抑止）
     true_win_probs = dict(raw_candidates)
     for _ in range(3):
         total_w = max(sum(true_win_probs.values()), 1e-12)
@@ -515,8 +537,10 @@ def compute_place_ev_ranking(
             capped = False
             for entry in entries:
                 hno = entry.horse_number
-                if float(entry.odds) >= 70.0:
-                    cap_val = 1.85 * p_mkt[hno]
+                e_odds = float(entry.odds)
+                cap_mult = 1.45 if e_odds >= 80.0 else (1.65 if e_odds >= 50.0 else None)
+                if cap_mult is not None:
+                    cap_val = cap_mult * p_mkt[hno]
                     if true_win_probs[hno] > cap_val:
                         true_win_probs[hno] = cap_val
                         capped = True
