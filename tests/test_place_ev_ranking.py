@@ -67,7 +67,7 @@ def _make_sample_course_history(repo: RaceDataRepository) -> None:
                     speed_index=88.0,
                     running_style=RunningStyle.STALK if h_idx < 4 else RunningStyle.CLOSER,
                     distance_change_m=-200.0 if h_idx < 3 else 200.0,
-                    prev_last3f_rank_pct=0.15 if h_idx < 3 else 0.75,
+                    prev_last3f_rank_pct=0.88 if h_idx < 3 else 0.15,
                     finish_position=pos,
                 )
             )
@@ -123,7 +123,9 @@ def test_zero_leak_course_empirical_stats_and_fallback() -> None:
 
     by_key = {(b.dimension, b.bucket_key): b for b in profile.buckets}
     assert by_key[("bracket", "inner")].lift_multiplier > 1.10
-    assert by_key[("bracket", "outer")].lift_multiplier < 0.85
+    assert by_key[("bracket", "outer8")].lift_multiplier < 0.85
+    assert by_key[("prev_last3f", "fast")].lift_multiplier > 1.05
+    assert by_key[("prev_last3f", "slow")].lift_multiplier < 0.95
     assert by_key[("dist_rotation", "shorten")].lift_multiplier > 1.05
     assert len(profile.key_insights) >= 1
 
@@ -159,7 +161,7 @@ def test_place_ev_anti_market_trap_tail_guard_and_uniform_odds() -> None:
             speed_index=86.0,
             running_style=RunningStyle.CLOSER,
             distance_change_m=200.0,
-            prev_last3f_rank_pct=0.80,
+            prev_last3f_rank_pct=0.15,
         ),
         # 2番: 中穴(12.0倍)だがPure最上位＋内枠＋距離短縮＋過去同コース連続好走
         HorseEntry(
@@ -178,7 +180,7 @@ def test_place_ev_anti_market_trap_tail_guard_and_uniform_odds() -> None:
             speed_index=92.0,
             running_style=RunningStyle.STALK,
             distance_change_m=-200.0,
-            prev_last3f_rank_pct=0.12,
+            prev_last3f_rank_pct=0.88,
         ),
         # 3番: 超大穴(85.0倍)でもPure高め想定 -> テールガードにより真勝率が市場比1.85倍前後に抑制
         HorseEntry(
@@ -258,8 +260,9 @@ def test_place_ev_anti_market_trap_tail_guard_and_uniform_odds() -> None:
     assert by_hno[2].place_expected_value > by_hno[1].place_expected_value
     assert by_hno[2].same_course_record == "[2-0-0-0]"
 
-    # 85倍超大穴のテールガード: 1.85 * market_implied_prob (+ 再正規化マージン 1.15x 未満)
-    assert by_hno[3].true_win_prob <= by_hno[3].market_implied_prob * 2.15
+    # 85倍超大穴のテールガード: 1.45 * market_implied_prob (+ 再正規化マージン) かつ想定複勝抑制
+    assert by_hno[3].true_win_prob <= by_hno[3].market_implied_prob * 1.75
+    assert by_hno[3].estimated_place_odds <= 11.5
 
     # 均一ダミーオッズ時は pure_weight=1.0 かつ危険人気判定を抑制
     uniform_entries = [e.model_copy(update={"odds": 10.0}) for e in entries]
@@ -380,7 +383,7 @@ def test_pipeline_cli_and_web_api_place_ev(tmp_path: Path) -> None:
     app = DashboardApp(settings=Settings(), repository=app_repo)
     status_get, _, html_body = app.handle_get("/")
     assert status_get == 200
-    assert "v1.12.0" in html_body
+    assert "v1.12.1" in html_body
     assert "courseProfileBar" in html_body
     assert "馬券内EVランキング" in html_body
     assert "⚠️危険人気" in html_body
