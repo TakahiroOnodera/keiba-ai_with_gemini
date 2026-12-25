@@ -114,7 +114,7 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.12.0</span></h1>
+  <h1>Keiba AI with Gemini — Quant Dashboard <span class="badge ok">v1.12.1</span></h1>
   <div class="sub">
     41次元Benter較正（Pureアンカー×コース傾向ベイズ馬券内EV）× 市場ハック × 先行R同期
     × WIN5最適化 × AI回顧ループ
